@@ -109,6 +109,18 @@ class ConditionalFlow(nn.Module):
         return logdet - .5 * (x.square() + math.log(2 * math.pi)).sum(-1)
 
 
+class ClassGaussian(nn.Module):
+    """Independent coordinates within a class, with learned means and log scales."""
+    def __init__(self, width):
+        super().__init__()
+        self.mean = nn.Parameter(torch.zeros(CLASSES, width))
+        self.log_scale = nn.Parameter(torch.zeros(CLASSES, width))
+
+    def forward(self, z):
+        residual = (z[:, None] - self.mean) * (-self.log_scale).exp()
+        return -.5 * (residual.square() + 2*self.log_scale + math.log(2*math.pi)).sum(-1)
+
+
 class AGFormer(nn.Module):
     def __init__(self, variant="agformer", *, legacy_single=False):
         super().__init__()
@@ -129,6 +141,9 @@ class AGFormer(nn.Module):
             self.flow = ConditionalFlow(width)
         if variant == "agformer":
             self.attention = JointAttention(16)
+            # Replace the density after initialization so all shared parameters
+            # and the training RNG match the original joint model at each seed.
+            self.flow = ClassGaussian(32)
 
     def represent(self, sample, taps):
         decoded, local = taps
