@@ -3465,6 +3465,49 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed, fam
     print({k:s['metrics'] for k,s in stats.items()}, flush=True)
 
 
+def anchor_diagnostics(directory):
+    """Evaluate fixed A/G controls and describe verifier overlap on the same official point identities."""
+    labels = np.load(directory/'labels.npy', mmap_mode='r')
+    original = np.load(directory/'scores.npy', mmap_mode='r')
+    positive = labels == 1
+    controls = {k:np.empty(len(labels),np.float64) for k in 'AG'}
+    overlap = np.empty(len(labels), np.uint8)
+    data = p.Scans(p.screen_population())
+    ranges, instances, scan_ids = [], [], []
+    offset = 0
+    for i in range(len(data)):
+        raw = data[i]
+        with np.load(directory / f'{i:04}.npz') as sh:
+            good = raw['targets'] >= 0
+            stop = offset+good.sum()
+            if not np.array_equal(sh['slots'], raw['slots']) or not np.array_equal(labels[offset:stop],raw['targets'][good]):
+                raise ValueError("Misaligned anchor diagnostics")
+            for key in controls:
+                controls[key][offset:stop] = sh[key][good]
+            overlap[offset:stop] = np.sum([sh[k][good]>0 for k in 'ECL'],axis=0)
+            mask = raw['targets'] == 1
+            ranges.append(np.linalg.norm(raw['xyzi'][mask,:3],axis=1))
+            instances.append(raw['instance'][mask])
+            scan_ids.append(np.full(mask.sum(),i))
+            offset = stop
+    r = np.concatenate(ranges)
+    ids = np.column_stack((np.concatenate(scan_ids),np.concatenate(instances)))
+    valid_id = ids[:,1] > 0
+    controls['A+G'] = controls['A'] + controls['G']
+    stats = {}
+    for name, x in dict(controls, original=original).items():
+        metrics = p.rank_metrics(x[~positive],x[positive])
+        cutoff = fpr_cutoff(x,labels)
+        hits = x[positive] > cutoff
+        stats[name] = dict(metrics=metrics, recovered=int(hits.sum()), false_alarms=int((x[~positive]>cutoff).sum()),
+                           median_range_detected_m=float(np.median(r[hits])) if hits.any() else None,
+                           median_range_missed_m=float(np.median(r[~hits])) if (~hits).any() else None,
+                           instances_with_hit=len(np.unique(ids[valid_id & hits],axis=0)),
+                           total_nonzero_instances=len(np.unique(ids[valid_id],axis=0)))
+    p.write_json(directory/'controls.json',dict(readouts=stats, verifier_active_count={
+        k:np.bincount(overlap[mask],minlength=4).tolist() for k,mask in [('normal',~positive),('anomaly',positive)]}))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     tasks = parser.add_subparsers(dest="task", required=True)
@@ -3483,6 +3526,7 @@ if __name__ == "__main__":
     evidence.add_argument("output", type=Path)
     tasks.add_parser("normal-cache").add_argument("directory", type=Path)
     tasks.add_parser("development-support").add_argument("directory", type=Path)
+    tasks.add_parser("anchor-diagnostics").add_argument("directory", type=Path)
     compare = tasks.add_parser("compare")
     compare.add_argument("anchor", type=Path)
     compare.add_argument("normal", type=Path)
@@ -3493,7 +3537,9 @@ if __name__ == "__main__":
     compare.add_argument("--half-seed", type=int)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "compare":
+        if args.task == "anchor-diagnostics":
+            anchor_diagnostics(args.directory)
+        elif args.task == "compare":
             compare_readouts(args.anchor,args.normal,args.destination,args.inputs,args.orientation,args.half_seed,args.family)
         elif args.task == "normal-cache":
             normal_cache(args.directory)
