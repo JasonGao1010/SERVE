@@ -3441,6 +3441,10 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed, fam
         cx = np.concatenate(calibration[k])
         threshold = np.quantile(cx,.99,method='higher')
         by_frame = [float((v>threshold).mean()) for v in calibration[k]]
+        # Alternate temporal strata to test transfer of the sampled normal cutoff.
+        blocks = [np.concatenate(calibration[k][j::2]) for j in (0,1)]
+        split_cutoffs = [float(np.quantile(b,.99,method='higher')) for b in blocks]
+        transfer = [float((blocks[1-j]>v).mean()) for j,v in enumerate(split_cutoffs)]
         stats[k] = dict(metrics=metrics, empirical_cutoff=float(cutoff), false_positives=int(alarm[~positive].sum()),
                         added_fp=int((alarm & ~anchor_alarm & ~positive).sum()),
                         removed_fp=int((~alarm & anchor_alarm & ~positive).sum()),
@@ -3449,6 +3453,8 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed, fam
                         cohorts={c:[int((m&detects).sum()),int(m.sum())] for c,m in cohorts.items()},
                         calibration=dict(points=len(cx),threshold=float(threshold), fpr=float((cx>threshold).mean()),
                                          frame_fpr_range=[min(by_frame),max(by_frame)],
+                                         alternating_stratum_cutoffs=split_cutoffs,
+                                         opposite_stratum_fpr=transfer,
                                          development_fp=int((x[~positive]>threshold).sum()),
                                          development_tp=int((x[positive]>threshold).sum())))
         if k == 'original':
