@@ -3134,6 +3134,7 @@ def export_evidence(population, index, destination):
     config = p.paper_config()
     raw, record = p.evidence_frame(population, index)
     sample = p.to_device(p.voxelize(raw["xyzi"]), "cuda")
+    model = load_model(p.ROOT / "model.pt")
     p.record_evidence(model, sample, raw, record, population, index, destination, config["model_sha256"])
 
 
