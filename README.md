@@ -24,7 +24,7 @@ To refit the conditional-reference and local-shape heads from the supplied inter
 
 ## Progressive research on AR
 
-Read [program.md](program.md) for the research question, populations and decision rules, [the readiness report](docs/readiness.md) for asset provenance and measured limits, and [results.tsv](results.tsv) for the experiment ledger. The original 1,960-frame validation command includes five reserved sequences and is for archive reproduction only.
+Read [program.md](program.md) for the research question, populations and decision rules, [the readiness report](docs/readiness.md) for asset provenance and measured limits, and [results.tsv](results.tsv) for the experiment ledger. The original 1,960-frame validation command includes the 1,768 reserved frames. Its explicit archive mode requires separate authorization.
 
 After activating the environment and setting STU_ROOT above, the following commands inspect one retained frame. Use fresh output names. Evidence indices are zero-based within the named population. A shard contains native-precision discrepancies, calibrated A/G/D/E/C/L, four reference IDs, semantic output, final scores and original return slots. Training selects valid normal queries separately.
 
@@ -36,7 +36,17 @@ python prepare.py diagnose assets/runs/check/frame.npz
 To establish the retained checkpoint's development baseline **after campaign launch**:
 
 ```bash
-python -u train.py validate assets/runs/anchor-fast --population dev-192 --save-evidence
+python -u train.py validate assets/runs/anchor-192 --population dev-192 --save-evidence
 ```
 
 The anchor writes evidence and official pooled predictions in one pass. All campaign comparisons use the fixed 192 frames. Final evaluation of the complete and reserved populations requires separate authorization after model selection.
+
+Prepare normal evidence and verify the spatial replay once. Use the committed readout on these caches for subsequent CPU comparisons.
+
+```bash
+python train.py normal-cache assets/runs/normal-192
+python train.py development-support assets/runs/anchor-192
+python train.py compare assets/runs/anchor-192 assets/runs/normal-192 assets/runs/calibrated
+```
+
+The fit uses up to 4,096 uniformly sampled valid normal returns in each of the 350 fitting scans. Sampled calibration retains every eligible normal return in 32 equally spaced temporal strata of sequence 201. The comparison reports the sampled cutoff separately from the retained detector's original deployment cutoff. For a matched half-sample fit pass `--half-seed 206`. For an orientation control pass `--orientation upper`. To isolate clipping of the local verifier measurements use `--inputs continuous` with the same orientation.

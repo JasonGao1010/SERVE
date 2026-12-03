@@ -3400,6 +3400,8 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed):
         alarm = x > cutoff
         detects = alarm[positive]
         detections[k] = detects
+        if k == 'original':
+            anchor_alarm = alarm
         boot[k] = sequence_ap(x,labels,slices,weights)
         if abs(boot[k][0]-metrics['AP'])>1e-9:
             raise ValueError("Sequence recomputation differs from official AP")
@@ -3407,6 +3409,8 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed):
         threshold = np.quantile(cx,.99,method='higher')
         by_frame = [float((v>threshold).mean()) for v in calibration[k]]
         stats[k] = dict(metrics=metrics, empirical_cutoff=float(cutoff), false_positives=int(alarm[~positive].sum()),
+                        added_fp=int((alarm & ~anchor_alarm & ~positive).sum()),
+                        removed_fp=int((~alarm & anchor_alarm & ~positive).sum()),
                         ties=int((x[~positive]==cutoff).sum()), detected=int(detects.sum()),
                         new=int((detects&~detections['original']).sum()), lost=int((~detects&detections['original']).sum()),
                         cohorts={c:[int((m&detects).sum()),int(m.sum())] for c,m in cohorts.items()},
@@ -3414,6 +3418,12 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed):
                                          frame_fpr_range=[min(by_frame),max(by_frame)],
                                          development_fp=int((x[~positive]>threshold).sum()),
                                          development_tp=int((x[positive]>threshold).sum())))
+        if k == 'original':
+            paper_cutoff = p.paper_config()['normal_score_cutoff']['threshold']
+            stats[k]['archive_threshold'] = dict(threshold=paper_cutoff, calibration_fp=int((cx>paper_cutoff).sum()),
+                                                  development_fp=int((x[~positive]>paper_cutoff).sum()),
+                                                  development_tp=int((x[positive]>paper_cutoff).sum()))
+
     intervals = {a+'-'+b: np.quantile((boot[a]-boot[b])[1:],[.025,.5,.975]).tolist()
                  for a,b in [('independent','original'),('joint','original'),('joint','independent')]}
     result = dict(revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
