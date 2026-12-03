@@ -3173,6 +3173,98 @@ def refit(destination):
         raise ValueError("Refitted tensors differ: " + ", ".join(changed))
 
 
+CALIBRATED = ("A", "G", "D", "E", "C", "L")
+CONTINUOUS = CALIBRATED[:2] + ("joint_distance", "feature_error", "reference_surprise", "shape_surprise")
+CAL_FRAMES = (np.arange(32) * 2 + 1) * 682 // 64
+
+
+def spatial_support(xyzi, semantic):
+    neighbors, distances = other_neighbors(xyzi[:, :3], 32)
+    near = neighbors[:, :8]
+    valid = (distances[:, :8] <= 1.) & (semantic[near] == semantic[:, None])
+    return np.where(valid, near, -1)
+
+
+def spatial_median(values, support):
+    neighbors = np.where(support >= 0, values[support], np.nan)
+    return np.nanmedian(np.column_stack((values, neighbors)), axis=1)
+
+
+@torch.inference_mode()
+def normal_cache(output):
+    """Uniform valid normal returns within each fitting scan; all calibration normals on fixed time strata."""
+    import time
+    start = time.monotonic()
+    cfg = p.paper_config()
+    fit, cal = p.stu_normal_split()
+    model = load_model(p.ROOT / "model.pt")
+    output.mkdir(parents=True, exist_ok=True)
+    p.disk_check(1_000_000_000, output)
+    for role, records, indices in [('fit', fit.records, range(350)), ('calibration', cal.records, CAL_FRAMES)]:
+        for i in indices:
+            path = output / f"{role}-{i:04}.npz"
+            record = records[i]
+            meta = dict(scan=record['scan'], scan_sha256=record['scan_sha256'], label_sha256=record['label_sha256'],
+                        checkpoint=cfg['model_sha256'], producer_source=p.producer_source(), prepare_source=p.digest(p.__file__),
+                        producer_revision=p.PRODUCER_REVISION, population=role, index=i, seed=p.SEED)
+            if path.exists():
+                with np.load(path) as shard:
+                    if any(shard[k].item() != v for k, v in meta.items()):
+                        raise ValueError(f"Stale normal evidence {path}")
+                continue
+            raw = p.read_normal_record(record)
+            evidence = {}
+            result = model.predict(p.to_device(p.voxelize(raw['xyzi']), 'cuda'), evidence=evidence)
+            rows = np.flatnonzero(raw['normal'])
+            if role == 'fit':
+                rng = np.random.default_rng([p.SEED, i])
+                rows = np.sort(rng.choice(rows, min(4096, len(rows)), replace=False))
+            else:
+                meta.update(support=spatial_support(raw['xyzi'], result['semantic'].cpu().numpy()), eligible=rows)
+                rows = np.arange(len(raw['slots']))
+            arrays = {k: evidence[k].cpu().numpy()[rows] for k in dict.fromkeys(CALIBRATED + CONTINUOUS)}
+            arrays.update(score=result['score'].cpu().numpy()[rows], slots=raw['slots'][rows])
+            # Recheck host space per block; publish complete individual shards atomically.
+            if i % 25 == 0 or role == 'calibration':
+                p.disk_check(50_000_000, output)
+                print(role, i, round(time.monotonic()-start, 1), flush=True)
+            import tempfile, os
+            with tempfile.NamedTemporaryFile(dir=output) as tmp:
+                np.savez(tmp, **meta, **arrays)
+                tmp.flush()
+                os.link(tmp.name, path)
+
+
+def development_support(anchor):
+    """Reuse exact neighborhood membership for every readout; verify direct-score replay and original slots."""
+    data = p.Scans(p.screen_population())
+    cfg = p.paper_config()
+    dest = anchor / 'support'
+    dest.mkdir(exist_ok=True)
+    labels, scores = [np.load(anchor / f'{name}.npy', mmap_mode='r') for name in ('labels', 'scores')]
+    offset = 0
+    for i, record in enumerate(data.records):
+        raw = data[i]
+        use = np.flatnonzero(raw['targets'] >= 0)
+        sl = slice(offset, offset + len(use))
+        with np.load(anchor / f'{i:04}.npz') as sh:
+            expected = dict(scan_sha256=record['scan_sha256'], label_sha256=record['label_sha256'],
+                            checkpoint=cfg['model_sha256'], producer_source=p.producer_source(), prepare_source=p.digest(p.__file__),
+                            index=i, population='dev-192')
+            if any(sh[k].item() != v for k,v in expected.items()) or not np.array_equal(sh['slots'], raw['slots']):
+                raise ValueError(f"Invalid anchor identities at {i}")
+            near = spatial_support(raw['xyzi'], sh['semantic'])
+            inner = sh['D'] + np.maximum.reduce([sh[k] for k in 'ECL'])
+            replay = (sh['A'] + sh['G'] + spatial_median(inner, near)).astype(np.float32)
+            if not (np.array_equal(replay, sh['score']) and np.array_equal(replay[use], scores[sl])
+                    and np.array_equal(raw['targets'][use], labels[sl])):
+                raise ValueError(f"Replay or official population differs at {i}")
+            p.save_evidence(dest / f'{i:04}.npz', dict(support=near, eligible=use, anchor_sha256=p.digest(anchor / f'{i:04}.npz')))
+        offset = sl.stop
+    if offset != len(labels) or offset != 18_904_679 or labels.sum() != 8450:
+        raise ValueError("Pooled development identity differs")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     tasks = parser.add_subparsers(dest="task", required=True)
@@ -3189,9 +3281,15 @@ if __name__ == "__main__":
     evidence.add_argument("population", choices=("fit", "calibration", "dev-192"))
     evidence.add_argument("index", type=int)
     evidence.add_argument("output", type=Path)
+    tasks.add_parser("normal-cache").add_argument("directory", type=Path)
+    tasks.add_parser("development-support").add_argument("directory", type=Path)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "predict":
+        if args.task == "normal-cache":
+            normal_cache(args.directory)
+        elif args.task == "development-support":
+            development_support(args.directory)
+        elif args.task == "predict":
             scores = predict(load_model(args.checkpoint), args.scan)
             with args.output.open("xb") as handle:
                 scores.tofile(handle)
