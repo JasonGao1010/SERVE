@@ -430,3 +430,22 @@ def development_population(full):
         # Midpoints of equal-width temporal rank strata, using integer arithmetic.
         indices.extend(ordered[(2*j + 1)*len(ordered)//(2*count)] for j in range(count))
     return subset_manifest(full, sorted(indices))
+
+
+# Screening has a fixed wall-clock budget. Validation, initialization and
+# calibration are timed separately from optimization.
+SCREEN_SECONDS = 300
+
+
+def screen_population():
+    """Sample up to two temporal strata per sequence inside the existing development set."""
+    dev = development_population(load_manifest(VALIDATION, "val"))
+    by_sequence = {}
+    for i, row in enumerate(dev["records"]):
+        by_sequence.setdefault(row["sequence"], []).append(i)
+    selected = []
+    for indices in by_sequence.values():
+        ordered = sorted(indices, key=lambda i: dev["records"][i]["frame"])
+        n = min(len(ordered), 2)
+        selected.extend(ordered[(2*j + 1)*len(ordered)//(2*n)] for j in range(n))
+    return subset_manifest(dev, sorted(selected))

@@ -21,6 +21,7 @@ def load_model(checkpoint):
         raise ValueError("Prediction requires a trained AGFormer checkpoint")
     model = AGFormer(saved["variant"])
     model.load_state_dict(saved["model"])
+    model.settings = saved.get("settings", {})
     model.threshold = float(saved["threshold"])
     if not np.isfinite(model.threshold):
         raise ValueError("Invalid normal calibration threshold")
