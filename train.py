@@ -3274,7 +3274,7 @@ def development_support(anchor):
         raise ValueError("Pooled development identity differs")
 
 
-def fit_evidence(directory, fields, seed):
+def fit_evidence(directory, fields, seed, family):
     """Estimate a Gaussian in standardized evidence coordinates, with a fixed covariance ridge."""
     import time
     start = time.perf_counter()
@@ -3302,6 +3302,14 @@ def fit_evidence(directory, fields, seed):
                        zero=(x==0).mean(axis=0).tolist(), unit=(x==1).mean(axis=0).tolist(),
                        eigenvalues=np.linalg.eigvalsh(corr).tolist(), correlation=corr.tolist(),
                        center=center.tolist(), scale=scale.tolist())
+    if family == 'distill':
+        from scipy.optimize import nnls
+        verifier = x[:,3:]
+        target = verifier.max(axis=1)
+        coefficients, _ = nnls(verifier, target)
+        diagnostics.update(coefficients=coefficients.tolist(),
+                           verifier_overlap=float(((verifier>0).sum(axis=1)>1).mean()),
+                           inner_fit_rmse=float(np.sqrt(np.mean((verifier @ coefficients-target)**2))))
     covariance = corr + .001*np.eye(len(fields))
     return center, scale, covariance, diagnostics, time.perf_counter()-start
 
@@ -3332,6 +3340,15 @@ def evidence_scores(x, support, fit, orientation):
     return results
 
 
+def additive_scores(x, support, fit, orientation):
+    """Distill only the max(E,C,L) term on normal data; fixed additive control uses unit coefficients."""
+    results = {}
+    for name, weights in [('sum', np.ones(3)), ('distilled', fit[3]['coefficients'])]:
+        local = x[:,2] + x[:,3:] @ weights
+        results[name] = (x[:,0] + x[:,1] + spatial_median(local, support)).astype(np.float32)
+    return results
+
+
 def fpr_cutoff(scores, labels):
     normal = scores[labels == 0]
     pivot = len(normal) - len(normal)//100 - 1
@@ -3353,16 +3370,20 @@ def sequence_ap(scores, labels, slices, weights):
     return 100*(increments*precision).sum(axis=1)/increments.sum(axis=1)
 
 
-def compare_readouts(anchor, normal, destination, inputs, orientation, seed):
+def compare_readouts(anchor, normal, destination, inputs, orientation, seed, family):
     import subprocess, time
     start = time.perf_counter()
     destination.mkdir(parents=True, exist_ok=False)
     fields = CALIBRATED if inputs == 'calibrated' else CONTINUOUS
-    fit = fit_evidence(normal, fields, seed)
+    if family == 'distill' and (inputs != 'calibrated' or orientation != 'two-sided'):
+        raise ValueError("The distillation target requires the original calibrated channels")
+    names = ('sum','distilled') if family == 'distill' else ('independent','joint')
+    score_pair = additive_scores if family == 'distill' else evidence_scores
+    fit = fit_evidence(normal, fields, seed, family)
     labels, original = [np.load(anchor/f'{name}.npy', mmap_mode='r') for name in ('labels','scores')]
     records = p.screen_population()['records']
     offsets = np.r_[0,np.cumsum([r['anomaly']+r['normal'] for r in records])]
-    scores = {name: np.empty(len(labels), np.float32) for name in ['independent','joint']}
+    scores = {name: np.empty(len(labels), np.float32) for name in names}
     controls = {k:np.empty(len(labels),np.float64) for k in ('A','G')}
     confident = np.empty(len(labels),bool)
     phase = time.perf_counter()
@@ -3373,7 +3394,7 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed):
                 raise ValueError("Development cache identity changed")
             use, near = sp['eligible'], sp['support']
             sl = slice(offsets[i],offsets[i+1])
-            res = evidence_scores(np.column_stack([sh[k] for k in fields]), near, fit, orientation)
+            res = score_pair(np.column_stack([sh[k] for k in fields]), near, fit, orientation)
             for name in scores:
                 scores[name][sl] = res[name][use]
             for k in controls:
@@ -3386,7 +3407,7 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed):
         with np.load(normal / f'calibration-{i:04}.npz') as sh:
             if sh['producer_source'].item() != p.producer_source() or sh['index'].item() != i:
                 raise ValueError("Calibration producer or identity changed")
-            res = evidence_scores(np.column_stack([sh[k] for k in fields]), sh['support'], fit, orientation)
+            res = score_pair(np.column_stack([sh[k] for k in fields]), sh['support'], fit, orientation)
             for k,x in dict(original=sh['score'],**res).items():
                 calibration[k].append(x[sh['eligible']])
     cal_seconds = time.perf_counter()-phase
@@ -3434,9 +3455,9 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed):
                                                   development_tp=int((x[positive]>paper_cutoff).sum()))
 
     intervals = {a+'-'+b: np.quantile((boot[a]-boot[b])[1:],[.025,.5,.975]).tolist()
-                 for a,b in [('independent','original'),('joint','original'),('joint','independent')]}
+                 for a,b in [(names[0],'original'),(names[1],'original'),(names[1],names[0])]}
     result = dict(revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
-                  checkpoint=p.paper_config()['model_sha256'], fields=fields, orientation=orientation, seed=seed,
+                  checkpoint=p.paper_config()['model_sha256'], fields=fields, family=family, orientation=orientation, seed=seed,
                   normal_fit=fit[3], statistics=stats, paired_sequence_ap=intervals,
                   fit_seconds=fit[4], development_seconds=dev_seconds, calibration_seconds=cal_seconds,
                   metric_seconds=time.perf_counter()-phase, wall_seconds=time.perf_counter()-start)
@@ -3468,11 +3489,12 @@ if __name__ == "__main__":
     compare.add_argument("destination", type=Path)
     compare.add_argument("--inputs", choices=("calibrated","continuous"), default="calibrated")
     compare.add_argument("--orientation", choices=("two-sided","upper"), default="two-sided")
+    compare.add_argument("--family", choices=("gaussian", "distill"), default="gaussian")
     compare.add_argument("--half-seed", type=int)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
         if args.task == "compare":
-            compare_readouts(args.anchor,args.normal,args.destination,args.inputs,args.orientation,args.half_seed)
+            compare_readouts(args.anchor,args.normal,args.destination,args.inputs,args.orientation,args.half_seed,args.family)
         elif args.task == "normal-cache":
             normal_cache(args.directory)
         elif args.task == "development-support":
