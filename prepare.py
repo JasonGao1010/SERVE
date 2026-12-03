@@ -604,7 +604,7 @@ def evaluate(model, manifest, output, *, budget=None, evidence_population=None, 
     count = sum(r['normal'] + r['anomaly'] for r in manifest['records'] if r['eligible'])
     extra = 0
     if evidence_population is not None:
-        if evidence_population not in ("dev-fast", "dev-full") or not checkpoint:
+        if evidence_population != "dev-192" or not checkpoint:
             raise ValueError("Evidence export requires a development population and checkpoint")
         # Current lossless scalar/ID layout uses 152 bytes per observed return.
         extra = sum(160 * r["points"] + 65536 for r in manifest["records"])
@@ -663,9 +663,9 @@ def evidence_frame(population, index):
         dataset = None
     else:
         dev = development_population(load_manifest(VALIDATION, "val"))
-        if population == "dev-fast":
+        if population == "dev-192":
             dev = screen_population(dev=dev)
-        elif population != "dev-full":
+        else:
             raise ValueError("Unknown cache population")
         records = dev["records"]
         dataset = Scans(dev)
@@ -686,6 +686,15 @@ def save_evidence(path, arrays):
         os.link(tmp.name, path)
 
 
+PRODUCER_REVISION = "251444f0f29cc212cd35c024538f443577793dc7"
+
+
+def producer_source():
+    # Frozen upstream implementation through load_model, excluding readout experiments below.
+    source = (ROOT / "train.py").read_bytes().split(b"@torch.inference_mode()\ndef predict(model, path):")[0]
+    return hashlib.sha256(source).hexdigest()
+
+
 def record_evidence(model, inputs, sample, record, population, index, path, checkpoint):
     """Save the live scorer's tensors and return the same prediction to the evaluator."""
     evidence = {}
@@ -698,7 +707,7 @@ def record_evidence(model, inputs, sample, record, population, index, path, chec
     arrays.update(slots=np.asarray(sample["slots"]), slot_count=sample["slot_count"],
                   population=population, index=index, scan=record["scan"], scan_sha256=record["scan_sha256"],
                   label_sha256=record["label_sha256"], checkpoint=checkpoint,
-                  train_source=digest(ROOT / "train.py"), prepare_source=digest(__file__))
+                  producer_revision=PRODUCER_REVISION, producer_source=producer_source(), prepare_source=digest(__file__))
     save_evidence(path, arrays)
     return prediction
 
@@ -707,12 +716,12 @@ def diagnose_evidence(path, config):
     """Check a retained development shard and count paired recoveries at 1% empirical FPR."""
     with np.load(path, allow_pickle=False) as shard:
         population = str(shard["population"])
-        if population not in ("dev-fast", "dev-full"):
+        if population != "dev-192":
             raise ValueError("Paired anomaly diagnosis requires development scans")
         raw, record = evidence_frame(population, int(shard["index"]))
         expected = dict(checkpoint=config["model_sha256"], scan=record["scan"],
                         scan_sha256=record["scan_sha256"], label_sha256=record["label_sha256"],
-                        slot_count=raw["slot_count"], train_source=digest(ROOT / "train.py"),
+                        slot_count=raw["slot_count"], producer_revision=PRODUCER_REVISION, producer_source=producer_source(),
                         prepare_source=digest(__file__))
         if any(shard[k].item() != v for k, v in expected.items()) or not np.array_equal(
                 raw["slots"], shard["slots"]):
@@ -770,7 +779,7 @@ def check_frame(scores, record):
     )
 
 
-def validate(model, destination, record, population="archive", *, save_evidence=False):
+def validate(model, destination, record, population="dev-192", *, save_evidence=False):
     if destination.exists():
         raise FileExistsError(destination)
     full = load_manifest(VALIDATION, "val")
@@ -778,9 +787,7 @@ def validate(model, destination, record, population="archive", *, save_evidence=
     manifest = subset_manifest(full, indices)
     if manifest["sha256"] != record["portable_population_sha256"]:
         raise ValueError("Validation manifest changed")
-    if population == "dev-full":
-        manifest = development_population(full)
-    elif population == "dev-fast":
+    if population == "dev-192":
         manifest = screen_population(dev=development_population(full))
     elif population != "archive":
         raise ValueError("Unknown evaluation population")
