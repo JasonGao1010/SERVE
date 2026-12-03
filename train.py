@@ -1,5 +1,6 @@
 """SERVE detector and normal-only fitting from the retained model."""
 
+import argparse
 import math
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -7,10 +8,12 @@ import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
+from threadpoolctl import threadpool_limits
 from torch_scatter import segment_csr
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 from vendor.litept.model import LitePT
+import prepare as p
 from prepare import FIT_FRAMES, INITIAL, QUERIES, SEED, voxelize, file_sha256, to_device, GRID_SIZE, ANGULAR_NEIGHBORS
 
 HYPOTHESIS_CHUNK = 1024
@@ -3068,3 +3071,96 @@ class NeighborFit:
 
     def finish(self):
         pass
+
+
+def load_model(checkpoint):
+    p.seed_all(p.SEED)
+    torch.set_num_threads(p.THREADS)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    model = Model().cuda().eval()
+    model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True), strict=True)
+    return model
+
+
+def prepare_input(path):
+    raw = Path(path).read_bytes()
+    if not raw or len(raw) % 16:
+        raise ValueError("Expected nonempty little-endian float32 XYZI records")
+    points = np.frombuffer(raw, dtype="<f4").reshape(-1, 4)
+    if not np.isfinite(points).all():
+        raise ValueError("Nonfinite scan")
+    actual = np.any(points[:, :3] != 0, axis=1)
+    inputs = p.to_device(p.voxelize(points[actual]), "cuda") if actual.any() else None
+    return actual, inputs
+
+
+@torch.inference_mode()
+def predict(model, path):
+    actual, inputs = prepare_input(path)
+    result = np.zeros(len(actual), "<f4")
+    if inputs is not None:
+        result[actual] = model.predict(inputs)["score"].float().cpu().numpy()
+    if not np.isfinite(result).all():
+        raise ValueError("Nonfinite prediction")
+    return result
+
+
+def refit(destination):
+    if destination.exists():
+        raise FileExistsError(destination)
+    p.seed_all(p.SEED)
+    torch.set_num_threads(p.THREADS)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cudnn.benchmark = False
+    experiment = NeighborFit(p.stu_normal_split())
+    weights = torch.load(
+        p.ROOT / "intermediate.pt", map_location="cpu", weights_only=True
+    )
+    experiment.load_retained(weights)
+    if (
+        experiment.needs_view_fit
+        or experiment.needs_context_fit
+        or not experiment.needs_support_fit
+        or not experiment.needs_fine_fit
+    ):
+        raise ValueError("Unexpected intermediate checkpoint")
+    experiment.warmup()
+    experiment.step(0, 0)
+    experiment.finish()
+    with destination.open("xb") as handle:
+        torch.save(experiment.model.state_dict(), handle)
+    final = torch.load(p.ROOT / "model.pt", map_location="cpu", weights_only=True)
+    state = experiment.model.cpu().state_dict()
+    changed = [name for name in state if not torch.equal(state[name], final[name])]
+    print(
+        f"{len(state) - len(changed)}/{len(state)} tensors match the distributed final state."
+    )
+    if changed:
+        raise ValueError("Refitted tensors differ: " + ", ".join(changed))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    tasks = parser.add_subparsers(dest="task", required=True)
+    score = tasks.add_parser("predict", help="Score one XYZI scan in its original slot order")
+    score.add_argument("scan", type=Path)
+    score.add_argument("output", type=Path)
+    score.add_argument("--checkpoint", type=Path, default=p.ROOT / "model.pt")
+    tasks.add_parser("refit", help="Reproduce the final fitting stages").add_argument("checkpoint", type=Path)
+    tasks.add_parser("validate", help="Run historical full-validation evaluation").add_argument("directory", type=Path)
+    args = parser.parse_args()
+    with threadpool_limits(limits=p.THREADS):
+        if args.task == "predict":
+            scores = predict(load_model(args.checkpoint), args.scan)
+            with args.output.open("xb") as handle:
+                scores.tofile(handle)
+        elif args.task == "validate":
+            record = p.paper_config()
+            p.validate(load_model(p.ROOT / "model.pt"), args.directory.resolve(), record)
+        else:
+            record = p.paper_config()
+            if p.digest(p.ROOT / "intermediate.pt") != record["intermediate_sha256"]:
+                raise ValueError("Intermediate weights changed")
+            refit(args.checkpoint)

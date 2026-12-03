@@ -1,5 +1,6 @@
 """STU data preparation, normal fitting populations and pooled validation metrics."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -587,3 +588,68 @@ def evaluate(model, manifest, output, *, budget=None):
     return dict(metrics=metrics, independent=independent, scans=len(dataset), points=len(labels),
                 manifest_sha256=manifest['sha256'], seconds=time.perf_counter()-start,
                 scope='STU subset AP; not official full-validation AP')
+
+
+def paper_config():
+    config = json.loads((ROOT / "config.json").read_text())
+    if digest(INITIAL) != INITIAL_SHA or digest(ROOT / "model.pt") != config["model_sha256"]:
+        raise ValueError("Model weights changed")
+    return config
+
+
+def check_frame(scores, record):
+    example = record["verification_frame"]
+    frame = read_scan(
+        example["scan"],
+        example["label"],
+        expected=(example["scan_sha256"], example["label_sha256"]),
+    )
+    slots = np.flatnonzero(point_targets(frame) >= 0)
+    if scores.stat().st_size != len(frame.actual) * 4:
+        raise ValueError("Expected exactly one little-endian float32 per original slot")
+    values = np.fromfile(scores, dtype="<f4")
+    if not np.isfinite(values).all() or np.any(values[~frame.actual] != 0):
+        raise ValueError("Output does not preserve the original scan slots")
+    for name, vector in [
+        ("eligible_slots", slots.astype("<i8")),
+        ("eligible_scores", values[slots]),
+    ]:
+        if hashlib.sha256(vector.tobytes()).hexdigest() != example[name + "_sha256"]:
+            raise ValueError(f"Archived {name} disagrees with the output")
+    print(
+        f"Bitwise agreement on {len(slots):,} evaluated returns in {len(values):,} original slots."
+    )
+
+
+def validate(model, destination, record):
+    if destination.exists():
+        raise FileExistsError(destination)
+    full = load_manifest(VALIDATION, "val")
+    indices = [i for i, r in enumerate(full["records"]) if r["eligible"]]
+    manifest = subset_manifest(full, indices)
+    if manifest["sha256"] != record["portable_population_sha256"]:
+        raise ValueError("Validation manifest changed")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # Disk headroom must be measured on the volume receiving the prediction arrays.
+    os.chdir(destination.parent)
+    outcome = evaluate(model, manifest, destination)
+    outcome.update(
+        scope="All eligible STU validation scans",
+        checkpoint_sha256=record["model_sha256"],
+    )
+    write_json(destination / "result.json", outcome)
+    print(json.dumps(outcome["metrics"], indent=2))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    tasks = parser.add_subparsers(dest="task")
+    tasks.add_parser("check-frame", help="Verify archived reference scores").add_argument("scores", type=Path)
+    args = parser.parse_args()
+    record = paper_config()
+    if args.task == "check-frame":
+        check_frame(args.scores, record)
+    else:
+        if digest(ROOT / "intermediate.pt") != record["intermediate_sha256"]:
+            raise ValueError("Intermediate weights changed")
+        print("All three paper checkpoints match the archived digests.")
