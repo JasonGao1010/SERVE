@@ -12,55 +12,89 @@ from .predict import load_model
 from vendor.stu.compute_point_level_ood import PointOODMetricsCalculator
 
 
-def grouped_metrics(scores, groups, cutoff):
-    result = {}
-    for i, name in enumerate(("ID-Correct", "ID-Wrong", "OOD", "ID-no-fine-label")):
-        values = scores[groups == i]
-        result[name] = dict(count=len(values), at_or_above=int((values >= cutoff).sum()),
-                            quantiles_05_50_95=np.quantile(values, [.05, .5, .95]).tolist()
-                            if len(values) else None)
-    return result
+PROTOCOL = "stu206-cohort-v2"
 
 
-def matched_recall(scores, groups):
-    """Interpolate only ties at the OOD cutoff to compare at exactly 95% recall."""
-    positives = scores[groups == 2]
-    # Rank ceil(19*n/20) in descending order, without floating-point rounding.
-    rank = (19 * len(positives) + 19) // 20
-    pivot = len(positives) - rank
-    positives.partition(pivot)
-    threshold = positives[pivot]
-    above = np.count_nonzero(positives > threshold)
-    tied = np.count_nonzero(positives == threshold)
-    fraction = (19 * len(positives) - 20 * above) / (20 * tied)
-    wrong = scores[groups == 1]
-    fpr = ((np.count_nonzero(wrong > threshold) + fraction * np.count_nonzero(wrong == threshold))
-           / len(wrong)) if len(wrong) else None
-    return dict(ood_recall=.95, threshold=float(threshold), tie_acceptance=float(fraction),
-                id_wrong_fpr=fpr, id_wrong_count=len(wrong))
+def matched_recall(positives, wrong):
+    """Apply the same fractional cutoff tie acceptance to both populations."""
+    n = len(positives)
+    pivot = n - (19*n + 19)//20
+    threshold = np.partition(positives, pivot)[pivot]
+    above = int(np.count_nonzero(positives > threshold))
+    tied = int(np.count_nonzero(positives == threshold))
+    fraction = (19*n - 20*above)/(20*tied)
+    wrong_above = int(np.count_nonzero(wrong > threshold))
+    wrong_tied = int(np.count_nonzero(wrong == threshold))
+    return dict(scope="STU 206 frames 360-448, valid fine labels", threshold=float(threshold),
+                ood_count=n, ood_above=above, ood_tied=tied, tie_acceptance=fraction,
+                inclusive_ood_recall=(above+tied)/n, achieved_weighted_recall=(above+fraction*tied)/n,
+                id_wrong_count=len(wrong), wrong_above=wrong_above, wrong_tied=wrong_tied,
+                id_wrong_fpr=(wrong_above+fraction*wrong_tied)/len(wrong) if len(wrong) else None)
+
+
+@torch.inference_mode()
+def normal_cohort(model, destination, reference, positives):
+    records = p.stu_normal_split()[1]
+    identity = p.identity(records)
+    if reference is not None:
+        meta = json.loads((reference/"result.json").read_text())
+        if (meta.get("protocol") != PROTOCOL or meta.get("checkpoint_sha256") != p.BASELINE_SHA
+                or meta.get("normal_population") != identity):
+            raise ValueError("Expected the original AGFormer normal diagnostic cohort")
+        fixed = np.load(reference/"normal_wrong.npy", mmap_mode="r")
+    else:
+        if getattr(model, "checkpoint_sha256", None) != p.BASELINE_SHA:
+            raise ValueError("A candidate requires the original AGFormer reference")
+        fixed = None
+    masks, selected, own_scores = [], [], []
+    class_scores = {6: [], 9: []}
+    confusion = np.zeros((19,19), dtype=np.int64)
+    cursor = 0
+    for record in records:
+        raw = p.read_normal_record(record)
+        valid = raw["fine"] >= 0
+        truth = raw["fine"][valid].astype(np.int64)
+        output = model.predict(p.to_device(p.voxelize(raw["xyzi"]), "cuda"))
+        pred = output["semantic"].cpu().numpy()[valid]
+        score = output["score"].cpu().numpy()[valid]
+        if not np.isfinite(score).all():
+            raise ValueError("Invalid normal diagnostic scores")
+        own = pred != truth
+        stop = cursor + len(truth)
+        if fixed is None:
+            masks.append(own)
+        selected.append(score[own if fixed is None else fixed[cursor:stop]])
+        own_scores.append(score[own])
+        confusion += np.bincount(19*truth+pred, minlength=361).reshape(19,19)
+        for k, chunks in class_scores.items():
+            chunks.append(score[truth == k])
+        cursor = stop
+    if fixed is None:
+        np.save(destination/"normal_wrong.npy", np.concatenate(masks))
+    elif fixed.shape != (cursor,) or fixed.dtype != np.bool_:
+        raise ValueError("Invalid baseline cohort mask")
+    wrong = np.concatenate(selected)
+    np.save(destination/"fixed_wrong_scores.npy", wrong)
+    union = confusion.sum(0)+confusion.sum(1)-confusion.diagonal()
+    return dict(protocol=PROTOCOL, normal_population=identity, fixed_reference_checkpoint=p.BASELINE_SHA,
+                normal_known_miou=float(np.mean(confusion.diagonal()[union>0]/union[union>0])),
+                normal_valid_count=cursor, normal_confusion=confusion.tolist(),
+                matched_recall=matched_recall(positives,np.concatenate(own_scores)),
+                reference_matched_recall=matched_recall(positives,wrong),
+                normal_class_false_positives={name: matched_recall(positives,np.concatenate(class_scores[k]))
+                                             for k,name in ((6,"bicyclist"),(9,"parking"))})
 
 
 @torch.inference_mode()
 def evaluate(model, manifest, destination, reference=None):
     data = p.Scans(manifest)
     count = sum(r["normal"] + r["anomaly"] for r in data.records)
-    reference_groups = None
-    if reference is not None:
-        ref_result = json.loads((reference / "result.json").read_text())
-        if ref_result["manifest_sha256"] != manifest["sha256"]:
-            raise ValueError("Reference groups belong to another evaluation population")
-        reference_groups = np.load(reference / "groups.npy", mmap_mode="r")
-        if reference_groups.shape != (count,):
-            raise ValueError("Reference group count differs")
-    p.disk_check(6 * count + 10000000, destination)
+    p.disk_check(5 * count + 60000000, destination)
     destination.mkdir(parents=True, exist_ok=False)
     def array(name, dtype):
         return np.lib.format.open_memmap(destination / (name + ".npy"), mode="w+", dtype=dtype, shape=(count,))
-    scores, labels, groups = array("scores", "<f4"), array("labels", "i1"), array("groups", "i1")
+    scores, labels = array("scores", "<f4"), array("labels", "i1")
     calculator = PointOODMetricsCalculator()
-    confusion = np.zeros((19,19), dtype=np.int64)
-    # These ID classes have no positive fit labels under the fixed STU 206 split.
-    uncovered = {name: [] for name in ("bicyclist", "parking")}
     inference_seconds = 0.
     cursor = 0
     for i, record in enumerate(data.records):
@@ -82,48 +116,21 @@ def evaluate(model, manifest, destination, reference=None):
         valid = target >= 0
         if not np.array_equal(values, score[valid]) or not np.array_equal(binary, target[valid]):
             raise ValueError("Official point selection differs from semantic diagnostic selection")
-        fine = p.FINE_CLASS[sample["semantic"][valid]]
-        predicted = output["semantic"].cpu().numpy()[valid]
-        for name, k in (("bicyclist", 6), ("parking", 9)):
-            uncovered[name].append(values[(binary == 0) & (fine == k)])
-        mapped = (binary == 0) & (fine >= 0)
-        confusion += np.bincount(19*fine[mapped] + predicted[mapped], minlength=361).reshape(19, 19)
         stop = cursor + len(values)
-        if reference_groups is not None:
-            fixed = reference_groups[cursor:stop]
-            if (not np.array_equal(fixed == 2, binary == 1)
-                    or not np.array_equal(fixed == 3, (binary == 0) & (fine < 0))
-                    or not np.isin(fixed, (0, 1, 2, 3)).all()):
-                raise ValueError("Fixed reference groups disagree with evaluated point labels")
         scores[cursor:stop], labels[cursor:stop] = values, binary
-        groups[cursor:stop] = np.where(binary == 1, 2, np.where(fine < 0, 3, predicted != fine))
         cursor = stop
     if cursor != count:
         raise ValueError("Validation point count changed")
-    for arr in (scores, labels, groups):
+    for arr in (scores, labels):
         arr.flush()
     # Exact pooled ranks, including ties and the official strictly >95% ROC rule.
     metrics = p.rank_metrics(scores[labels == 0], scores[labels == 1])
-    stats = grouped_metrics(scores, groups, metrics["threshold"])
-    wrong, ood = stats["ID-Wrong"], stats["OOD"]
-    union = confusion.sum(0) + confusion.sum(1) - confusion.diagonal()
-    reference_stats = matched_recall(scores, reference_groups if reference_groups is not None else groups)
-    uncovered_report = {}
-    for name, chunks in uncovered.items():
-        values = np.concatenate(chunks)
-        fp = int((values >= metrics["threshold"]).sum())
-        uncovered_report[name] = dict(points=len(values), false_positives=fp,
-                                      fpr_at_official_fpr95=fp/len(values) if len(values) else None)
-    return dict(metrics=metrics, groups=stats, scans=len(data), points=count,
-                id_classes_without_fit_positives=uncovered_report,
-                fixed_reference_checkpoint=(ref_result["checkpoint_sha256"] if reference is not None else None),
-                reference_matched_recall=reference_stats,
-                known_miou=float(np.mean(confusion.diagonal()[union>0] / union[union>0])),
+    positives = scores[labels == 1]
+    return dict(metrics=metrics, scans=len(data), points=count,
                 inference_ms_per_scan=1000 * inference_seconds / len(data),
-                id_wrong_fpr=wrong["at_or_above"] / wrong["count"] if wrong["count"] else None,
-                achieved_ood_recall=ood["at_or_above"] / ood["count"],
-                matched_recall=matched_recall(scores, groups),
-                manifest_sha256=manifest["sha256"], variant=model.variant)
+                achieved_ood_recall=float(np.mean(positives >= metrics["threshold"])),
+                manifest_sha256=manifest["sha256"], variant=model.variant,
+                **normal_cohort(model, destination, reference, positives))
 
 
 def complementary_recall(joint, appearance, geometry, fpr_budget):
@@ -159,13 +166,15 @@ def complementary_recall(joint, appearance, geometry, fpr_budget):
 
 
 def validate(checkpoint, destination, full_validation, concat_result=None, reference=None,
-             appearance_result=None, geometry_result=None):
+             appearance_result=None, geometry_result=None, screen=False):
     full = p.load_manifest(p.VALIDATION, "val")
     manifest = p.subset_manifest(full, [i for i,r in enumerate(full["records"]) if r["eligible"]])
     if manifest["sha256"] != "8aa4e8d9313f7931f01c31ee65984e0bfab5d5a62ee9aaa6d76cd2cd132ca654":
         raise ValueError("Validation manifest changed")
     if not full_validation:
         manifest = p.development_population(full)
+    if screen:
+        manifest = p.screen_population(dev=manifest)
     model = load_model(checkpoint)
     budget = p.trial_budget(model.settings)
     controls = {}
@@ -196,7 +205,9 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("output", type=Path)
     cli.add_argument("--checkpoint", type=Path)
-    cli.add_argument("--full", action="store_true")
+    scope = cli.add_mutually_exclusive_group()
+    scope.add_argument("--full", action="store_true")
+    scope.add_argument("--screen", action="store_true")
     cli.add_argument("--appearance-result", type=Path)
     cli.add_argument("--geometry-result", type=Path)
     cli.add_argument("--concat-result", type=Path)
@@ -212,6 +223,6 @@ if __name__ == "__main__":
         print(json.dumps(report, indent=2))
     elif args.checkpoint:
         validate(args.checkpoint, args.output, args.full, args.concat_result, args.reference,
-                 args.appearance_result, args.geometry_result)
+                 args.appearance_result, args.geometry_result, args.screen)
     else:
         cli.error("Supply --checkpoint for evaluation or --recovery-controls for saved predictions")

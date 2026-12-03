@@ -13,20 +13,20 @@ During a campaign the agent edits train.py. Hold prepare.py, the population defi
 - Fit on normal sequence 206 frames 0–349. Exclude frames 350–359 as a temporal gap. Diagnose normal class NLL and mIoU on 360–448. This measures generalization within one recording. The fit block has positive fine labels for 17 of 19 classes. Bicyclist and parking have no positive fit points. Inspect class support and normal stability when interpreting results.
 - Reserve sequence 201 for threshold calibration. L1 uses eight temporal midpoints for a provisional threshold. L2 and L3 use all 682 frames. Ranking metrics use continuous scores.
 - Reserve entire sequences 137, 141, 144, 146 and 152 (550 eligible scans) for locked evaluation. The other 14 sequences supply 1,410 Dev-Full frames. Selection considered scene length, typical obstacle point counts and sensor range. For example, 141 has median per-frame obstacle range around 24 m, while 137 has about 11 anomaly returns per frame. The manifest has no verified object-type taxonomy or persistent cross-frame object identity. The internal holdout has historical SERVE exposure.
-- Dev-Fast initially uses 192 temporally stratified frames with proportional sequence quotas. Three predeclared same-sequence substitutions within two frames cover all 18 fine classes present on Dev-Full. Dev-Fast contains 8,450 anomalies in 18,904,679 eligible points (0.0447%); Dev-Full contains 61,369 in 138,652,708 (0.0443%). Retain every official valid point. Inspect the selected and full sets' anomaly prevalence, range, point support, semantic coverage and fixed-reference error counts. Subset results and full-population results have separate leaderboards.
+- Dev-Fast initially uses 192 temporally stratified frames with proportional sequence quotas. Three predeclared same-sequence substitutions within two frames remain part of the fixed manifest. Raw inlier codes in anomaly scenes do not establish semantic coverage. Dev-Fast contains 8,450 anomalies in 18,904,679 eligible points (0.0447%); Dev-Full contains 61,369 in 138,652,708 (0.0443%). Retain every official valid point. Inspect the selected and full sets' anomaly prevalence, range, point support, and fixed-reference error counts. Subset results and full-population results have separate leaderboards.
 
 ## Run from the Git root
 
 Use one GPU job at a time. Inspect GPU activity, CPU, memory and host E-drive free space before formal execution. Preserve 10 GB of host headroom. Use a fresh directory for each trial. Large tensors and checkpoints stay under assets/runs/.
 
 ```bash
-source /home/jasongao/Study/Anomaly/.venv/bin/activate
+source /home/jasongao/Study/CVPR/.venv/bin/activate
 export STU_ROOT="$HOME/Data/STU"
 python prepare.py
-python -u train.py assets/runs/l1-base/model.pt --screen
-python -u train.py assets/runs/l1-candidate/model.pt --screen --reference assets/runs/l1-base/screen
-python -u train.py assets/runs/l2-base/model.pt --confirm
-python -u train.py assets/runs/l2-candidate/model.pt --confirm --reference assets/runs/l2-base/dev-full
+python -m serve.evaluate assets/runs/l1-base/screen-v2 --screen --checkpoint assets/runs/l1-base/model.pt
+python -u train.py assets/runs/l1-candidate/model.pt --screen --reference assets/runs/l1-base/screen-v2
+python -u train.py assets/runs/l2-base/model.pt --confirm --reference assets/runs/l1-base/screen-v2
+python -u train.py assets/runs/l2-candidate/model.pt --confirm --reference assets/runs/l1-base/screen-v2
 ```
 
 L1 freezes the encoder and allocates 300 seconds to head training. Before timing, the first run prepares lossless FP32 per-voxel feature shards for the 350 fit frames. Subsequent runs reuse matching shards. Voxel-to-return maps, coordinates and fine labels come from the verified scan each time. Cache only the backbone's 72- and 36-dimensional outputs. Keep candidate projections and joint features live. Calibration and inference use the raw scans. If the encoder, precision or input preparation changes, check cached versus direct outputs before comparing a new series. Augmented inputs require their own identity or raw recomputation. The current fit cache has a conservative 19.85 GB upper bound. Cache preparation is a separate one-time cost.
@@ -34,10 +34,10 @@ L1 freezes the encoder and allocates 300 seconds to head training. Before timing
 L2 uses 1,800 seconds on raw scans, half initially frozen and half joint. L3 uses explicit matched epoch budgets and paired seeds 206, 207 and 208. For example, the command below executes one frozen epoch and one joint epoch. Choose the final budgets from development convergence and specify them before comparing finalists. Training stops at complete scan boundaries. I/O is included in the timed budget. Initialization, normal diagnostics, threshold calibration and evaluation are outside it. Record actual elapsed time and updates per stage.
 
 ```bash
-python -u train.py assets/runs/l3-base-206/model.pt --frozen-epochs 1 --joint-epochs 1 --seed 206
+python -u train.py assets/runs/l3-base-206/model.pt --frozen-epochs 1 --joint-epochs 1 --seed 206 --reference assets/runs/l1-base/screen-v2
 ```
 
-Each trial writes model.pt and either screen/result.json or dev-full/result.json. Preserve the original baseline's group array and metadata per population. Pass its evaluation directory via --reference for every comparison on that population. Report both the candidate's own and the fixed cohort's ID-Wrong false-positive rates at 95% OOD recall. AP, AUROC and FPR95 use percentage units. FPR-ID-Wrong and mIoU use fractions. Report group denominators, parameter count, synchronized inference latency, steps, time and peak device allocation.
+Each trial writes model.pt and either screen/result.json or dev-full/result.json. Protocol stu206-cohort-v2 fixes a single original AGFormer mask of semantic mistakes among valid fine labels in STU 206 frames 360–448. Its identity uses the ordered verified scan and label records. Use the original baseline reference across seeds, levels and populations. Derive each candidate cutoff from the corresponding development population. Accept scores above it and fractionally accept cutoff ties to achieve 95% OOD recall. Apply the same tie fraction to cohort scores. Record above/tied counts, denominator, inclusive and weighted recall. Measure semantic mIoU and class FPR only on the normal diagnostic block. Legacy anomaly-scene fine metrics are invalid. Binary predictions and metrics remain comparable. Report both the candidate's own and the fixed cohort's ID-Wrong false-positive rates at 95% OOD recall. AP, AUROC and FPR95 use percentage units. FPR-ID-Wrong and mIoU use fractions. Report group denominators, parameter count, synchronized inference latency, steps, time and peak device allocation.
 
 ## Establish subset reliability
 
@@ -59,7 +59,7 @@ Use AP as the primary objective. Inspect FPR95, fixed ID-Wrong FPR, complexity a
 The search loop never evaluates the five reserved sequences or hidden test. The repository's historical --full evaluation includes reserved sequences and is outside model selection. Run the following only after final selection. Files are locally readable; strict access isolation requires a separate evaluation environment. Hidden-test submission requires separate authorization.
 
 ```bash
-python prepare.py --locked-checkpoint assets/runs/final/model.pt --output assets/runs/final/locked
+python prepare.py --locked-checkpoint assets/runs/final/model.pt --output assets/runs/final/locked --reference assets/runs/l1-base/screen-v2
 ```
 
 ## Complementarity and representation stability
@@ -76,13 +76,15 @@ Record actual FPR and counts for each model, including cutoff ties. Report joint
 
 ## Campaign operations
 
-Branch from AR at campaign launch. Keep prepare.py, both serve entry points, vendor code, dependencies and data manifests fixed. Commit each candidate before launching its process. Keep decision rows in results.tsv across discards; restore only train.py from the retained revision and commit the restoration. Record the failed candidate commit and the original run log. Preserve reference arrays, accepted checkpoints and evidence needed for outstanding comparisons. Reclaim only reproducible large arrays of completed discarded trials once the recorded comparisons are complete.
+Branch from AR at campaign launch. Keep prepare.py, both serve entry points, vendor code, dependencies and data manifests fixed. Commit each candidate before launching its process. Keep decision rows in results.tsv across discards; restore only train.py from the retained revision and commit the restoration. Record the failed candidate commit and the original run log. Keep the initial weights and the current best checkpoint and full results. Retain the fixed reference mask and metadata, and compact records for all trials. Hold other checkpoints and point arrays only until their pending comparisons finish. Reclaim only reproducible large arrays of completed discarded trials once the recorded comparisons are complete.
 
 Set a whole-process wall limit before each trial, covering cold-cache preparation, diagnostics and evaluation. For example, use the following shell form with a limit selected from measured phase times and available campaign time. An exit code of 124 or forced termination is an incomplete trial; retain the log and record crash with empty metrics. Keep each trial directory unique.
 
 ```bash
 mkdir -p "$run_dir"
-timeout --kill-after=60s "$wall_limit" python -u train.py "$run_dir/model.pt" --screen >"$run_dir/run.log" 2>&1
+timeout --kill-after=60s "$wall_limit" python -u train.py "$run_dir/model.pt" --screen --reference assets/runs/l1-base/screen-v2 >"$run_dir/run.log" 2>&1
 ```
 
 New checkpoints record the source commit; evaluation checks the model and preprocessing files. When source differs, use a detached Git worktree at that commit, the original environment and absolute artifact paths. For older checkpoints without embedded provenance, use the commit recorded in the corresponding trial log. Keep AR as the stable starting point. The five internal holdout sequences are logically reserved on this shared host; physically restricted evaluation requires a separately provisioned environment.
+
+The baseline used /home/jasongao/Study/Anomaly/.venv before that path disappeared. Subsequent trials use /home/jasongao/Study/CVPR/.venv with the versions in requirements.txt, including PyTorch 2.12.0+cu130 and torchvision 0.27.0+cu130. The first cached training frame and first Dev-Fast baseline score array matched elementwise across environments.

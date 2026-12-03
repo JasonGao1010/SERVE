@@ -360,10 +360,13 @@ def train(args):
     if args.output.exists() or (args.output.parent / scope).exists():
         raise FileExistsError(args.output)
     manifest = p.screen_population() if screen else p.development_population(p.load_manifest(p.VALIDATION, "val"))
+    if args.reference is None:
+        raise ValueError("Training trials require --reference to the original baseline normal cohort")
     if args.reference:
         metadata = json.loads((args.reference / "result.json").read_text())
-        if metadata["manifest_sha256"] != manifest["sha256"] or not (args.reference / "groups.npy").is_file():
-            raise ValueError("Fixed reference must contain groups from this evaluation population")
+        if (metadata.get("protocol") != "stu206-cohort-v2" or metadata.get("checkpoint_sha256") != p.BASELINE_SHA
+                or not (args.reference/"normal_wrong.npy").is_file()):
+            raise ValueError("Expected the original baseline STU 206 diagnostic cohort")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     p.seed_all(args.seed)

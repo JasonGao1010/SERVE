@@ -25,9 +25,12 @@ def load_model(checkpoint):
     if not legacy:
         if not isinstance(saved.get("source_commit"), str):
             raise ValueError("Missing checkpoint source revision")
-        model_revision(saved["source_commit"])
+        # The original baseline predates the evaluation-only protocol migration.
+        if p.digest(checkpoint) != p.BASELINE_SHA:
+            model_revision(saved["source_commit"])
     model = AGFormer(saved["variant"], legacy_single=True) if legacy else AGFormer(saved["variant"])
     model.load_state_dict(saved["model"])
+    model.checkpoint_sha256 = p.digest(checkpoint)
     model.source_commit = saved.get("source_commit")
     model.settings = saved.get("settings", {})
     model.threshold = float(saved["threshold"])

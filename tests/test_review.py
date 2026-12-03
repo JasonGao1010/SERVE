@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 
 import prepare as p
-from serve.evaluate import complementary_recall
+from serve.evaluate import complementary_recall, matched_recall
 from vendor.stu.compute_point_level_ood import PointOODMetricsCalculator
 
 
@@ -40,3 +40,15 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(result["operating_points"]["agformer"]["actual_fpr"], 0.)
             self.assertNotEqual(p.trial_budget(dict(confirm=True)), budget)
             self.assertNotEqual(p.trial_budget(dict(confirm=True)), p.trial_budget(dict(frozen_epochs=1,joint_epochs=1)))
+
+    def test_normal_cohort_at_tied_development_threshold(self):
+        positives = np.array([3]*18 + [1,1])
+        wrong = np.array([4,1,1,0,0])
+        result = matched_recall(positives, wrong)
+        self.assertEqual(result["threshold"], 1)
+        self.assertEqual(result["tie_acceptance"], .5)
+        self.assertEqual(result["inclusive_ood_recall"], 1)
+        self.assertEqual(result["achieved_weighted_recall"], .95)
+        self.assertEqual(result["id_wrong_count"], 5)
+        self.assertEqual(result["id_wrong_fpr"], .4)
+        self.assertIsNone(matched_recall(positives, wrong[:0])["id_wrong_fpr"])

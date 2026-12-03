@@ -390,6 +390,8 @@ SEED = 206
 
 THREADS = 4
 
+BASELINE_SHA = "d2d9fc68299a72d6d73e0a5bc7b4a14ee64c4ab85561f4824a0de7c9e08fa860"
+
 INITIAL = ROOT / 'assets/initial.pt'
 
 INITIAL_SHA = 'ed51958b2d6bceda108c35c96e3e6d101cdb11310d4fb2fe92d8e13a9647626d'
@@ -501,11 +503,11 @@ def subset_reliability(directories, reference, repetitions=0):
         if result["manifest_sha256"] != dev["sha256"]:
             raise ValueError(f"Expected Dev-Full predictions in {directory}")
         values = [np.load(directory / (name + ".npy"), mmap_mode="r")
-                  for name in ("scores", "labels", "groups")]
+                  for name in ("scores", "labels")]
         if any(v.shape != (offsets[-1],) for v in values):
             raise ValueError("Prediction population length differs")
         return result, *values
-    _, _, ref_labels, groups = arrays(reference)
+    ref_result, _, ref_labels = arrays(reference)
     if len(directories) < 3 or len(set(d.resolve() for d in directories)) != len(directories):
         raise ValueError("Supply at least three distinct candidate result directories")
     subsets = {n: screen_population(n, dev)["source_record_indices"] for n in (64,128,192,256,512)}
@@ -517,7 +519,11 @@ def subset_reliability(directories, reference, repetitions=0):
     budget = None
     full_ap, report = [], {n: [] for n in subsets}
     for directory in directories:
-        result, scores, labels, _ = arrays(directory)
+        result, scores, labels = arrays(directory)
+        if (result.get("protocol") != "stu206-cohort-v2" or result["fixed_reference_checkpoint"] != ref_result["checkpoint_sha256"]
+                or result["normal_population"] != ref_result["normal_population"]):
+            raise ValueError("Normal diagnostic reference mismatch")
+        wrong = np.load(directory/"fixed_wrong_scores.npy", mmap_mode="r")
         if budget is None:
             budget = result["budget"]
         if result["budget"] != budget:
@@ -528,13 +534,13 @@ def subset_reliability(directories, reference, repetitions=0):
         if repetitions:
             draws = sequence_bootstrap_ap(scores, labels, np.repeat(by_frame, counts), weights)
             full_delta = draws - baseline_draws.setdefault("full", draws)
-        full_fixed = matched_recall(scores, groups)
+        full_fixed = matched_recall(scores[labels==1], wrong)
         for n, indices in subsets.items():
             slices = [slice(offsets[i], offsets[i+1]) for i in indices]
-            s, y, g = (np.concatenate([v[sl] for sl in slices]) for v in (scores, labels, groups))
+            s, y = (np.concatenate([v[sl] for sl in slices]) for v in (scores, labels))
             metrics = rank_metrics(s[y==0], s[y==1])
             report[n].append(dict(candidate=str(directory), AP=metrics["AP"], FPR95=metrics["FPR95"],
-                                  fixed_id_wrong=matched_recall(s,g), full_AP=full_ap[-1],
+                                  fixed_id_wrong=matched_recall(s[y==1],wrong), full_AP=full_ap[-1],
                                   full_FPR95=result["metrics"]["FPR95"], full_fixed_id_wrong=full_fixed))
             if repetitions:
                 sequences = np.repeat(by_frame[indices], np.asarray(counts)[indices])
