@@ -3421,7 +3421,7 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed, fam
     slices = [slice(offsets[a],offsets[b]) for a,b in zip(first[:-1],first[1:])]
     weights = np.random.default_rng(206).multinomial(len(slices), np.full(len(slices),1/len(slices)), size=1000)
     weights = np.vstack([np.ones(len(slices)),weights])
-    boot, stats, detections = {}, {}, {}
+    boot, stats, detections, recall_boot = {}, {}, {}, {}
     for k,x in dict(original=original,**scores).items():
         calc = p.PointOODMetricsCalculator()
         calc.all_scores, calc.all_labels = [x], [labels]
@@ -3430,6 +3430,9 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed, fam
         alarm = x > cutoff
         detects = alarm[positive]
         detections[k] = detects
+        positives = np.array([positive[group].sum() for group in slices])
+        recovered = np.array([(alarm[group] & positive[group]).sum() for group in slices])
+        recall_boot[k] = 100*(weights @ recovered)/(weights @ positives)
         if k == 'original':
             anchor_alarm = alarm
         boot[k] = sequence_ap(x,labels,slices,weights)
@@ -3456,9 +3459,14 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed, fam
 
     intervals = {a+'-'+b: np.quantile((boot[a]-boot[b])[1:],[.025,.5,.975]).tolist()
                  for a,b in [(names[0],'original'),(names[1],'original'),(names[1],names[0])]}
+    recall_intervals = {a+'-'+b: np.quantile((recall_boot[a]-recall_boot[b])[1:],[.025,.5,.975]).tolist()
+                        for a,b in [(names[0],'original'),(names[1],'original'),(names[1],names[0])]}
     result = dict(revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
                   checkpoint=p.paper_config()['model_sha256'], fields=fields, family=family, orientation=orientation, seed=seed,
                   normal_fit=fit[3], statistics=stats, paired_sequence_ap=intervals,
+                  paired_recall_at_fixed_dev_cutoffs=recall_intervals,
+                  joint_pair_new=int((detections[names[1]] & ~detections[names[0]]).sum()),
+                  joint_pair_lost=int((~detections[names[1]] & detections[names[0]]).sum()),
                   fit_seconds=fit[4], development_seconds=dev_seconds, calibration_seconds=cal_seconds,
                   metric_seconds=time.perf_counter()-phase, wall_seconds=time.perf_counter()-start)
     p.write_json(destination/'result.json',result)
