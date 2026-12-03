@@ -3395,6 +3395,7 @@ def sequence_ap(scores, labels, slices, weights):
 
 def compare_readouts(anchor, normal, destination, inputs, orientation, seed, family):
     import subprocess, time
+    revision = subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
     start = time.perf_counter()
     destination.mkdir(parents=True, exist_ok=False)
     fields = CALIBRATED if inputs == 'calibrated' else CONTINUOUS
@@ -3490,7 +3491,7 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed, fam
                  for a,b in [(names[0],'original'),(names[1],'original'),(names[1],names[0])]}
     recall_intervals = {a+'-'+b: np.quantile((recall_boot[a]-recall_boot[b])[1:],[.025,.5,.975]).tolist()
                         for a,b in [(names[0],'original'),(names[1],'original'),(names[1],names[0])]}
-    result = dict(revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
+    result = dict(revision=revision,
                   checkpoint=p.paper_config()['model_sha256'], fields=fields, family=family, orientation=orientation, seed=seed,
                   normal_fit=fit[3], statistics=stats, paired_sequence_ap=intervals,
                   paired_recall_at_fixed_dev_cutoffs=recall_intervals,
