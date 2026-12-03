@@ -110,7 +110,7 @@ class ConditionalFlow(nn.Module):
 
 
 class AGFormer(nn.Module):
-    def __init__(self, variant="agformer"):
+    def __init__(self, variant="agformer", *, legacy_single=False):
         super().__init__()
         if variant not in VARIANTS:
             raise ValueError(f"Unknown AGFormer variant {variant}")
@@ -123,8 +123,10 @@ class AGFormer(nn.Module):
         if variant == "independent":
             self.flows = nn.ModuleList([ConditionalFlow(16), ConditionalFlow(16)])
         else:
-            self.output = nn.Linear(16 if variant in ("appearance", "geometry") else 32, 32)
-            self.flow = ConditionalFlow(32)
+            single = variant in ("appearance", "geometry")
+            width = 16 if single and not legacy_single else 32
+            self.output = nn.Linear(16 if single else 32, width)
+            self.flow = ConditionalFlow(width)
         if variant == "agformer":
             self.attention = JointAttention(16)
 
@@ -254,11 +256,11 @@ class FrozenTaps:
         def bound(r):
             return 432 * (p.data_path(r["scan"]).stat().st_size // 16) + 65536
         remaining = sum(map(bound, missing))
-        p.disk_check(remaining)
+        p.disk_check(remaining, self.directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         for i, record in enumerate(missing):
             if i % 8 == 0:
-                p.disk_check(remaining)
+                p.disk_check(remaining, self.directory)
             sample = inputs(p.read_normal_record(record))
             taps = [t.detach().cpu().contiguous().clone() for t in encoder(sample)]
             if [tuple(t.shape) for t in taps] != [(len(sample["grid"]), d) for d in (72,36)]:
@@ -285,20 +287,65 @@ class FrozenTaps:
 def normal_diagnostics(model, records):
     confusion = np.zeros((CLASSES, CLASSES), dtype=np.int64)
     nll = 0.
+    gram = None
+    class_sums = None
+    norm_sum = 0.
     for record in records:
         raw = p.read_normal_record(record)
         valid = raw["fine"] >= 0
         truth = raw["fine"][valid].astype(np.int64)
-        logits = model(inputs(raw))[torch.from_numpy(valid).cuda()]
+        sample = inputs(raw)
+        z = model.represent(sample, model.encoder(sample))[torch.from_numpy(valid).cuda()]
+        if not len(z):
+            continue
+        logits = torch.cat([model.likelihood(chunk) for chunk in z.split(512)])
+        values = z.double()
+        if gram is None:
+            gram = values.new_zeros(z.shape[1], z.shape[1])
+            class_sums = values.new_zeros(CLASSES, z.shape[1])
+        gram += values.T @ values
+        class_sums.index_add_(0, torch.from_numpy(truth).cuda(), values)
+        norm_sum += values.norm(dim=1).sum().item()
         nll -= logits.gather(1, torch.from_numpy(truth).cuda()[:,None]).double().sum().item()
         pred = logits.argmax(1).cpu().numpy()
         confusion += np.bincount(CLASSES*truth+pred, minlength=CLASSES**2).reshape(CLASSES, CLASSES)
     union = confusion.sum(0) + confusion.sum(1) - confusion.diagonal()
-    return dict(scans=len(records), points=int(confusion.sum()), nll=nll/confusion.sum(),
-                miou=float(np.mean(confusion.diagonal()[union>0]/union[union>0])))
+    count = int(confusion.sum())
+    if not count:
+        raise ValueError("Normal diagnostics require at least one mapped point")
+    center = class_sums.sum(0) / count
+    covariance = gram / count - torch.outer(center, center)
+    eigenvalues = torch.linalg.eigvalsh(covariance).clamp_min(0)
+    variance = eigenvalues.sum().item()
+    positive = eigenvalues[eigenvalues > 0]
+    proportions = positive / positive.sum() if len(positive) else positive
+    rank = (-torch.dot(proportions, proportions.log())).exp().item() if len(positive) else 0.
+    support = confusion.sum(1)
+    present = support > 0
+    weights = torch.from_numpy(support[present]).to(class_sums)
+    means = class_sums[torch.from_numpy(present).cuda()] / weights[:, None]
+    between = ((means-center).square().sum(1) * weights).sum().item() / count
+    return dict(scans=len(records), points=count, nll=float(nll/count),
+                miou=float(np.mean(confusion.diagonal()[union>0]/union[union>0])),
+                latent=dict(dim=len(center), mean_norm=norm_sum/count, total_variance=variance,
+                            effective_rank=rank, between_class_variance_fraction=between/variance if variance else None))
+
+
+def model_revision(expected=None):
+    """Allow unrelated commits while requiring the recorded model and preprocessing source."""
+    revision = (subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=p.ROOT, text=True).strip()
+                if expected is None else expected)
+    if len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
+        raise ValueError("Invalid model source revision")
+    if subprocess.run(["git", "diff", "--quiet", revision, "--", "train.py", "prepare.py", "vendor/litept"],
+                      cwd=p.ROOT).returncode:
+        raise ValueError(f"Model source differs. Evaluate in a worktree at {revision}; commit model edits before training.")
+    return revision
 
 
 def train(args):
+    wall_start = time.monotonic()
+    revision = model_revision()
     screen = args.screen
     timed = screen or args.confirm
     if timed and (args.frozen_epochs is not None or args.joint_epochs is not None):
@@ -333,6 +380,9 @@ def train(args):
         model.encoder.requires_grad_(False)
         cache = FrozenTaps(model.encoder, p.ROOT / "assets/runs/frozen-taps")
         cache.populate(model.encoder, fit)
+    initial_diagnostics = normal_diagnostics(model.eval(), normal_val)
+    model.train()
+    model.encoder.eval()
     teacher = copy.deepcopy(model.encoder).requires_grad_(False) if args.retain_weight and not screen else None
     counts = np.zeros(CLASSES, dtype=np.int64)
     rng = np.random.default_rng(args.seed)
@@ -382,8 +432,8 @@ def train(args):
         calibration = [calibration[(2*j+1)*len(calibration)//16] for j in range(8)]
     diagnostics = normal_diagnostics(model.eval(), normal_val)
     threshold = calibrate(model, calibration)
-    payload = dict(format="agformer-1", variant=args.variant, model=model.state_dict(),
-                   normal_validation=diagnostics, threshold=threshold, class_counts=counts.tolist(),
+    payload = dict(format="agformer-2", source_commit=revision, variant=args.variant, model=model.state_dict(),
+                   initial_normal_validation=initial_diagnostics, normal_validation=diagnostics, threshold=threshold, class_counts=counts.tolist(),
                    settings={k:v for k,v in vars(args).items() if k not in ("output", "reference")},
                    steps=steps, training_seconds=training_seconds, calibration_scans=len(calibration))
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -397,13 +447,16 @@ def train(args):
     from serve.evaluate import evaluate
     destination = args.output.parent / scope
     result = evaluate(model, manifest, destination, reference=args.reference)
-    result.update(normal_validation=diagnostics, level="L1" if screen else "L2" if args.confirm else "L3",
-                  budget=dict(seed=args.seed, screen=screen, frozen_epochs=args.frozen_epochs, joint_epochs=args.joint_epochs),
+    result.update(initial_normal_validation=initial_diagnostics, normal_validation=diagnostics, level="L1" if screen else "L2" if args.confirm else "L3",
+                  budget=p.trial_budget(vars(args)),
                   training_seconds=training_seconds, steps=steps, seed=args.seed,
                   parameters=sum(t.numel() for t in model.parameters()),
                   peak_allocated_mib=torch.cuda.max_memory_allocated()/2**20,
                   checkpoint_sha256=p.digest(args.output),
-                  commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=p.ROOT, text=True).strip())
+                  commit=revision, total_seconds=time.monotonic()-wall_start,
+                  runtime=dict(torch=str(torch.__version__), cuda=torch.version.cuda,
+                               cudnn=torch.backends.cudnn.version(), gpu=torch.cuda.get_device_name(),
+                               packages={name: version(name) for name in ("spconv-cu118","torch_scatter","numpy","scikit-learn")}))
     p.write_json(destination / "result.json", result)
     print(f"{scope}_AP: {result['metrics']['AP']:.6f}", flush=True)
 

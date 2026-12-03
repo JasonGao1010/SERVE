@@ -357,18 +357,29 @@ def seed_all(seed):
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-def host_disk():
+def trial_budget(settings):
+    screen, confirm = settings.get("screen", False), settings.get("confirm", False)
+    return dict(level="L1" if screen else "L2" if confirm else "L3",
+                seconds=SCREEN_SECONDS if screen else CONFIRM_SECONDS if confirm else None,
+                seed=settings.get("seed", SEED), frozen_epochs=settings.get("frozen_epochs"),
+                joint_epochs=settings.get("joint_epochs"))
+
+
+def host_disk(destination=ROOT):
+    from shutil import disk_usage
+    volume = Path(destination).resolve()
+    while not volume.exists():
+        volume = volume.parent
+    local_free = disk_usage(volume).free
     if "microsoft" in Path("/proc/sys/kernel/osrelease").read_text().lower():
         shell = "/mnt/c/Program Files/PowerShell/7/pwsh.exe"
         free = subprocess.check_output([shell, "-NoProfile", "-Command",
                                         "(Get-Volume -DriveLetter E).SizeRemaining"], text=True)
-        return {"SizeRemaining": int(free.strip())}
-    from shutil import disk_usage
-    disk = disk_usage(Path.cwd())
-    return {"Size": disk.total, "SizeRemaining": disk.free}
+        return {"SizeRemaining": min(local_free, int(free.strip()))}
+    return {"SizeRemaining": local_free}
 
-def disk_check(remaining_peak=0):
-    disk = host_disk()
+def disk_check(remaining_peak=0, destination=ROOT):
+    disk = host_disk(destination)
     if disk["SizeRemaining"] < 10_000_000_000 + remaining_peak:
         raise RuntimeError(f"Output volume remaining {disk['SizeRemaining']} bytes cannot cover "
                            f"{remaining_peak} more bytes and the fixed 10 GB reserve")

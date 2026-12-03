@@ -4,7 +4,7 @@ Find the best supported implementation of joint appearance–geometry modeling f
 
 ## Starting point and research freedom
 
-One shared pretrained LitePT supplies decoded appearance and local geometry taps. The initial head uses spatial attention, a class-conditioned flow and negative maximum class log likelihood. Trainable projections, interactions, density family, losses, width, spatial encoding and optimization are experimental variables. Preserve one learned joint mechanism and one absolute known-class support score. Exclude anomaly synthesis, retrieval banks, hand-coded distance rules and score fusion. Keep appearance, geometry, independent, concat and joint controls available. Backbone and tap changes require raw-input confirmation. A failure to beat concat is a valid finding.
+One shared pretrained LitePT supplies decoded appearance and local geometry taps. The initial head uses spatial attention, a class-conditioned flow and negative maximum class log likelihood. Trainable projections, interactions, density family, losses, width, spatial encoding and optimization are experimental variables. Preserve one learned joint mechanism and one absolute known-class support score. Explore learned normal feature templates (class tokens, prototypes or continuous distributions) as a candidate form of guidance. The initial flow conditions on class embeddings and serves as the unguided baseline. Exclude anomaly synthesis, manually constructed retrieval banks, hand-coded distance rules and score fusion. Keep appearance, geometry, independent, concat and joint controls available. Backbone and tap changes require raw-input confirmation. A failure to beat concat is a valid finding.
 
 During a campaign the agent edits train.py. Hold prepare.py, the population definitions, calibration and official point-level metrics fixed within each comparison. Historical SERVE metrics and the former 38/320-frame protocol are separate series. Use the current commands below for this campaign.
 
@@ -61,3 +61,28 @@ The search loop never evaluates the five reserved sequences or hidden test. The 
 ```bash
 python prepare.py --locked-checkpoint assets/runs/final/model.pt --output assets/runs/final/locked
 ```
+
+## Complementarity and representation stability
+
+Test whether geometry recovers unknowns that appearance misses, and vice versa. The shared encoder and XYZI input permit information overlap. Compare matched-capacity and matched-budget controls. Check latent norm, covariance trace, effective rank and between-class variance on the same normal validation block at initialization and after fitting. An improved NLL accompanied by contraction needs examination on development data. Compare architectures within their own latent dimension.
+
+For a fixed pair of appearance-only and geometry-only baselines, use the same normal FPR ceiling (default 1%) across all three models. On the same evaluation population run:
+
+```bash
+python -m serve.evaluate JOINT_DIR --recovery-controls A_DIR G_DIR --fpr-budget 0.01
+```
+
+Record actual FPR and counts for each model, including cutoff ties. Report joint recall in the four fixed OOD cohorts. Compare guided against an unguided, capacity-matched control before attributing a gain to template guidance. Include independent AG in the pilot ranking. Bicyclist and parking remain known classes; report their false positives and eligible denominators separately. Additional training data would change the protocol. Defer dense-to-sparse guidance until the initial comparisons are complete.
+
+## Campaign operations
+
+Branch from AR at campaign launch. Keep prepare.py, both serve entry points, vendor code, dependencies and data manifests fixed. Commit each candidate before launching its process. Keep decision rows in results.tsv across discards; restore only train.py from the retained revision and commit the restoration. Record the failed candidate commit and the original run log. Preserve reference arrays, accepted checkpoints and evidence needed for outstanding comparisons. Reclaim only reproducible large arrays of completed discarded trials once the recorded comparisons are complete.
+
+Set a whole-process wall limit before each trial, covering cold-cache preparation, diagnostics and evaluation. For example, use the following shell form with a limit selected from measured phase times and available campaign time. An exit code of 124 or forced termination is an incomplete trial; retain the log and record crash with empty metrics. Keep each trial directory unique.
+
+```bash
+mkdir -p "$run_dir"
+timeout --kill-after=60s "$wall_limit" python -u train.py "$run_dir/model.pt" --screen >"$run_dir/run.log" 2>&1
+```
+
+New checkpoints record the source commit; evaluation checks the model and preprocessing files. When source differs, use a detached Git worktree at that commit, the original environment and absolute artifact paths. For older checkpoints without embedded provenance, use the commit recorded in the corresponding trial log. Keep AR as the stable starting point. The five internal holdout sequences are logically reserved on this shared host; physically restricted evaluation requires a separately provisioned environment.

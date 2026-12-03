@@ -8,7 +8,7 @@ import torch
 from threadpoolctl import threadpool_limits
 
 import prepare as p
-from train import AGFormer
+from train import AGFormer, model_revision
 
 
 def load_model(checkpoint):
@@ -16,11 +16,19 @@ def load_model(checkpoint):
     torch.set_num_threads(p.THREADS)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    if saved.get("format") != "agformer-1":
+    # Older diagnostic payloads contain a NumPy float64 scalar.
+    with torch.serialization.safe_globals([np._core.multiarray.scalar, np.dtype, np.dtypes.Float64DType]):
+        saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if saved.get("format") not in ("agformer-1", "agformer-2"):
         raise ValueError("Prediction requires a trained AGFormer checkpoint")
-    model = AGFormer(saved["variant"])
+    legacy = saved["format"] == "agformer-1"
+    if not legacy:
+        if not isinstance(saved.get("source_commit"), str):
+            raise ValueError("Missing checkpoint source revision")
+        model_revision(saved["source_commit"])
+    model = AGFormer(saved["variant"], legacy_single=True) if legacy else AGFormer(saved["variant"])
     model.load_state_dict(saved["model"])
+    model.source_commit = saved.get("source_commit")
     model.settings = saved.get("settings", {})
     model.threshold = float(saved["threshold"])
     if not np.isfinite(model.threshold):

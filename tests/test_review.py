@@ -1,0 +1,42 @@
+"""Regression checks for pooled STU thresholds and cross-trial diagnostics."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+
+import prepare as p
+from serve.evaluate import complementary_recall
+from vendor.stu.compute_point_level_ood import PointOODMetricsCalculator
+
+
+class ReviewTests(unittest.TestCase):
+    def test_official_thresholds(self):
+        rng = np.random.default_rng(206)
+        for positives in (1, 19, 20, 21, 100):
+            y = np.r_[np.ones(positives), np.zeros(41)].astype(int)
+            for values in (np.zeros(len(y)), np.arange(len(y)), -np.arange(len(y)),
+                           rng.integers(0, 5, len(y)), np.r_[np.ones(positives-1), np.zeros(42)]):
+                for order in (np.arange(len(y)), rng.permutation(len(y))):
+                    labels, scores = y[order], values[order].astype(np.float32)
+                    calc = PointOODMetricsCalculator()
+                    calc.all_scores, calc.all_labels = [scores], [labels]
+                    measured = p.rank_metrics(scores[labels == 0], scores[labels == 1])
+                    for key, expected in calc.compute_metrics().items():
+                        self.assertAlmostEqual(measured[key], expected, places=10)
+
+    def test_recovery_cohorts_and_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dirs = [Path(tmp)/name for name in ("appearance","geometry","agformer")]
+            budget = p.trial_budget(dict(screen=True))
+            for path, ood in zip(dirs, ([2,2,0,0], [2,0,2,0], [2,2,0,2])):
+                path.mkdir()
+                np.save(path/"scores.npy", np.r_[[0,0,1,1], ood])
+                np.save(path/"labels.npy", [0,0,0,0,1,1,1,1])
+                (path/"result.json").write_text(json.dumps(dict(variant=path.name, manifest_sha256="fixture", budget=budget)))
+            result = complementary_recall(dirs[2], dirs[0], dirs[1], .25)
+            self.assertEqual([c["joint_detected"] for c in result["ood_cohorts"].values()], [1,1,0,1])
+            self.assertEqual(result["operating_points"]["agformer"]["actual_fpr"], 0.)
+            self.assertNotEqual(p.trial_budget(dict(confirm=True)), budget)
+            self.assertNotEqual(p.trial_budget(dict(confirm=True)), p.trial_budget(dict(frozen_epochs=1,joint_epochs=1)))

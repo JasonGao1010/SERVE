@@ -52,18 +52,20 @@ def evaluate(model, manifest, destination, reference=None):
         reference_groups = np.load(reference / "groups.npy", mmap_mode="r")
         if reference_groups.shape != (count,):
             raise ValueError("Reference group count differs")
-    p.disk_check(6 * count + 10000000)
+    p.disk_check(6 * count + 10000000, destination)
     destination.mkdir(parents=True, exist_ok=False)
     def array(name, dtype):
         return np.lib.format.open_memmap(destination / (name + ".npy"), mode="w+", dtype=dtype, shape=(count,))
     scores, labels, groups = array("scores", "<f4"), array("labels", "i1"), array("groups", "i1")
     calculator = PointOODMetricsCalculator()
     confusion = np.zeros((19,19), dtype=np.int64)
+    # These ID classes have no positive fit labels under the fixed STU 206 split.
+    uncovered = {name: [] for name in ("bicyclist", "parking")}
     inference_seconds = 0.
     cursor = 0
     for i, record in enumerate(data.records):
         if i % 25 == 0:
-            p.disk_check()
+            p.disk_check(destination=destination)
         sample = data[i]
         target = sample["targets"]
         features = p.to_device(p.voxelize(sample["xyzi"]), "cuda")
@@ -82,6 +84,8 @@ def evaluate(model, manifest, destination, reference=None):
             raise ValueError("Official point selection differs from semantic diagnostic selection")
         fine = p.FINE_CLASS[sample["semantic"][valid]]
         predicted = output["semantic"].cpu().numpy()[valid]
+        for name, k in (("bicyclist", 6), ("parking", 9)):
+            uncovered[name].append(values[(binary == 0) & (fine == k)])
         mapped = (binary == 0) & (fine >= 0)
         confusion += np.bincount(19*fine[mapped] + predicted[mapped], minlength=361).reshape(19, 19)
         stop = cursor + len(values)
@@ -104,7 +108,14 @@ def evaluate(model, manifest, destination, reference=None):
     wrong, ood = stats["ID-Wrong"], stats["OOD"]
     union = confusion.sum(0) + confusion.sum(1) - confusion.diagonal()
     reference_stats = matched_recall(scores, reference_groups if reference_groups is not None else groups)
+    uncovered_report = {}
+    for name, chunks in uncovered.items():
+        values = np.concatenate(chunks)
+        fp = int((values >= metrics["threshold"]).sum())
+        uncovered_report[name] = dict(points=len(values), false_positives=fp,
+                                      fpr_at_official_fpr95=fp/len(values) if len(values) else None)
     return dict(metrics=metrics, groups=stats, scans=len(data), points=count,
+                id_classes_without_fit_positives=uncovered_report,
                 fixed_reference_checkpoint=(ref_result["checkpoint_sha256"] if reference is not None else None),
                 reference_matched_recall=reference_stats,
                 known_miou=float(np.mean(confusion.diagonal()[union>0] / union[union>0])),
@@ -113,6 +124,38 @@ def evaluate(model, manifest, destination, reference=None):
                 achieved_ood_recall=ood["at_or_above"] / ood["count"],
                 matched_recall=matched_recall(scores, groups),
                 manifest_sha256=manifest["sha256"], variant=model.variant)
+
+
+def complementary_recall(joint, appearance, geometry, fpr_budget):
+    """Compare detections on identical OOD points at a common empirical ID FPR ceiling."""
+    if not 0 < fpr_budget < 1:
+        raise ValueError("FPR budget must be strictly between zero and one")
+    reports, alarms = {}, []
+    base = json.loads((joint / "result.json").read_text())
+    labels = np.load(joint / "labels.npy", mmap_mode="r")
+    for directory, variant in ((appearance,"appearance"), (geometry,"geometry"), (joint,"agformer")):
+        record = json.loads((directory / "result.json").read_text())
+        if (record["variant"] != variant or record["manifest_sha256"] != base["manifest_sha256"]
+                or record["budget"] != base["budget"]
+                or not np.array_equal(labels, np.load(directory/"labels.npy", mmap_mode="r"))):
+            raise ValueError("Complementarity requires aligned variants, populations, seeds and budgets")
+        scores = np.load(directory/"scores.npy", mmap_mode="r")
+        normal = scores[labels == 0]
+        # Exclude the cutoff tie group. This respects the ceiling for discrete scores.
+        index = max(0, len(normal)-int(len(normal)*fpr_budget)-1)
+        normal.partition(index)
+        threshold = normal[index]
+        fp = int(np.count_nonzero(normal > threshold))
+        reports[variant] = dict(threshold=float(threshold), false_positives=fp,
+                                id_points=len(normal), actual_fpr=fp/len(normal))
+        alarms.append(scores[labels == 1] > threshold)
+    a, g, j = alarms
+    cohorts = {}
+    for name, mask in (("both_detected",a & g), ("appearance_only",a & ~g),
+                       ("geometry_only",~a & g), ("both_missed",~a & ~g)):
+        n, recovered = int(mask.sum()), int(np.count_nonzero(j & mask))
+        cohorts[name] = dict(ood_points=n, joint_detected=recovered, joint_recall=recovered/n if n else None)
+    return dict(fpr_budget=fpr_budget, operating_points=reports, ood_cohorts=cohorts)
 
 
 def validate(checkpoint, destination, full_validation, concat_result=None, reference=None,
@@ -124,8 +167,7 @@ def validate(checkpoint, destination, full_validation, concat_result=None, refer
     if not full_validation:
         manifest = p.development_population(full)
     model = load_model(checkpoint)
-    budget = {key: model.settings.get(key) for key in ("frozen_epochs", "joint_epochs")}
-    budget.update(seed=model.settings.get("seed", p.SEED), screen=model.settings.get("screen", False))
+    budget = p.trial_budget(model.settings)
     controls = {}
     for variant, file in (("concat", concat_result), ("appearance", appearance_result),
                           ("geometry", geometry_result)):
@@ -138,6 +180,7 @@ def validate(checkpoint, destination, full_validation, concat_result=None, refer
         controls[variant] = control
     outcome = evaluate(model, manifest, destination, reference)
     outcome["checkpoint_sha256"] = p.digest(checkpoint)
+    outcome["commit"] = model.source_commit
     outcome["budget"] = budget
     outcome["parameters"] = sum(t.numel() for t in model.parameters())
     for variant, control in controls.items():
@@ -152,12 +195,23 @@ def validate(checkpoint, destination, full_validation, concat_result=None, refer
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("output", type=Path)
-    cli.add_argument("--checkpoint", type=Path, required=True)
+    cli.add_argument("--checkpoint", type=Path)
     cli.add_argument("--full", action="store_true")
     cli.add_argument("--appearance-result", type=Path)
     cli.add_argument("--geometry-result", type=Path)
     cli.add_argument("--concat-result", type=Path)
     cli.add_argument("--reference", type=Path, help="Fixed reference evaluation on this population")
+    cli.add_argument("--recovery-controls", nargs=2, type=Path, metavar=("A_DIR","G_DIR"),
+                     help="Compute recovery from existing single-modality evaluation directories")
+    cli.add_argument("--fpr-budget", type=float, default=.01)
     args = cli.parse_args()
-    validate(args.checkpoint, args.output, args.full, args.concat_result, args.reference,
-             args.appearance_result, args.geometry_result)
+    if args.recovery_controls:
+        if args.checkpoint:
+            cli.error("Recovery operates on existing evaluation directories")
+        report = complementary_recall(args.output, *args.recovery_controls, args.fpr_budget)
+        print(json.dumps(report, indent=2))
+    elif args.checkpoint:
+        validate(args.checkpoint, args.output, args.full, args.concat_result, args.reference,
+                 args.appearance_result, args.geometry_result)
+    else:
+        cli.error("Supply --checkpoint for evaluation or --recovery-controls for saved predictions")
