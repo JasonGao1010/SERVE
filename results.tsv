@@ -1,1 +1,0 @@
-commit	parent_keep	status	scope	seed	AP	AUROC	FPR95	fixed_ID_wrong_FPR	ID_wrong_count	parameters	inference_ms_per_scan	frozen_steps	joint_steps	training_seconds	total_seconds	peak_allocated_MiB	command	run	hypothesis_and_decision
