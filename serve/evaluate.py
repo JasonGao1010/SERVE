@@ -76,13 +76,20 @@ def normal_cohort(model, destination, reference, positives):
     wrong = np.concatenate(selected)
     np.save(destination/"fixed_wrong_scores.npy", wrong)
     union = confusion.sum(0)+confusion.sum(1)-confusion.diagonal()
+    fixed_rate = matched_recall(positives, wrong)
+    class_rates = {}
+    for k, name in ((6, "bicyclist"), (9, "parking")):
+        scores = np.concatenate(class_scores[k])
+        above = int(np.count_nonzero(scores > fixed_rate["threshold"]))
+        tied = int(np.count_nonzero(scores == fixed_rate["threshold"]))
+        fp = above + fixed_rate["tie_acceptance"] * tied
+        class_rates[name] = dict(points=len(scores), above=above, tied=tied,
+                                 weighted_false_positives=fp, fpr=fp/len(scores) if len(scores) else None)
     return dict(protocol=PROTOCOL, normal_population=identity, fixed_reference_checkpoint=p.BASELINE_SHA,
                 normal_known_miou=float(np.mean(confusion.diagonal()[union>0]/union[union>0])),
                 normal_valid_count=cursor, normal_confusion=confusion.tolist(),
                 matched_recall=matched_recall(positives,np.concatenate(own_scores)),
-                reference_matched_recall=matched_recall(positives,wrong),
-                normal_class_false_positives={name: matched_recall(positives,np.concatenate(class_scores[k]))
-                                             for k,name in ((6,"bicyclist"),(9,"parking"))})
+                reference_matched_recall=fixed_rate, normal_class_false_positives=class_rates)
 
 
 @torch.inference_mode()
