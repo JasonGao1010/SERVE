@@ -3274,6 +3274,20 @@ def development_support(anchor):
         raise ValueError("Pooled development identity differs")
 
 
+def normal_rank_coordinates(x, tables):
+    """Map each observation to its smoothed normal midrank, retaining ties and finite endpoint scores."""
+    from scipy.special import ndtri
+    out = np.empty_like(x)
+    for j,(values,counts) in enumerate(tables):
+        index = np.searchsorted(values, x[:,j])
+        bounded = np.minimum(index, len(values)-1)
+        equal = values[bounded] == x[:,j]
+        below = counts[index]
+        through = counts[index+equal]
+        out[:,j] = ndtri((below + through + 1.) / (2.*(counts[-1]+1.)))
+    return out
+
+
 def fit_evidence(directory, fields, seed, family):
     """Estimate a Gaussian in standardized evidence coordinates, with a fixed covariance ridge."""
     import time
@@ -3293,6 +3307,12 @@ def fit_evidence(directory, fields, seed, family):
                 x = x[np.random.default_rng([seed,i]).choice(len(x), len(x)//2, replace=False)]
             batches.append(x)
     x = np.concatenate(batches)
+    tables = []
+    if family == 'rank':
+        for column in x.T:
+            values, counts = np.unique(column, return_counts=True)
+            tables.append((values,np.r_[0,counts.cumsum()]))
+        x = normal_rank_coordinates(x, tables)
     center, scale = x.mean(axis=0), x.std(axis=0)
     # A constant channel carries no fitted variance. The shared ridge makes its score finite.
     scale[scale == 0] = 1.
@@ -3311,7 +3331,8 @@ def fit_evidence(directory, fields, seed, family):
                            verifier_overlap=float(((verifier>0).sum(axis=1)>1).mean()),
                            inner_fit_rmse=float(np.sqrt(np.mean((verifier @ coefficients-target)**2))))
     covariance = corr + .001*np.eye(len(fields))
-    return center, scale, covariance, diagnostics, time.perf_counter()-start
+    diagnostics['rank_table_bytes'] = sum(a.nbytes+b.nbytes for a,b in tables)
+    return center, scale, covariance, diagnostics, time.perf_counter()-start, tables
 
 
 def evidence_scores(x, support, fit, orientation):
@@ -3322,6 +3343,8 @@ def evidence_scores(x, support, fit, orientation):
     before whitening; it is a directional discrepancy rather than a Gaussian likelihood.
     """
     center, scale, covariance = fit[:3]
+    if fit[5]:
+        x = normal_rank_coordinates(x, fit[5])
     z = (x-center)/scale
     results = {}
     for name, cov in [('independent', np.diag(np.diag(covariance))), ('joint', covariance)]:
@@ -3547,7 +3570,7 @@ if __name__ == "__main__":
     compare.add_argument("destination", type=Path)
     compare.add_argument("--inputs", choices=("calibrated","continuous"), default="calibrated")
     compare.add_argument("--orientation", choices=("two-sided","upper"), default="two-sided")
-    compare.add_argument("--family", choices=("gaussian", "distill"), default="gaussian")
+    compare.add_argument("--family", choices=("gaussian", "distill", "rank"), default="gaussian")
     compare.add_argument("--half-seed", type=int)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
