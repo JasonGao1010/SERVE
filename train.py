@@ -129,6 +129,11 @@ class AGFormer(nn.Module):
             self.flow = ConditionalFlow(width)
         if variant == "agformer":
             self.attention = JointAttention(16)
+        if variant == "concat":
+            # Hold the original (seed-matched) head coordinates fixed. L1 then
+            # fits the class density on exactly the initial paired features.
+            for projection in (self.appearance, self.geometry, self.output):
+                projection.requires_grad_(False)
 
     def represent(self, sample, taps):
         decoded, local = taps
@@ -179,6 +184,9 @@ def gradients(model, sample, labels, teacher, semantic_weight, retain_weight, ta
         raise ValueError("Cached taps require a frozen encoder")
     valid = labels >= 0
     z = model.represent(sample, taps)[valid]
+    # In the fixed-coordinate L1 control z has no trainable ancestors.
+    # A leaf accepts the same chunked feature derivatives as the learned head.
+    z.requires_grad_()
     truth = labels[valid]
     if not len(z):
         raise ValueError("No fine-class supervision in this scan")
