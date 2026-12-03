@@ -3190,6 +3190,16 @@ def spatial_median(values, support):
     return np.nanmedian(np.column_stack((values, neighbors)), axis=1)
 
 
+def publish_shard(path, arrays):
+    """Atomically publish one NPZ without overwriting an existing shard."""
+    import os
+    import tempfile
+    with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
+        np.savez(tmp, **arrays)
+        tmp.flush()
+        os.link(tmp.name, path)
+
+
 @torch.inference_mode()
 def normal_cache(output):
     """Uniform valid normal returns within each fitting scan; all calibration normals on fixed time strata."""
@@ -3228,11 +3238,7 @@ def normal_cache(output):
             if i % 25 == 0 or role == 'calibration':
                 p.disk_check(50_000_000, output)
                 print(role, i, round(time.monotonic()-start, 1), flush=True)
-            import tempfile, os
-            with tempfile.NamedTemporaryFile(dir=output) as tmp:
-                np.savez(tmp, **meta, **arrays)
-                tmp.flush()
-                os.link(tmp.name, path)
+            publish_shard(path, dict(meta, **arrays))
 
 
 def development_support(anchor):
@@ -3241,6 +3247,7 @@ def development_support(anchor):
     cfg = p.paper_config()
     dest = anchor / 'support'
     dest.mkdir(exist_ok=True)
+    p.disk_check(sum(36*r['points']+65536 for r in data.records), dest)
     labels, scores = [np.load(anchor / f'{name}.npy', mmap_mode='r') for name in ('labels', 'scores')]
     offset = 0
     for i, record in enumerate(data.records):
@@ -3259,7 +3266,9 @@ def development_support(anchor):
             if not (np.array_equal(replay, sh['score']) and np.array_equal(replay[use], scores[sl])
                     and np.array_equal(raw['targets'][use], labels[sl])):
                 raise ValueError(f"Replay or official population differs at {i}")
-            p.save_evidence(dest / f'{i:04}.npz', dict(support=near, eligible=use, anchor_sha256=p.digest(anchor / f'{i:04}.npz')))
+            if i % 25 == 0:
+                p.disk_check(50_000_000, dest)
+            publish_shard(dest / f'{i:04}.npz', dict(support=near, eligible=use, anchor_sha256=p.digest(anchor / f'{i:04}.npz')))
         offset = sl.stop
     if offset != len(labels) or offset != 18_904_679 or labels.sum() != 8450:
         raise ValueError("Pooled development identity differs")
