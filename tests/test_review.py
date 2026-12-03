@@ -3,11 +3,13 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
+import torch
 
 import prepare as p
-from serve.evaluate import complementary_recall, matched_recall
+from serve.evaluate import complementary_recall, matched_recall, normal_cohort
 from vendor.stu.compute_point_level_ood import PointOODMetricsCalculator
 
 
@@ -52,3 +54,30 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(result["id_wrong_count"], 5)
         self.assertEqual(result["id_wrong_fpr"], .4)
         self.assertIsNone(matched_recall(positives, wrong[:0])["id_wrong_fpr"])
+
+    def test_candidate_uses_original_errors_in_normal_point_order(self):
+        class Model:
+            checkpoint_sha256 = p.BASELINE_SHA
+
+            def __init__(self, prediction):
+                self.prediction = torch.tensor(prediction)
+
+            def predict(self, sample):
+                return dict(score=torch.tensor([1., 100., 3., 2.]), semantic=self.prediction)
+
+        record = dict(scene="206", frame=360)
+        raw = dict(fine=np.array([2, -1, 1, 1]), xyzi=np.ones((4,4), np.float32))
+        positives = np.array([2.] * 20)
+        with tempfile.TemporaryDirectory() as temp, patch.object(p, "stu_normal_split", return_value=([], [record], [])), \
+                patch.object(p, "read_normal_record", return_value=raw), patch.object(p, "to_device", side_effect=lambda x, d: x):
+            base, candidate = Path(temp)/"base", Path(temp)/"candidate"
+            base.mkdir()
+            candidate.mkdir()
+            result = normal_cohort(Model([2,0,0,1]), base, None, positives)
+            p.write_json(base/"result.json", dict(result, checkpoint_sha256=p.BASELINE_SHA))
+            result = normal_cohort(Model([0,0,1,1]), candidate, base, positives)
+            self.assertEqual(result["normal_valid_count"], 3)
+            self.assertEqual(result["reference_matched_recall"]["id_wrong_count"], 1)
+            self.assertEqual(result["reference_matched_recall"]["id_wrong_fpr"], 1)
+            self.assertEqual(result["matched_recall"]["id_wrong_fpr"], 0)
+            self.assertEqual(result["normal_class_false_positives"]["parking"]["points"], 0)
