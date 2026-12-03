@@ -9,9 +9,10 @@ This workspace contains the retained SERVE LiDAR anomaly detector from source re
 | `serve/model.py` | Detector, normal memory, scoring and normal-only fitting |
 | `serve/prepare.py` | STU readers, voxelization, fitting/calibration populations and evaluation |
 | `serve/predict.py` | Score one little-endian float32 XYZI scan, preserving original point slots |
-| `serve/reproduce.py` | Verify reference scores, evaluate the full validation set or refit the two final heads |
+| `serve/train.py` | Fit a candidate from a compatible checkpoint |
+| `serve/evaluate.py` | Evaluate a checkpoint on the fixed development subset or full validation set |
 
-The final detector uses `model.pt` and its constructor reads `assets/initial.pt`. Refitting additionally uses `intermediate.pt`. These three local files are excluded from Git. The upstream LitePT and official STU evaluator sources and licenses are in `vendor/`. The portable manifests in `data/` reference the externally installed dataset. The train source digest in `config.json` identifies the original source before extraction.
+The final detector uses `model.pt` and its constructor reads `assets/initial.pt`. The earlier `intermediate.pt` can also initialize fitting of the final two heads. These three local files are excluded from Git. The upstream LitePT and official STU evaluator sources and licenses are in `vendor/`. The portable manifests in `data/` reference the externally installed dataset. The train source digest in `config.json` identifies the original source before extraction.
 
 ## Run
 
@@ -20,7 +21,10 @@ Use Linux, Python 3.13, CUDA and the versions in `requirements.txt`. The recorde
 ```bash
 export STU_ROOT="$HOME/Data/STU"
 python -m serve.predict "$STU_ROOT/val/125/velodyne/000000.bin" frame.scores
-python -m serve.reproduce check-frame frame.scores
+python -m serve.train candidate.pt --checkpoint model.pt --refit-context
+python -m serve.evaluate validation-output --checkpoint candidate.pt
 ```
 
-For full evaluation use `python -m serve.reproduce validate validation-output`. To refit the conditional-reference and local-shape heads from the supplied intermediate weights, use `python -m serve.reproduce refit refitted.pt`. Fitting uses STU 206 and calibration uses STU 201. Both commands require a new output path. Local validation outputs include pointwise score and label arrays.
+Training fits on STU 206 and calibrates on STU 201. The fitter inherits compatible fitted components. With an unchanged final checkpoint, use `--refit-context` to refit the context predictor and its dependent support heads. Starting from `--checkpoint intermediate.pt` fits the missing final heads. Modify the detector and its component inheritance rules in `serve/model.py` when changing their inputs or semantics.
+
+Evaluation defaults to the original 320-frame development population. Add `--full` for all 1,960 eligible scans. Use a new output path for each candidate and evaluation. Each evaluation writes point scores, labels and a metrics record with the evaluated checkpoint digest.

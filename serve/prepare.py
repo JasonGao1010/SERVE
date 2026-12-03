@@ -542,6 +542,34 @@ def stu_normal_split():
         raise ValueError('Invalid sequence-held-out normal populations')
     return NormalScans(fit, queries=QUERIES, seed=SEED), NormalScans(calibration, queries=QUERIES, seed=SEED)
 
+def development_population(full):
+    # Proportional sequence quotas preserve the full population's frame mix.
+    # Largest remainders break ties by sequence ID; no scores or anomaly counts
+    # influence selection beyond the unchanged official eligibility rule.
+    groups = {}
+    for i, record in enumerate(full['records']):
+        if record['eligible']:
+            groups.setdefault(record['sequence'], []).append(i)
+    sequences = sorted(groups)
+    if len(sequences) != 19:
+        raise ValueError('Expected 19 eligible STU sequences')
+    total = sum(map(len, groups.values()))
+    quotas = {key: 320 * len(groups[key]) // total for key in sequences}
+    remainder = sorted(sequences, key=lambda key:
+                       (-(320 * len(groups[key]) % total), key))
+    for key in remainder[:320 - sum(quotas.values())]:
+        quotas[key] += 1
+    indices = []
+    for key in sequences:
+        ordered = sorted(groups[key], key=lambda i: full['records'][i]['frame'])
+        count = quotas[key]
+        if not 1 <= count <= len(ordered):
+            raise ValueError('Validation quota cannot cover every sequence')
+        # Midpoints of equal-width temporal rank strata, using integer arithmetic.
+        indices.extend(ordered[(2*j + 1)*len(ordered)//(2*count)] for j in range(count))
+    return subset_manifest(full, sorted(indices))
+
+
 @torch.no_grad()
 def evaluate(model, manifest, output, *, budget=None):
     """Official point selection, original order, exact pooled AP; bounded storage."""
