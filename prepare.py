@@ -392,7 +392,7 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 def stu_normal_split():
-    """All of STU 206 for fitting, all of STU 201 reserved for normal calibration."""
+    """Split STU 206 into contiguous training and diagnostic blocks; reserve STU 201 for calibration."""
     import gzip
     with gzip.open(COVERAGE) as stream:
         records = json.load(stream)['records']
@@ -402,50 +402,172 @@ def stu_normal_split():
             or [r['frame'] for r in calibration] != list(range(682))
             or {r['scan_sha256'] for r in fit} & {r['scan_sha256'] for r in calibration}):
         raise ValueError('Invalid sequence-held-out normal populations')
-    return fit, calibration
-
-def development_population(full):
-    # Proportional sequence quotas preserve the full population's frame mix.
-    # Largest remainders break ties by sequence ID; no scores or anomaly counts
-    # influence selection beyond the unchanged official eligibility rule.
-    groups = {}
-    for i, record in enumerate(full['records']):
-        if record['eligible']:
-            groups.setdefault(record['sequence'], []).append(i)
-    sequences = sorted(groups)
-    if len(sequences) != 19:
-        raise ValueError('Expected 19 eligible STU sequences')
-    total = sum(map(len, groups.values()))
-    quotas = {key: 320 * len(groups[key]) // total for key in sequences}
-    remainder = sorted(sequences, key=lambda key:
-                       (-(320 * len(groups[key]) % total), key))
-    for key in remainder[:320 - sum(quotas.values())]:
-        quotas[key] += 1
-    indices = []
-    for key in sequences:
-        ordered = sorted(groups[key], key=lambda i: full['records'][i]['frame'])
-        count = quotas[key]
-        if not 1 <= count <= len(ordered):
-            raise ValueError('Validation quota cannot cover every sequence')
-        # Midpoints of equal-width temporal rank strata, using integer arithmetic.
-        indices.extend(ordered[(2*j + 1)*len(ordered)//(2*count)] for j in range(count))
-    return subset_manifest(full, sorted(indices))
+    # A single recording: temporal separation limits adjacent-frame overlap,
+    # but does not give an independent driving scene.
+    return fit[:350], fit[360:], calibration
 
 
-# Screening has a fixed wall-clock budget. Validation, initialization and
-# calibration are timed separately from optimization.
+HOLDOUT = frozenset((137, 141, 144, 146, 152))
 SCREEN_SECONDS = 300
+CONFIRM_SECONDS = 1800
+FAST_FRAMES = 192
 
 
-def screen_population():
-    """Sample up to two temporal strata per sequence inside the existing development set."""
-    dev = development_population(load_manifest(VALIDATION, "val"))
-    by_sequence = {}
+def development_population(full, *, holdout=False):
+    indices = [i for i, row in enumerate(full["records"])
+               if row["eligible"] and (row["sequence"] in HOLDOUT) == holdout]
+    return subset_manifest(full, indices)
+
+
+def screen_population(size=FAST_FRAMES, dev=None):
+    """Allocate proportional quotas, then pick temporal stratum midpoints in each sequence."""
+    if dev is None:
+        dev = development_population(load_manifest(VALIDATION, "val"))
+    groups = {}
     for i, row in enumerate(dev["records"]):
-        by_sequence.setdefault(row["sequence"], []).append(i)
+        groups.setdefault(row["sequence"], []).append(i)
+    if set(groups) & HOLDOUT or len(groups) != 14 or not len(groups) <= size <= len(dev["records"]):
+        raise ValueError("Fast subsets must cover the 14 development sequences only")
+    # Start with one frame per sequence. Distribute the remainder in proportion
+    # to the remaining frame capacity, using largest remainders for integer quotas.
+    extra = size - len(groups)
+    capacity = len(dev["records"]) - len(groups)
+    quotas = {k: 1 + extra*(len(v)-1)//capacity for k,v in groups.items()}
+    order = sorted(groups, key=lambda k: (-(extra*(len(groups[k])-1) % capacity), k))
+    for key in order[:size-sum(quotas.values())]:
+        quotas[key] += 1
     selected = []
-    for indices in by_sequence.values():
+    for key, indices in groups.items():
         ordered = sorted(indices, key=lambda i: dev["records"][i]["frame"])
-        n = min(len(ordered), 2)
-        selected.extend(ordered[(2*j + 1)*len(ordered)//(2*n)] for j in range(n))
+        n = quotas[key]
+        selected.extend(ordered[(2*j+1)*len(ordered)//(2*n)] for j in range(n))
+    if size == FAST_FRAMES:
+        # Measured label coverage before any model selection. These neighboring
+        # frames cover bicyclist, other-ground and traffic-sign without changing
+        # sequence quotas. The initial midpoints omitted all three.
+        replacements = {(139,424):425, (143,239):240, (139,389):387}
+        by_id = {(r["sequence"], r["frame"]): i for i,r in enumerate(dev["records"])}
+        for (seq, old), new in replacements.items():
+            selected.remove(by_id[seq,old])
+            selected.append(by_id[seq,new])
     return subset_manifest(dev, sorted(selected))
+
+
+def sequence_bootstrap_ap(scores, labels, sequences, weights):
+    """Exact pooled AP after resampling entire sequences, preserving score ties.
+
+    Only thresholds with positives contribute to AP. Sequence-level histograms
+    at these thresholds avoid materializing replicated point clouds.
+    """
+    thresholds = np.unique(scores[labels == 1])
+    positives, alarms = [], []
+    for seq in np.unique(sequences):
+        mask = sequences == seq
+        pos = scores[mask & (labels == 1)]
+        mass = np.bincount(np.searchsorted(thresholds, pos), minlength=len(thresholds))
+        neg = np.sort(scores[mask & (labels == 0)])
+        positives.append(mass)
+        alarms.append(mass[::-1].cumsum()[::-1] + len(neg) - np.searchsorted(neg, thresholds))
+    positives, alarms = np.asarray(positives), np.asarray(alarms)
+    samples = []
+    for w in weights:
+        mass = w @ positives
+        total = w @ alarms
+        precision = mass[::-1].cumsum()[::-1] / np.maximum(total, 1)
+        samples.append(float(100 * np.dot(mass, precision) / mass.sum()))
+    return np.asarray(samples)
+
+
+def subset_reliability(directories, reference, repetitions=0):
+    """Re-score the same predictions on whole-frame subsets without refitting."""
+    from scipy.stats import spearmanr
+    from serve.evaluate import matched_recall
+    dev = development_population(load_manifest(VALIDATION, "val"))
+    counts = [r["normal"] + r["anomaly"] for r in dev["records"]]
+    offsets = np.r_[0, np.cumsum(counts)]
+    def arrays(directory):
+        result = json.loads((directory / "result.json").read_text())
+        if result["manifest_sha256"] != dev["sha256"]:
+            raise ValueError(f"Expected Dev-Full predictions in {directory}")
+        values = [np.load(directory / (name + ".npy"), mmap_mode="r")
+                  for name in ("scores", "labels", "groups")]
+        if any(v.shape != (offsets[-1],) for v in values):
+            raise ValueError("Prediction population length differs")
+        return result, *values
+    _, _, ref_labels, groups = arrays(reference)
+    if len(directories) < 3 or len(set(d.resolve() for d in directories)) != len(directories):
+        raise ValueError("Supply at least three distinct candidate result directories")
+    subsets = {n: screen_population(n, dev)["source_record_indices"] for n in (64,128,192,256,512)}
+    if repetitions < 0:
+        raise ValueError("Bootstrap repetitions must be nonnegative")
+    weights = np.random.default_rng(SEED).multinomial(14, np.full(14, 1/14), size=repetitions)
+    by_frame = np.array([r["sequence"] for r in dev["records"]], dtype=np.uint8)
+    baseline_draws = {}
+    budget = None
+    full_ap, report = [], {n: [] for n in subsets}
+    for directory in directories:
+        result, scores, labels, _ = arrays(directory)
+        if budget is None:
+            budget = result["budget"]
+        if result["budget"] != budget:
+            raise ValueError("Reliability candidates need matched training budgets and seed")
+        if not np.array_equal(labels, ref_labels):
+            raise ValueError("Candidate and reference point labels differ")
+        full_ap.append(result["metrics"]["AP"])
+        if repetitions:
+            draws = sequence_bootstrap_ap(scores, labels, np.repeat(by_frame, counts), weights)
+            full_delta = draws - baseline_draws.setdefault("full", draws)
+        full_fixed = matched_recall(scores, groups)
+        for n, indices in subsets.items():
+            slices = [slice(offsets[i], offsets[i+1]) for i in indices]
+            s, y, g = (np.concatenate([v[sl] for sl in slices]) for v in (scores, labels, groups))
+            metrics = rank_metrics(s[y==0], s[y==1])
+            report[n].append(dict(candidate=str(directory), AP=metrics["AP"], FPR95=metrics["FPR95"],
+                                  fixed_id_wrong=matched_recall(s,g), full_AP=full_ap[-1],
+                                  full_FPR95=result["metrics"]["FPR95"], full_fixed_id_wrong=full_fixed))
+            if repetitions:
+                sequences = np.repeat(by_frame[indices], np.asarray(counts)[indices])
+                draws = sequence_bootstrap_ap(s, y, sequences, weights)
+                delta = draws - baseline_draws.setdefault(n, draws)
+                report[n][-1].update(
+                    paired_delta_AP_interval=np.quantile(delta, [.025,.975]).tolist(),
+                    full_paired_delta_AP_interval=np.quantile(full_delta, [.025,.975]).tolist(),
+                    paired_direction_agreement=float(np.mean(np.sign(delta) == np.sign(full_delta))))
+    output = {}
+    for n, rows in report.items():
+        ap = [r["AP"] for r in rows]
+        rho = spearmanr(ap, full_ap).statistic if len(set(ap))>1 and len(set(full_ap))>1 else None
+        output[n] = dict(spearman=rho, candidates=rows)
+    return output
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Inspect STU populations or compare Dev-Full predictions.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--locked-checkpoint", type=Path, help="Evaluate a fixed finalist on the five reserved sequences")
+    parser.add_argument("--output", type=Path, help="New locked evaluation directory")
+    mode.add_argument("--reliability", nargs="+", type=Path)
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--bootstrap", type=int, default=0, help="Paired development-sequence resamples for reliability")
+    args = parser.parse_args()
+    if args.locked_checkpoint:
+        if args.output is None:
+            parser.error("--locked-checkpoint requires --output")
+        from serve.evaluate import evaluate
+        from serve.predict import load_model
+        locked = development_population(load_manifest(VALIDATION, "val"), holdout=True)
+        result = evaluate(load_model(args.locked_checkpoint), locked, args.output, reference=args.reference)
+        result.update(scope="historically exposed internal holdout", checkpoint_sha256=digest(args.locked_checkpoint))
+        write_json(args.output/"result.json", result)
+    elif args.reliability:
+        if not args.reference:
+            parser.error("--reliability requires a fixed --reference directory")
+        print(json.dumps(subset_reliability(args.reliability, args.reference, args.bootstrap), indent=2))
+    else:
+        fit, normal_val, calibration = stu_normal_split()
+        full = load_manifest(VALIDATION, "val")
+        print("Normal train / validation / calibration:", len(fit), len(normal_val), len(calibration))
+        for name, pop in (("Dev-Fast", screen_population()), ("Dev-Full", development_population(full)),
+                          ("Locked", development_population(full, holdout=True))):
+            print(name, len(pop["records"]), sorted({r["sequence"] for r in pop["records"]}), pop["sha256"])
