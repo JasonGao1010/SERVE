@@ -3265,6 +3265,166 @@ def development_support(anchor):
         raise ValueError("Pooled development identity differs")
 
 
+def fit_evidence(directory, fields, seed):
+    """Estimate a Gaussian in standardized evidence coordinates, with a fixed covariance ridge."""
+    import time
+    start = time.perf_counter()
+    batches = []
+    records = p.stu_normal_split()[0].records
+    expected = dict(producer_revision=p.PRODUCER_REVISION, producer_source=p.producer_source(),
+                    prepare_source=p.digest(p.__file__), checkpoint=p.paper_config()['model_sha256'])
+    for i in range(350):
+        with np.load(directory / f'fit-{i:04}.npz') as shard:
+            identity = dict(expected, population='fit', index=i, scan_sha256=records[i]['scan_sha256'],
+                            label_sha256=records[i]['label_sha256'])
+            if any(shard[k].item() != v for k,v in identity.items()):
+                raise ValueError("Fitting evidence differs from declared producer or data")
+            x = np.column_stack([shard[k] for k in fields])
+            if seed is not None:
+                x = x[np.random.default_rng([seed,i]).choice(len(x), len(x)//2, replace=False)]
+            batches.append(x)
+    x = np.concatenate(batches)
+    center, scale = x.mean(axis=0), x.std(axis=0)
+    # A constant channel carries no fitted variance. The shared ridge makes its score finite.
+    scale[scale == 0] = 1.
+    z = (x-center) / scale
+    corr = z.T @ z / len(z)
+    diagnostics = dict(rows=len(x), quantiles=np.quantile(x, [0,.25,.5,.75,.99,1], axis=0).tolist(),
+                       zero=(x==0).mean(axis=0).tolist(), unit=(x==1).mean(axis=0).tolist(),
+                       eigenvalues=np.linalg.eigvalsh(corr).tolist(), correlation=corr.tolist(),
+                       center=center.tolist(), scale=scale.tolist())
+    covariance = corr + .001*np.eye(len(fields))
+    return center, scale, covariance, diagnostics, time.perf_counter()-start
+
+
+def evidence_scores(x, support, fit, orientation):
+    """Split Gaussian discrepancy into the marginal A/G term and conditional local verification term.
+
+    The independent control uses the same marginal variances. Only the local term is median filtered,
+    exactly as in SERVE. The one-sided variant measures upward residuals in physical channel order
+    before whitening; it is a directional discrepancy rather than a Gaussian likelihood.
+    """
+    center, scale, covariance = fit[:3]
+    z = (x-center)/scale
+    results = {}
+    for name, cov in [('independent', np.diag(np.diag(covariance))), ('joint', covariance)]:
+        slope = np.linalg.solve(cov[:2,:2], cov[:2,2:])
+        residual = z[:,2:] - z[:,:2] @ slope
+        local_cov = cov[2:,2:] - cov[2:,:2] @ slope
+        ag = z[:,:2]
+        if orientation == 'upper':
+            ag, residual = np.maximum(ag, 0.), np.maximum(residual, 0.)
+        def squared_distance(rows, matrix):
+            whitened = rows @ np.linalg.inv(np.linalg.cholesky(matrix)).T
+            return np.einsum('ij,ij->i', whitened, whitened)
+        outer = squared_distance(ag, cov[:2,:2])
+        local = squared_distance(residual, local_cov)
+        results[name] = (outer + spatial_median(local, support)).astype(np.float32)
+    return results
+
+
+def fpr_cutoff(scores, labels):
+    normal = scores[labels == 0]
+    pivot = len(normal) - len(normal)//100 - 1
+    normal.partition(pivot)
+    return normal[pivot]
+
+
+def sequence_ap(scores, labels, slices, weights):
+    """Exact pooled AP for resampled sequences, grouping tied anomaly thresholds before accumulation."""
+    thresholds = np.unique(scores[labels == 1])
+    pos, total = [], []
+    for group in slices:
+        x, y = scores[group], labels[group]
+        pos.append(np.bincount(np.searchsorted(thresholds, x[y==1]), minlength=len(thresholds))[::-1])
+        total.append((len(x)-np.searchsorted(np.sort(x), thresholds))[::-1])
+    increments = weights @ np.asarray(pos, dtype=float)
+    counts = weights @ np.asarray(total, dtype=float)
+    precision = np.divide(increments.cumsum(axis=1), counts, out=np.zeros_like(counts), where=counts>0)
+    return 100*(increments*precision).sum(axis=1)/increments.sum(axis=1)
+
+
+def compare_readouts(anchor, normal, destination, inputs, orientation, seed):
+    import subprocess, time
+    start = time.perf_counter()
+    destination.mkdir(parents=True, exist_ok=False)
+    fields = CALIBRATED if inputs == 'calibrated' else CONTINUOUS
+    fit = fit_evidence(normal, fields, seed)
+    labels, original = [np.load(anchor/f'{name}.npy', mmap_mode='r') for name in ('labels','scores')]
+    records = p.screen_population()['records']
+    offsets = np.r_[0,np.cumsum([r['anomaly']+r['normal'] for r in records])]
+    scores = {name: np.empty(len(labels), np.float32) for name in ['independent','joint']}
+    controls = {k:np.empty(len(labels),np.float64) for k in ('A','G')}
+    confident = np.empty(len(labels),bool)
+    phase = time.perf_counter()
+    for i in range(len(records)):
+        path = anchor/f'{i:04}.npz'
+        with np.load(path) as sh, np.load(anchor/'support'/path.name) as sp:
+            if sp['anchor_sha256'].item() != p.digest(path) or sh['producer_source'].item() != p.producer_source():
+                raise ValueError("Development cache identity changed")
+            use, near = sp['eligible'], sp['support']
+            sl = slice(offsets[i],offsets[i+1])
+            res = evidence_scores(np.column_stack([sh[k] for k in fields]), near, fit, orientation)
+            for name in scores:
+                scores[name][sl] = res[name][use]
+            for k in controls:
+                controls[k][sl] = sh[k][use]
+            confident[sl] = sh['confidence'][use] >= .9
+    dev_seconds = time.perf_counter()-phase
+    phase = time.perf_counter()
+    calibration = {k:[] for k in ('original', *scores)}
+    for i in CAL_FRAMES:
+        with np.load(normal / f'calibration-{i:04}.npz') as sh:
+            if sh['producer_source'].item() != p.producer_source() or sh['index'].item() != i:
+                raise ValueError("Calibration producer or identity changed")
+            res = evidence_scores(np.column_stack([sh[k] for k in fields]), sh['support'], fit, orientation)
+            for k,x in dict(original=sh['score'],**res).items():
+                calibration[k].append(x[sh['eligible']])
+    cal_seconds = time.perf_counter()-phase
+    phase = time.perf_counter()
+    positive = labels == 1
+    masks = {k:(v[positive] > fpr_cutoff(v, labels)) for k,v in controls.items()}
+    a,g = masks.values()
+    cohorts = dict(appearance_only=a&~g, geometry_only=g&~a, both=a&g, neither=~a&~g,
+                   confident=confident[positive])
+    first = np.flatnonzero(np.r_[True,np.diff([r['sequence'] for r in records])!=0,True])
+    slices = [slice(offsets[a],offsets[b]) for a,b in zip(first[:-1],first[1:])]
+    weights = np.random.default_rng(206).multinomial(len(slices), np.full(len(slices),1/len(slices)), size=1000)
+    weights = np.vstack([np.ones(len(slices)),weights])
+    boot, stats, detections = {}, {}, {}
+    for k,x in dict(original=original,**scores).items():
+        calc = p.PointOODMetricsCalculator()
+        calc.all_scores, calc.all_labels = [x], [labels]
+        metrics = {key:float(v) for key,v in calc.compute_metrics().items()}
+        cutoff = fpr_cutoff(x,labels)
+        alarm = x > cutoff
+        detects = alarm[positive]
+        detections[k] = detects
+        boot[k] = sequence_ap(x,labels,slices,weights)
+        if abs(boot[k][0]-metrics['AP'])>1e-9:
+            raise ValueError("Sequence recomputation differs from official AP")
+        cx = np.concatenate(calibration[k])
+        threshold = np.quantile(cx,.99,method='higher')
+        by_frame = [float((v>threshold).mean()) for v in calibration[k]]
+        stats[k] = dict(metrics=metrics, empirical_cutoff=float(cutoff), false_positives=int(alarm[~positive].sum()),
+                        ties=int((x[~positive]==cutoff).sum()), detected=int(detects.sum()),
+                        new=int((detects&~detections['original']).sum()), lost=int((~detects&detections['original']).sum()),
+                        cohorts={c:[int((m&detects).sum()),int(m.sum())] for c,m in cohorts.items()},
+                        calibration=dict(points=len(cx),threshold=float(threshold), fpr=float((cx>threshold).mean()),
+                                         frame_fpr_range=[min(by_frame),max(by_frame)],
+                                         development_fp=int((x[~positive]>threshold).sum()),
+                                         development_tp=int((x[positive]>threshold).sum())))
+    intervals = {a+'-'+b: np.quantile((boot[a]-boot[b])[1:],[.025,.5,.975]).tolist()
+                 for a,b in [('independent','original'),('joint','original'),('joint','independent')]}
+    result = dict(revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
+                  checkpoint=p.paper_config()['model_sha256'], fields=fields, orientation=orientation, seed=seed,
+                  normal_fit=fit[3], statistics=stats, paired_sequence_ap=intervals,
+                  fit_seconds=fit[4], development_seconds=dev_seconds, calibration_seconds=cal_seconds,
+                  metric_seconds=time.perf_counter()-phase, wall_seconds=time.perf_counter()-start)
+    p.write_json(destination/'result.json',result)
+    print({k:s['metrics'] for k,s in stats.items()}, flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     tasks = parser.add_subparsers(dest="task", required=True)
@@ -3283,9 +3443,18 @@ if __name__ == "__main__":
     evidence.add_argument("output", type=Path)
     tasks.add_parser("normal-cache").add_argument("directory", type=Path)
     tasks.add_parser("development-support").add_argument("directory", type=Path)
+    compare = tasks.add_parser("compare")
+    compare.add_argument("anchor", type=Path)
+    compare.add_argument("normal", type=Path)
+    compare.add_argument("destination", type=Path)
+    compare.add_argument("--inputs", choices=("calibrated","continuous"), default="calibrated")
+    compare.add_argument("--orientation", choices=("two-sided","upper"), default="two-sided")
+    compare.add_argument("--half-seed", type=int)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "normal-cache":
+        if args.task == "compare":
+            compare_readouts(args.anchor,args.normal,args.destination,args.inputs,args.orientation,args.half_seed)
+        elif args.task == "normal-cache":
             normal_cache(args.directory)
         elif args.task == "development-support":
             development_support(args.directory)
