@@ -11,7 +11,7 @@ from torch_scatter import segment_csr
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 from vendor.litept.model import LitePT
-from prepare import FIT_FRAMES, INITIAL, QUERIES, SEED, voxelize, file_sha256, to_device, GRID_SIZE, ANGULAR_NEIGHBORS
+from .prepare import FIT_FRAMES, INITIAL, QUERIES, SEED, voxelize, file_sha256, to_device, GRID_SIZE, ANGULAR_NEIGHBORS
 
 HYPOTHESIS_CHUNK = 1024
 

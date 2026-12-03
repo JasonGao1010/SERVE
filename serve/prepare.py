@@ -28,7 +28,8 @@ SOURCE_VERSION = "AJAE-V4-NS"
 
 MANIFEST_VERSION = "AJAE-V4-F240-R1"
 
-DATA_ROOT = Path(os.environ.get("STU_ROOT", Path(__file__).resolve().parent / "STU")).expanduser().resolve()
+ROOT = Path(__file__).resolve().parent.parent
+DATA_ROOT = Path(os.environ.get("STU_ROOT", ROOT / "STU")).expanduser().resolve()
 
 def readonly(values):
     result = np.ascontiguousarray(values)
@@ -488,7 +489,6 @@ def disk_check(remaining_peak=0):
                            f"{remaining_peak} more bytes and the fixed 10 GB reserve")
     return disk
 
-ROOT = Path(__file__).resolve().parent
 
 SEED = 206
 

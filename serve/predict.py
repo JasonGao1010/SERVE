@@ -7,8 +7,8 @@ import numpy as np
 import torch
 from threadpoolctl import threadpool_limits
 
-import prepare as p
-from model import Model
+from . import prepare as p
+from .model import Model
 
 
 def load_model(checkpoint):
@@ -48,7 +48,7 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("scan", type=Path)
     cli.add_argument("output", type=Path)
-    cli.add_argument("--checkpoint", type=Path, default=Path(__file__).resolve().parent / "model.pt")
+    cli.add_argument("--checkpoint", type=Path, default=p.ROOT / "model.pt")
     args = cli.parse_args()
     with threadpool_limits(limits=p.THREADS):
         scores = predict(load_model(args.checkpoint), args.scan)

@@ -10,9 +10,9 @@ import numpy as np
 import torch
 from threadpoolctl import threadpool_limits
 
-import prepare as p
-from predict import load_model
-from model import NeighborFit
+from . import prepare as p
+from .predict import load_model
+from .model import NeighborFit
 
 
 def check_frame(scores, record):
