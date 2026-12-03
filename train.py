@@ -2151,7 +2151,7 @@ class SERVE(nn.Module):
         spatial = self.spatial_appearance(raw, sample) if self.output_recipe == 'spatial' else raw
         return raw, spatial
 
-    def predict(self, sample, readout='joint', include_readouts=False, include_support=False):
+    def predict(self, sample, readout='joint', include_readouts=False, include_support=False, evidence=None):
         allowed = ('joint', 'appearance', 'geometry', 'fixed_fusion')
         if self.output_recipe == 'spatial':
             allowed += ('raw_joint','raw_appearance','raw_fixed_fusion')
@@ -2160,6 +2160,8 @@ class SERVE(nn.Module):
         if not bool(self.calibrated):
             raise ValueError('Rebuild both Memories, fit Fusion and calibrate before inference')
         encoded = self.encode(sample)
+        if evidence is not None:
+            encoded['evidence'] = evidence
         parts, reference_ids = [], []
         alternate = encoded.get('alternate_appearance')
         for start in range(0, len(encoded['appearance']), 8192):
@@ -2208,6 +2210,11 @@ class SERVE(nn.Module):
                           raw_appearance=raw_appearance, raw_fixed_fusion=raw_appearance+geometry)
             if self.anomaly_head != 'legacy':
                 scores['raw_joint'] = values[:, 3]
+        if evidence is not None:
+            evidence.update(ambiguity=values[:, 0], appearance_radius=values[:, 1],
+                            geometry_distance=values[:, 2], joint_distance=values[:, 3],
+                            A=appearance, G=geometry, reference_ids=encoded['joint_references'],
+                            interaction=interaction)
         score = scores[readout]
         energy = encoded['semantic']
         result = dict(score=score.float(), raw_score=score.float(), semantic=energy.argmin(1),
@@ -2763,6 +2770,8 @@ class Model(SERVE):
         if encoded is None:
             return geometry
         residual = self.fine_density(self.scale_residual(encoded['context'], encoded['geometry']))
+        if 'evidence' in encoded:
+            encoded['evidence']['scale_error'] = residual
         return torch.maximum(geometry,normal_excess(residual,self.fine_quantiles))
 
     def paired_distances(self, appearance, alternate):
@@ -2812,17 +2821,28 @@ class Model(SERVE):
         local=self.fine_support.local_id(encoded['shallow'],encoded['alternate_shallow'])
         bands=self.conditional.range_band(distance)
         scores=[]
+        scenes, pairings = [], []
         for c,r,ids,k,band in zip(context.split(8192),distance.split(8192),
                 encoded['joint_references'].split(8192),local.split(8192),bands.split(8192)):
             scene,weights=self.conditional.surprise(c,r,ids,weights=True)
             pairing=self.fine_support.pairing_surprise(k,ids,weights,band)
+            if 'evidence' in encoded:
+                scenes.append(scene)
+                pairings.append(pairing)
             scores.append(torch.maximum(normal_excess(scene,self.conditional.quantiles),
                                         normal_excess(pairing,self.fine_support.quantiles)))
         support=torch.cat(scores)
         # Compete for the same one-unit contextual contribution. This lets
         # conditional support reach points missed by the linear predictor.
-        return super().joint_excess(values,sample,encoded) + torch.maximum(
-            normal_excess(residual,self.neighbor_quantiles),support)
+        distance_score = super().joint_excess(values,sample,encoded)
+        error_score = normal_excess(residual,self.neighbor_quantiles)
+        if 'evidence' in encoded:
+            scene, pairing = torch.cat(scenes), torch.cat(pairings)
+            encoded['evidence'].update(feature_error=residual, reference_surprise=scene,
+                shape_surprise=pairing, D=distance_score, E=error_score,
+                C=normal_excess(scene,self.conditional.quantiles),
+                L=normal_excess(pairing,self.fine_support.quantiles))
+        return distance_score + torch.maximum(error_score,support)
 
     def predict(self, sample, readout=None, **kwargs):
         sample=dict(sample)
@@ -3106,6 +3126,17 @@ def predict(model, path):
     return result
 
 
+@torch.inference_mode()
+def export_evidence(population, index, destination):
+    """One retained-detector shard in actual-return order, with native precision."""
+    if destination.exists():
+        raise FileExistsError(destination)
+    config = p.paper_config()
+    raw, record = p.evidence_frame(population, index)
+    sample = p.to_device(p.voxelize(raw["xyzi"]), "cuda")
+    p.record_evidence(model, sample, raw, record, population, index, destination, config["model_sha256"])
+
+
 def refit(destination):
     if destination.exists():
         raise FileExistsError(destination)
@@ -3149,7 +3180,14 @@ if __name__ == "__main__":
     score.add_argument("output", type=Path)
     score.add_argument("--checkpoint", type=Path, default=p.ROOT / "model.pt")
     tasks.add_parser("refit", help="Reproduce the final fitting stages").add_argument("checkpoint", type=Path)
-    tasks.add_parser("validate", help="Run historical full-validation evaluation").add_argument("directory", type=Path)
+    validate = tasks.add_parser("validate", help="Evaluate the retained checkpoint on a fixed population")
+    validate.add_argument("directory", type=Path)
+    validate.add_argument("--population", choices=("archive", "dev-fast", "dev-full"), default="archive")
+    validate.add_argument("--save-evidence", action="store_true", help="Cache per-frame readout inputs during development evaluation")
+    evidence = tasks.add_parser("evidence", help="Export one native-resolution evidence shard")
+    evidence.add_argument("population", choices=("fit", "calibration", "dev-fast", "dev-full"))
+    evidence.add_argument("index", type=int)
+    evidence.add_argument("output", type=Path)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
         if args.task == "predict":
@@ -3158,7 +3196,9 @@ if __name__ == "__main__":
                 scores.tofile(handle)
         elif args.task == "validate":
             record = p.paper_config()
-            p.validate(load_model(p.ROOT / "model.pt"), args.directory.resolve(), record)
+            p.validate(load_model(p.ROOT / "model.pt"), args.directory.resolve(), record, args.population, save_evidence=args.save_evidence)
+        elif args.task == "evidence":
+            export_evidence(args.population, args.index, args.output)
         else:
             record = p.paper_config()
             if p.digest(p.ROOT / "intermediate.pt") != record["intermediate_sha256"]:

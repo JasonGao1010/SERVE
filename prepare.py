@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import time
+import subprocess
+import tempfile
 import numpy as np
 import torch
 from dataclasses import dataclass, field
@@ -435,6 +437,48 @@ def subset_manifest(manifest, indices):
     result['sha256'] = identity(result)
     return result
 
+HOLDOUT = frozenset((137, 141, 144, 146, 152))
+FAST_FRAMES = 192
+
+
+def development_population(full, *, holdout=False):
+    indices = [i for i, row in enumerate(full["records"])
+               if row["eligible"] and (row["sequence"] in HOLDOUT) == holdout]
+    return subset_manifest(full, indices)
+
+
+def screen_population(size=FAST_FRAMES, dev=None):
+    """Allocate proportional quotas, then pick temporal stratum midpoints in each sequence."""
+    if dev is None:
+        dev = development_population(load_manifest(VALIDATION, "val"))
+    groups = {}
+    for i, row in enumerate(dev["records"]):
+        groups.setdefault(row["sequence"], []).append(i)
+    if set(groups) & HOLDOUT or len(groups) != 14 or not len(groups) <= size <= len(dev["records"]):
+        raise ValueError("Fast subsets must cover the 14 development sequences only")
+    # Start with one frame per sequence. Distribute the remainder in proportion
+    # to the remaining frame capacity, using largest remainders for integer quotas.
+    extra = size - len(groups)
+    capacity = len(dev["records"]) - len(groups)
+    quotas = {k: 1 + extra*(len(v)-1)//capacity for k,v in groups.items()}
+    order = sorted(groups, key=lambda k: (-(extra*(len(groups[k])-1) % capacity), k))
+    for key in order[:size-sum(quotas.values())]:
+        quotas[key] += 1
+    selected = []
+    for key, indices in groups.items():
+        ordered = sorted(indices, key=lambda i: dev["records"][i]["frame"])
+        n = quotas[key]
+        selected.extend(ordered[(2*j+1)*len(ordered)//(2*n)] for j in range(n))
+    if size == FAST_FRAMES:
+        # Preserve the three historical frame substitutions for paired comparisons.
+        replacements = {(139,424):425, (143,239):240, (139,389):387}
+        by_id = {(r["sequence"], r["frame"]): i for i,r in enumerate(dev["records"])}
+        for (seq, old), new in replacements.items():
+            selected.remove(by_id[seq,old])
+            selected.append(by_id[seq,new])
+    return subset_manifest(dev, sorted(selected))
+
+
 def rank_metrics(normal_scores, anomaly_scores):
     """Independently recompute exact pooled metrics; sort normal scores in place."""
     normal_scores, anomaly_scores = np.asarray(normal_scores), np.asarray(anomaly_scores)
@@ -477,13 +521,21 @@ def seed_all(seed):
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-def host_disk():
+def host_disk(destination="."):
     from shutil import disk_usage
-    disk = disk_usage(Path.cwd())
-    return {"Size": disk.total, "SizeRemaining": disk.free}
+    volume = Path(destination).resolve()
+    while not volume.exists():
+        volume = volume.parent
+    local_free = disk_usage(volume).free
+    if "microsoft" in Path("/proc/sys/kernel/osrelease").read_text().lower():
+        shell = "/mnt/c/Program Files/PowerShell/7/pwsh.exe"
+        free = subprocess.check_output([shell, "-NoProfile", "-Command",
+                                        "(Get-Volume -DriveLetter E).SizeRemaining"], text=True)
+        return {"SizeRemaining": min(local_free, int(free.strip()))}
+    return {"SizeRemaining": local_free}
 
-def disk_check(remaining_peak=0):
-    disk = host_disk()
+def disk_check(remaining_peak=0, destination="."):
+    disk = host_disk(destination)
     if disk["SizeRemaining"] < 10_000_000_000 + remaining_peak:
         raise RuntimeError(f"Output volume remaining {disk['SizeRemaining']} bytes cannot cover "
                            f"{remaining_peak} more bytes and the fixed 10 GB reserve")
@@ -544,13 +596,19 @@ def stu_normal_split():
     return NormalScans(fit, queries=QUERIES, seed=SEED), NormalScans(calibration, queries=QUERIES, seed=SEED)
 
 @torch.no_grad()
-def evaluate(model, manifest, output, *, budget=None):
+def evaluate(model, manifest, output, *, budget=None, evidence_population=None, checkpoint=None):
     """Official point selection, original order, exact pooled AP; bounded storage."""
     model.eval()
     calculator = PointOODMetricsCalculator()
     dataset = PreparedScans(manifest)
     count = sum(r['normal'] + r['anomaly'] for r in manifest['records'] if r['eligible'])
-    disk_check(count * 5 + 10_000_000)
+    extra = 0
+    if evidence_population is not None:
+        if evidence_population not in ("dev-fast", "dev-full") or not checkpoint:
+            raise ValueError("Evidence export requires a development population and checkpoint")
+        # Current lossless scalar/ID layout uses 152 bytes per observed return.
+        extra = sum(160 * r["points"] + 65536 for r in manifest["records"])
+    disk_check(count * 5 + extra + 10_000_000, output)
     output.mkdir(parents=True, exist_ok=True)
     scores = np.lib.format.open_memmap(output / 'scores.npy', mode='w+', dtype=np.float32, shape=(count,))
     labels = np.lib.format.open_memmap(output / 'labels.npy', mode='w+', dtype=np.int8, shape=(count,))
@@ -562,7 +620,13 @@ def evaluate(model, manifest, output, *, budget=None):
         sample = dataset[i]
         truth = np.where(sample['targets'].numpy() < 0, 0, sample['targets'].numpy() + 1)
         inputs = {k: v for k, v in sample.items() if k not in ('targets', 'instance', 'index')}
-        prediction = model.predict(to_device(inputs, 'cuda'))['score'].detach().float().cpu().numpy()
+        inputs = to_device(inputs, 'cuda')
+        if evidence_population is None:
+            result = model.predict(inputs)
+        else:
+            result = record_evidence(model, inputs, sample, manifest["records"][i],
+                                     evidence_population, i, output / f"{i:04}.npz", checkpoint)
+        prediction = result['score'].detach().float().cpu().numpy()
         if prediction.shape != truth.shape or not np.isfinite(prediction).all():
             raise ValueError('Invalid prediction shape or values')
         calculator.update(sample['xyzi'][:, :3].numpy(), prediction, truth)
@@ -573,7 +637,7 @@ def evaluate(model, manifest, output, *, budget=None):
         scores[cursor:stop], labels[cursor:stop] = values, targets
         cursor = stop
         if (i + 1) % 25 == 0 or i + 1 == len(dataset):
-            disk_check()
+            disk_check(destination=output)
             print(f'validation {i+1}/{len(dataset)}; {cursor} points; {time.perf_counter()-start:.1f}s', flush=True)
     if cursor != count:
         raise ValueError('Point population changed')
@@ -581,13 +645,98 @@ def evaluate(model, manifest, output, *, budget=None):
     calculator.all_scores, calculator.all_labels = [scores], [labels]
     metrics = {k: float(v) for k, v in calculator.compute_metrics().items()}
     independent = rank_metrics(scores[labels == 0].copy(), scores[labels == 1].copy())
-    if abs(metrics['AP'] - independent['AP']) > 1e-9:
-        raise ValueError('Independent AP recomputation disagrees')
+    for metric in ('AP', 'AUROC', 'FPR95'):
+        if abs(metrics[metric] - independent[metric]) > 1e-9:
+            raise ValueError(f'Independent {metric} recomputation disagrees')
     if budget is not None and time.perf_counter() - start > budget:
         raise TimeoutError('Validation exceeded its 600-second budget')
     return dict(metrics=metrics, independent=independent, scans=len(dataset), points=len(labels),
                 manifest_sha256=manifest['sha256'], seconds=time.perf_counter()-start,
                 scope='STU subset AP; not official full-validation AP')
+
+
+def evidence_frame(population, index):
+    """Read canonical XYZI and return IDs before label-based evaluation or fit sampling."""
+    if population in ("fit", "calibration"):
+        fit, calibration = stu_normal_split()
+        records = fit.records[:350] if population == "fit" else calibration.records
+        dataset = None
+    else:
+        dev = development_population(load_manifest(VALIDATION, "val"))
+        if population == "dev-fast":
+            dev = screen_population(dev=dev)
+        elif population != "dev-full":
+            raise ValueError("Unknown cache population")
+        records = dev["records"]
+        dataset = Scans(dev)
+    if not 0 <= index < len(records):
+        raise IndexError("Frame index outside population")
+    record = records[index]
+    sample = read_normal_record(record) if dataset is None else dataset[index]
+    return sample, record
+
+
+def save_evidence(path, arrays):
+    """Publish a complete shard without replacing a concurrent writer's result."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    disk_check(sum(np.asarray(v).nbytes for v in arrays.values()) + 65536, path.parent)
+    with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
+        np.savez(tmp, **arrays)
+        tmp.flush()
+        os.link(tmp.name, path)
+
+
+def record_evidence(model, inputs, sample, record, population, index, path, checkpoint):
+    """Save the live scorer's tensors and return the same prediction to the evaluator."""
+    evidence = {}
+    prediction = model.predict(inputs, evidence=evidence)
+    evidence.update(score=prediction["score"], semantic=prediction["semantic"],
+                    confidence=prediction["confidence"])
+    arrays = {k: v.detach().cpu().numpy() for k, v in evidence.items()}
+    if any(len(v) != len(sample["slots"]) or not np.isfinite(v).all() for v in arrays.values()):
+        raise ValueError("Evidence does not align with actual returns")
+    arrays.update(slots=np.asarray(sample["slots"]), slot_count=sample["slot_count"],
+                  population=population, index=index, scan=record["scan"], scan_sha256=record["scan_sha256"],
+                  label_sha256=record["label_sha256"], checkpoint=checkpoint,
+                  train_source=digest(ROOT / "train.py"), prepare_source=digest(__file__))
+    save_evidence(path, arrays)
+    return prediction
+
+
+def diagnose_evidence(path, config):
+    """Check a retained development shard and count paired recoveries at 1% empirical FPR."""
+    with np.load(path, allow_pickle=False) as shard:
+        population = str(shard["population"])
+        if population not in ("dev-fast", "dev-full"):
+            raise ValueError("Paired anomaly diagnosis requires development scans")
+        raw, record = evidence_frame(population, int(shard["index"]))
+        expected = dict(checkpoint=config["model_sha256"], scan=record["scan"],
+                        scan_sha256=record["scan_sha256"], label_sha256=record["label_sha256"],
+                        slot_count=raw["slot_count"], train_source=digest(ROOT / "train.py"),
+                        prepare_source=digest(__file__))
+        if any(shard[k].item() != v for k, v in expected.items()) or not np.array_equal(
+                raw["slots"], shard["slots"]):
+            raise ValueError("Evidence producer, scan or return IDs differ")
+        truth = raw["targets"]
+        alarms, operating = {}, {}
+        for key in ("A", "G", "score"):
+            values = shard[key]
+            if values.shape != truth.shape or not np.isfinite(values).all():
+                raise ValueError("Invalid evidence vector")
+            normal = values[truth == 0]
+            pivot = len(normal) - len(normal) // 100 - 1
+            threshold = np.partition(normal, pivot)[pivot]
+            operating[key] = dict(threshold=float(threshold), normal_points=len(normal),
+                                  false_positives=int((normal > threshold).sum()),
+                                  cutoff_ties=int((normal == threshold).sum()))
+            alarms[key] = values[truth == 1] > threshold
+        a, g, joint = (alarms[k] for k in ("A", "G", "score"))
+        masks = dict(both=a & g, appearance_only=a & ~g, geometry_only=~a & g,
+                     neither=~a & ~g, confident=shard["confidence"][truth == 1] >= .9)
+        return dict(scope="Single-frame diagnostic at per-readout empirical 1% FPR ceilings",
+                    scan=record["scan"], operating_points=operating,
+                    cohorts={k: dict(anomalies=int(v.sum()), detected=int((v & joint).sum()))
+                             for k, v in masks.items()})
 
 
 def paper_config():
@@ -621,7 +770,7 @@ def check_frame(scores, record):
     )
 
 
-def validate(model, destination, record):
+def validate(model, destination, record, population="archive", *, save_evidence=False):
     if destination.exists():
         raise FileExistsError(destination)
     full = load_manifest(VALIDATION, "val")
@@ -629,12 +778,19 @@ def validate(model, destination, record):
     manifest = subset_manifest(full, indices)
     if manifest["sha256"] != record["portable_population_sha256"]:
         raise ValueError("Validation manifest changed")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    # Disk headroom must be measured on the volume receiving the prediction arrays.
-    os.chdir(destination.parent)
-    outcome = evaluate(model, manifest, destination)
+    if population == "dev-full":
+        manifest = development_population(full)
+    elif population == "dev-fast":
+        manifest = screen_population(dev=development_population(full))
+    elif population != "archive":
+        raise ValueError("Unknown evaluation population")
+    if save_evidence and population == "archive":
+        raise ValueError("Use development populations for research caches")
+    destination.mkdir(parents=True, exist_ok=False)
+    outcome = evaluate(model, manifest, destination, evidence_population=population if save_evidence else None,
+                       checkpoint=record["model_sha256"])
     outcome.update(
-        scope="All eligible STU validation scans",
+        scope=population,
         checkpoint_sha256=record["model_sha256"],
     )
     write_json(destination / "result.json", outcome)
@@ -645,9 +801,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     tasks = parser.add_subparsers(dest="task")
     tasks.add_parser("check-frame", help="Verify archived reference scores").add_argument("scores", type=Path)
+    tasks.add_parser("diagnose", help="Inspect aligned development evidence for one frame").add_argument("shard", type=Path)
     args = parser.parse_args()
     record = paper_config()
-    if args.task == "check-frame":
+    if args.task == "diagnose":
+        print(json.dumps(diagnose_evidence(args.shard, record), indent=2))
+    elif args.task == "check-frame":
         check_frame(args.scores, record)
     else:
         if digest(ROOT / "intermediate.pt") != record["intermediate_sha256"]:

@@ -4,3 +4,4 @@ __pycache__/
 *.npy
 *.scores
 /validation-output/
+/assets/runs/
