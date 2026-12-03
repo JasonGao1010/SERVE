@@ -3372,9 +3372,16 @@ def additive_scores(x, support, fit, orientation):
     return results
 
 
-def fpr_cutoff(scores, labels):
+def capped_scores(x, support, fit, orientation):
+    """Keep verifier multiplicity while restoring SERVE's one-unit contextual budget."""
+    total = x[:,3:].sum(axis=1)
+    return {name:(x[:,0]+x[:,1]+spatial_median(x[:,2]+local, support)).astype(np.float32)
+            for name,local in [('sum',total),('capped',np.minimum(total,1.))]}
+
+
+def fpr_cutoff(scores, labels, denominator=100):
     normal = scores[labels == 0]
-    pivot = len(normal) - len(normal)//100 - 1
+    pivot = len(normal) - len(normal)//denominator - 1
     normal.partition(pivot)
     return normal[pivot]
 
@@ -3399,10 +3406,12 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed, fam
     start = time.perf_counter()
     destination.mkdir(parents=True, exist_ok=False)
     fields = CALIBRATED if inputs == 'calibrated' else CONTINUOUS
-    if family == 'distill' and (inputs != 'calibrated' or orientation != 'two-sided'):
+    if family in ('distill','cap') and (inputs != 'calibrated' or orientation != 'two-sided'):
         raise ValueError("The distillation target requires the original calibrated channels")
     names = ('sum','distilled') if family == 'distill' else ('independent','joint')
     score_pair = additive_scores if family == 'distill' else evidence_scores
+    if family == 'cap':
+        names, score_pair = ('sum','capped'), capped_scores
     fit = fit_evidence(normal, fields, seed, family)
     labels, original = [np.load(anchor/f'{name}.npy', mmap_mode='r') for name in ('labels','scores')]
     records = p.screen_population()['records']
@@ -3481,6 +3490,13 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed, fam
                                          opposite_stratum_fpr=transfer,
                                          development_fp=int((x[~positive]>threshold).sum()),
                                          development_tp=int((x[positive]>threshold).sum())))
+        if family in ('distill','cap'):
+            strict = {}
+            for denominator in (1000,10000):
+                pivot = fpr_cutoff(x,labels,denominator)
+                strict[str(denominator)] = dict(threshold=float(pivot), detected=int((x[positive]>pivot).sum()),
+                                                false_positives=int((x[~positive]>pivot).sum()))
+            stats[k]['strict_operating_points'] = strict
         if k == 'original':
             paper_cutoff = p.paper_config()['normal_score_cutoff']['threshold']
             stats[k]['archive_threshold'] = dict(threshold=paper_cutoff, calibration_fp=int((cx>paper_cutoff).sum()),
@@ -3571,7 +3587,7 @@ if __name__ == "__main__":
     compare.add_argument("destination", type=Path)
     compare.add_argument("--inputs", choices=("calibrated","continuous"), default="calibrated")
     compare.add_argument("--orientation", choices=("two-sided","upper"), default="two-sided")
-    compare.add_argument("--family", choices=("gaussian", "distill", "rank"), default="gaussian")
+    compare.add_argument("--family", choices=("gaussian", "distill", "rank", "cap"), default="gaussian")
     compare.add_argument("--half-seed", type=int)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
