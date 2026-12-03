@@ -1,30 +1,31 @@
-# SERVE
+# AGFormer
 
-This workspace contains the retained SERVE LiDAR anomaly detector from source revision `3af591b`. It scored 51.734072% pooled point AP on the 320-frame development subset. The archived full STU validation run scored 50.512385% AP over 1,960 scans, including those 320 development scans. See `reference/result.json` for the original full-run metrics and checkpoint identity.
+Open-set LiDAR segmentation with joint appearance–geometry attention and a shared class-conditional normalizing flow. The active model, objective and two-stage training entry point live in `train.py`. STU readers, voxelization, class definitions and fixed populations live in `prepare.py`. Historical SERVE results and configuration under `reference/` describe the retired detector. AGFormer has no measured performance or trained checkpoint in this release.
 
-## Program
+## Inputs and architecture
 
-| File | Purpose |
-| --- | --- |
-| `serve/model.py` | Detector, normal memory, scoring and normal-only fitting |
-| `serve/prepare.py` | STU readers, voxelization, fitting/calibration populations and evaluation |
-| `serve/predict.py` | Score one little-endian float32 XYZI scan, preserving original point slots |
-| `serve/train.py` | Fit a candidate from a compatible checkpoint |
-| `serve/evaluate.py` | Evaluate a checkpoint on the fixed development subset or full validation set |
+The existing local `assets/initial.pt` supplies only its verified LitePT backbone. One pass extracts 72-channel decoded features for appearance and 36-channel first-stage local features for geometry. Geometry also receives the original return's offset within its 5 cm voxel. The two streams share XYZI input and encoder weights. Geometry is a learned local descriptor and can contain intensity information.
 
-The final detector uses `model.pt` and its constructor reads `assets/initial.pt`. The earlier `intermediate.pt` can also initialize fitting of the final two heads. These three local files are excluded from Git. The upstream LitePT and official STU evaluator sources and licenses are in `vendor/`. The portable manifests in `data/` reference the externally installed dataset. The train source digest in `config.json` identifies the original source before extraction.
+The joint head interleaves projected appearance and geometry tokens in spatial windows of 16 Morton-ordered returns. Four heads attend to both streams with sensor-frame relative XYZ biases. A final short window uses its actual length. The fused 32-dimensional vector enters four alternating affine coupling layers conditioned on one of 19 class embeddings. Each class log likelihood includes the Gaussian base density and the exact log determinant. Argmax gives the semantic class index. Negative maximum log likelihood is the anomaly score.
 
-## Run
+## Execution
 
-Use Linux, Python 3.13, CUDA and the versions in `requirements.txt`. The recorded environment uses CUDA 13.0 builds of PyTorch and torchvision and torch-scatter compiled for that PyTorch ABI. On this machine the existing environment can be activated with `source /home/jasongao/Study/Anomaly/.venv/bin/activate`. Run from this directory.
+Use the Linux CUDA environment in `requirements.txt`. On this machine activate `/home/jasongao/Study/Anomaly/.venv` and set `STU_ROOT` to `/home/jasongao/Data/STU`. Run from the project root. Epoch budgets are explicit choices. The commands below illustrate usage.
 
 ```bash
 export STU_ROOT="$HOME/Data/STU"
-python -m serve.predict "$STU_ROOT/val/125/velodyne/000000.bin" frame.scores
-python -m serve.train candidate.pt --checkpoint model.pt --refit-context
-python -m serve.evaluate validation-output --checkpoint candidate.pt
+python train.py assets/runs/joint/model.pt --frozen-epochs 1 --joint-epochs 1
+python -m serve.predict "$STU_ROOT/val/125/velodyne/000000.bin" frame.scores \
+    --checkpoint assets/runs/joint/model.pt --semantic frame.classes --alarms frame.alarms
+python -m serve.evaluate assets/runs/joint/dev --checkpoint assets/runs/joint/model.pt
 ```
 
-Training fits on STU 206 and calibrates on STU 201. The fitter inherits compatible fitted components. With an unchanged final checkpoint, use `--refit-context` to refit the context predictor and its dependent support heads. Starting from `--checkpoint intermediate.pt` fits the missing final heads. Modify the detector and its component inheritance rules in `serve/model.py` when changing their inputs or semantics.
+Training uses every uniquely mapped in-range return in each normal sequence 206 scan, with full-scan context. The 19 class indices follow `STU_NORMAL_SEMANTICS`. Sequence 206 lacks in-range positive examples for index 6 (bicyclist) and 9 (parking). Checkpoints include the per-class counts. Generic inliers and unmapped fine labels do not provide class supervision. The first stage freezes LitePT. The second stage differentiates through the entire encoder while retaining pretrained normalization statistics. The objective is mean true-class negative log likelihood plus semantic cross entropy and, during joint fine-tuning, mean squared deviations of both voxel taps from a frozen copy of the initial encoder. The latter discourages encoder drift. The head can still contract feature scale, and unknown points can receive high likelihood. Training and validation must establish separation empirically.
 
-Evaluation defaults to the original 320-frame development population. Add `--full` for all 1,960 eligible scans. Use a new output path for each candidate and evaluation. Each evaluation writes point scores, labels and a metrics record with the evaluated checkpoint digest.
+Held-out normal sequence 201 calibrates a pooled 99th percentile (higher order statistic). Alarms use a strict greater-than comparison. Single-scan outputs preserve original slots: little-endian float32 scores, optional int16 semantic indices and optional one-byte alarms. Empty slots receive 0, -1 and false respectively.
+
+## Evaluation and ablations
+
+Evaluation defaults to the fixed 320-scan development population. Use `--full` for the full 1,960 eligible scans. Ranking uses continuous scores over the official STU point population. AP, AUROC and FPR95 use percent units. The ROC threshold follows the official first retained vertex above 95% recall. The report includes achieved recall, ID-Wrong FPR as a fraction, counts and score quantiles for ID-Correct, ID-Wrong, OOD and ID without a mapped fine label. The latter group contributes to the pooled metrics. The separate matched-recall diagnostic linearly interpolates only points tied at the cutoff to report ID-Wrong FPR at exactly 95% OOD recall. It records the cutoff and tie acceptance fraction.
+
+Train `--variant appearance`, `geometry`, `independent`, `concat` and `agformer` with matched settings. Independent sums two 16-dimensional conditional log densities. Concat and AGFormer use the same 32-dimensional joint density architecture. Supply `--concat-result path/to/result.json` to AGFormer evaluation to compute the AP difference in percentage points on the same validation population.

@@ -7,8 +7,8 @@ import numpy as np
 import torch
 from threadpoolctl import threadpool_limits
 
-from . import prepare as p
-from .model import Model
+import prepare as p
+from train import AGFormer
 
 
 def load_model(checkpoint):
@@ -16,8 +16,15 @@ def load_model(checkpoint):
     torch.set_num_threads(p.THREADS)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    model = Model().cuda().eval()
-    model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True), strict=True)
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if saved.get("format") != "agformer-1":
+        raise ValueError("Prediction requires a trained AGFormer checkpoint")
+    model = AGFormer(saved["variant"])
+    model.load_state_dict(saved["model"])
+    model.threshold = float(saved["threshold"])
+    if not np.isfinite(model.threshold):
+        raise ValueError("Invalid normal calibration threshold")
+    model.cuda().eval()
     return model
 
 
@@ -34,23 +41,33 @@ def prepare_input(path):
 
 
 @torch.inference_mode()
-def predict(model, path):
+def predict(model, path, *, details=False):
     actual, inputs = prepare_input(path)
     result = np.zeros(len(actual), "<f4")
+    semantic = np.full(len(actual), -1, dtype="<i2")
     if inputs is not None:
-        result[actual] = model.predict(inputs)["score"].float().cpu().numpy()
+        output = model.predict(inputs)
+        result[actual] = output["score"].float().cpu().numpy()
+        semantic[actual] = output["semantic"].cpu().numpy()
     if not np.isfinite(result).all():
         raise ValueError("Nonfinite prediction")
-    return result
+    return (result, semantic, actual & (result > model.threshold)) if details else result
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("scan", type=Path)
     cli.add_argument("output", type=Path)
-    cli.add_argument("--checkpoint", type=Path, default=p.ROOT / "model.pt")
+    cli.add_argument("--checkpoint", type=Path, required=True)
+    cli.add_argument("--semantic", type=Path, help="Write int16 known-class indices (-1 for empty slots)")
+    cli.add_argument("--alarms", type=Path, help="Write uint8 calibrated alarms")
     args = cli.parse_args()
+    paths = [v.resolve() for v in (args.output, args.semantic, args.alarms) if v]
+    if len(set(paths)) != len(paths) or any(v.exists() for v in paths):
+        cli.error("Output paths must be distinct and new")
     with threadpool_limits(limits=p.THREADS):
-        scores = predict(load_model(args.checkpoint), args.scan)
-    with args.output.open("xb") as handle:
-        scores.tofile(handle)
+        scores, semantic, alarms = predict(load_model(args.checkpoint), args.scan, details=True)
+    for path, values in ((args.output, scores), (args.semantic, semantic), (args.alarms, alarms)):
+        if path:
+            with path.open("xb") as handle:
+                values.tofile(handle)

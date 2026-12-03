@@ -10,7 +10,7 @@ import torch
 from dataclasses import dataclass, field
 import math
 import random
-from vendor.stu.compute_point_level_ood import PointOODMetricsCalculator
+import subprocess
 
 LABELS = {
     0: "unlabeled", 1: "inlier", 2: "anomaly", 10: "car",
@@ -28,7 +28,7 @@ SOURCE_VERSION = "AJAE-V4-NS"
 
 MANIFEST_VERSION = "AJAE-V4-F240-R1"
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parent
 DATA_ROOT = Path(os.environ.get("STU_ROOT", ROOT / "STU")).expanduser().resolve()
 
 def readonly(values):
@@ -122,10 +122,6 @@ def data_path(path):
     path = Path(path)
     return path if path.is_absolute() else DATA_ROOT / path
 
-def file_sha256(path):
-    with open(data_path(path), "rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
 def identity(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=False, allow_nan=False).encode()).hexdigest()
@@ -187,10 +183,16 @@ STU_NORMAL_SEMANTICS = {
     70: 14, 71: 15, 72: 16, 80: 17, 81: 18,
 }
 
-def read_normal_record(record, *, source_mapping=None):
-    source = record["source"] == "nuscenes"
-    if record["source"] != "normal_stu" and not (source and source_mapping and record.get("subset") == "train"):
-        raise ValueError("normal training requires fixed normal STU records")
+# -1 denotes missing fine supervision, including valid generic inliers.
+FINE_CLASS = np.full(65536, -1, dtype=np.int16)
+for raw_id, class_id in STU_NORMAL_SEMANTICS.items():
+    FINE_CLASS[raw_id] = class_id
+FINE_CLASS.setflags(write=False)
+
+
+def read_normal_record(record):
+    if record["source"] != "normal_stu" or record["subset"] != "train":
+        raise ValueError("Normal fitting and calibration require STU train records")
     buffers = {}
     for key in ("scan", "label"):
         content = data_path(record[key]).read_bytes()
@@ -202,87 +204,25 @@ def read_normal_record(record, *, source_mapping=None):
                 raise ValueError("normal annotation source file changed: " + key)
         buffers[key] = content
     # Decode the exact verified bytes; do not reopen a potentially replaced file.
-    raw = np.frombuffer(buffers["scan"], dtype="<f4").reshape(-1, 5 if source else 4)
-    label = np.frombuffer(buffers["label"], dtype=np.uint8 if source else "<u4")
+    raw = np.frombuffer(buffers["scan"], dtype="<f4").reshape(-1, 4)
+    label = np.frombuffer(buffers["label"], dtype="<u4")
     if 'native_slots' in record:
-        if source or record['scene'] != '201' or len(raw) != record['slots'] or len(raw) != len(label):
+        if record['scene'] != '201' or len(raw) != record['slots'] or len(raw) != len(label):
             raise ValueError('Unexpected repeated-slot record')
         raw, label = raw[-record['native_slots']:], label[-record['native_slots']:]
     if not len(raw) or len(raw) != len(label) or not np.isfinite(raw).all():
         raise ValueError("normal scan and point labels do not correspond")
-    if source and (np.any(label >= 32) or np.any((raw[:, 4] < 0) | (raw[:, 4] > 31))):
-        raise ValueError("unknown original nuScenes category or beam identity")
-    if not source:
-        unified_labels(label)
-    pose = np.asarray(record["pose"], dtype=np.float64)
-    rigid(pose)
-    label = label.astype(np.int64) & 65535
-    if not source and np.any(label == 2):
-        raise ValueError("anomaly label entered normal-only training/development")
+    unified_labels(label)
+    label = label & 65535
+    if np.any(label == 2):
+        raise ValueError("Anomaly label entered the normal-only population")
     actual = np.any(raw[:, :3] != 0, axis=1)
-    xyzi = raw[actual, :4].copy()
-    if source:
-        xyzi[:, 3] /= 255.
-    label = label[actual]
-    allowed = np.zeros((len(label), 19), dtype=bool)
-    mapping = source_mapping if source else {k: (v,) for k, v in STU_NORMAL_SEMANTICS.items()}
-    for key, values in mapping.items():
-        allowed[np.ix_(label == key, values)] = True
+    xyzi, label = raw[actual], label[actual]
     distance = np.linalg.norm(xyzi[:, :3], axis=1)
-    allowed[(distance < 2.5) | (distance > 50)] = False
-    result = dict(xyzi=xyzi, allowed=allowed, slots=np.flatnonzero(actual), slot_count=len(raw),
-                  pose=pose)
-    if not source:
-        # A trusted STU inlier can calibrate anomaly scores even if it has no fine class.
-        result['normal'] = (label != 0) & (distance >= 2.5) & (distance <= 50)
-    return result
-
-class NormalScans:
-    """Real normal labels, full input context and bounded supervised queries."""
-
-    def __init__(self, records, *, augment=False, queries=4096, seed=206, source_mapping=None):
-        self.source_mapping = source_mapping
-        if queries <= 0:
-            raise ValueError("normal supervision requires a positive query budget")
-        self.records, self.augment, self.queries, self.seed = records, augment, queries, seed
-
-    def __len__(self):
-        return len(self.records)
-
-    def __getitem__(self, index):
-        import torch
-        epoch, index, visit = index if isinstance(index, tuple) else (0, index, 0)
-        raw = read_normal_record(self.records[index], source_mapping=self.source_mapping)
-        if self.augment:
-            angle = np.random.default_rng(np.random.SeedSequence([self.seed, index, epoch, visit, 613])).uniform(-np.pi, np.pi)
-            rotation = np.array([[np.cos(angle), -np.sin(angle), 0],
-                                 [np.sin(angle), np.cos(angle), 0], [0, 0, 1]])
-            raw["xyzi"][:, :3] = raw["xyzi"][:, :3] @ rotation.T
-        # Voxel representatives must not consume rotation or query randomness.
-        voxel_rng = (np.random.default_rng(np.random.SeedSequence([self.seed, index, epoch, visit, 3253]))
-                     if self.augment else None)
-        result = voxelize(raw["xyzi"], rng=voxel_rng)
-        result.update(allowed=torch.from_numpy(raw["allowed"]), slots=torch.from_numpy(raw["slots"]),
-                      slot_count=raw["slot_count"], index=index,
-                      observation=hypothesis_observation(raw["xyzi"]))
-        if 'normal' in raw:
-            result['normal'] = torch.from_numpy(raw['normal'])
-        valid = np.flatnonzero(raw["allowed"].any(1))
-        # Balance observed label sets once each, so coarse points cannot dilute
-        # a rare singleton's quota by also belonging to that candidate class.
-        rng = np.random.default_rng(np.random.SeedSequence([self.seed, index, epoch, visit, 7291]))
-        codes = raw["allowed"][valid] @ (np.uint32(1) << np.arange(19, dtype=np.uint32))
-        _, groups, counts = np.unique(codes, return_inverse=True, return_counts=True)
-        quota = self.queries // max(1, len(counts))
-        chosen = []
-        for group, count in enumerate(counts):
-            candidates = valid[groups == group]
-            chosen.extend(candidates if count <= quota else rng.choice(candidates, quota, replace=False))
-        chosen = np.asarray(chosen, dtype=np.int64)
-        remaining = np.setdiff1d(valid, chosen, assume_unique=True)
-        chosen = np.r_[chosen, rng.choice(remaining, min(len(remaining), max(0, self.queries - len(chosen))), replace=False)]
-        result["queries"] = torch.from_numpy(np.sort(chosen).astype(np.int64))
-        return result
+    in_range = (distance >= 2.5) & (distance <= 50)
+    fine = FINE_CLASS[label]
+    fine[~in_range] = -1
+    return dict(xyzi=xyzi, fine=fine, normal=(label != 0) & in_range)
 
 class Scans:
     """Read real STU evaluation scans without changing their original point slots."""
@@ -314,7 +254,7 @@ class Scans:
         if observed != expected:
             raise ValueError(f"decoded counts differ from manifest: {observed} != {expected}")
         return dict(xyzi=frame.xyzi[frame.actual].copy(), slots=frame.return_slots,
-                    targets=targets[frame.actual].copy(), instance=frame.instance[frame.actual].copy(),
+                    targets=targets[frame.actual].copy(), semantic=frame.semantic[frame.actual].copy(),
                     slot_count=len(frame.xyzi), index=index)
 
 GRID_SIZE = .05
@@ -355,70 +295,10 @@ def voxelize(xyzi, *, rng=None, lattice_phase=0., origin_alignment=1):
                 offset=torch.from_numpy(((xyzi[:, :3].astype(np.float64)
                                           - (grid + .5 + lattice_phase) * GRID_SIZE) / GRID_SIZE).astype(np.float32)))
 
-def prepare_scan(sample):
-    result = voxelize(sample["xyzi"])
-    for name in ("targets", "slots"):
-        result[name] = torch.from_numpy(sample[name])
-    result["slot_count"], result["index"] = sample["slot_count"], sample["index"]
-    return result
-
 def to_device(sample, device):
     return {k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor)
             else to_device(v, device) if isinstance(v, dict) else v
             for k, v in sample.items()}
-
-ANGULAR_NEIGHBORS = tuple((dy*radius, dx*radius) for radius in (1, 3)
-    for dy, dx in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)))
-
-def hypothesis_observation(xyzi, cell_degrees=.5):
-    """Independent angular cells; withheld cell values never construct its state."""
-    xyzi = np.asarray(xyzi)
-    if xyzi.ndim != 2 or xyzi.shape[1] != 4:
-        raise ValueError("normal hypotheses require XYZI returns")
-    xyz = np.asarray(xyzi[:, :3], dtype=np.float64)
-    distance = np.linalg.norm(xyz, axis=1)
-    if not len(xyz) or np.any(distance <= 0) or not np.isfinite(xyzi).all():
-        raise ValueError("normal hypotheses require finite actual returns")
-    if not np.isfinite(cell_degrees) or cell_degrees <= 0 or not np.isclose(180 / cell_degrees, round(180 / cell_degrees)):
-        raise ValueError("angular cell size must divide 180 degrees")
-    rays = xyz / distance[:, None]
-    azimuth = (np.rad2deg(np.arctan2(rays[:, 1], rays[:, 0])) + 180) % 360
-    elevation = np.rad2deg(np.arcsin(np.clip(rays[:, 2], -1, 1))) + 90
-    width, height = round(360 / cell_degrees), round(180 / cell_degrees)
-    col = np.floor(azimuth / cell_degrees).astype(np.int64) % width
-    row = np.floor(elevation / cell_degrees).astype(np.int64).clip(0, height - 1)
-    cells, group, counts = np.unique(row * width + col, return_inverse=True, return_counts=True)
-    row, col = cells // width, cells % width
-    ca, ce = np.deg2rad((col + .5) * cell_degrees - 180), np.deg2rad((row + .5) * cell_degrees - 90)
-    table = np.full(width * height, len(cells), dtype=np.int64)
-    table[cells] = np.arange(len(cells))
-    neighbors = []
-    # Two radii expose local shape and its surroundings without another backbone.
-    for dy, dx in ANGULAR_NEIGHBORS:
-        valid = (row + dy >= 0) & (row + dy < height)
-        ids = np.clip(row + dy, 0, height - 1) * width + (col + dx) % width
-        neighbors.append(np.where(valid, table[ids], len(cells)))
-    da = (np.deg2rad(azimuth - 180) - ca[group] + np.pi) % (2 * np.pi) - np.pi
-    de = np.deg2rad(elevation - 90) - ce[group]
-    da, de = da / np.deg2rad(cell_degrees / 2), de / np.deg2rad(cell_degrees / 2)
-    values = dict(features=np.column_stack((xyz / 25, xyzi[:, 3], rays)),
-                  log_distance=np.log(distance), group=group, order=np.argsort(group, kind="stable"),
-                  pointer=np.r_[0, np.cumsum(counts)], neighbors=np.stack(neighbors, 1),
-                  position=np.column_stack((np.cos(ca), np.sin(ca), ce / (np.pi / 2))),
-                  offset=np.column_stack((da, de, da * da, da * de, de * de)), cells=cells)
-    return {key: torch.from_numpy(value.astype(np.int64 if value.dtype.kind in "iu" else np.float32))
-            for key, value in values.items()}
-
-class PreparedScans(Scans):
-    def __getitem__(self, index):
-        sample = super().__getitem__(index)
-        if sample["targets"] is None:
-            sample["targets"] = np.full(len(sample["xyzi"]), -1, np.int8)
-        result = prepare_scan(sample)
-        result["observation"] = hypothesis_observation(sample["xyzi"])
-        if sample.get("instance") is not None:
-            result["instance"] = torch.from_numpy(sample["instance"].astype(np.int64))
-        return result
 
 def subset_manifest(manifest, indices):
     """Select declared frames without changing labels, returns or eligibility."""
@@ -478,6 +358,11 @@ def seed_all(seed):
         torch.cuda.manual_seed_all(seed)
 
 def host_disk():
+    if "microsoft" in Path("/proc/sys/kernel/osrelease").read_text().lower():
+        shell = "/mnt/c/Program Files/PowerShell/7/pwsh.exe"
+        free = subprocess.check_output([shell, "-NoProfile", "-Command",
+                                        "(Get-Volume -DriveLetter E).SizeRemaining"], text=True)
+        return {"SizeRemaining": int(free.strip())}
     from shutil import disk_usage
     disk = disk_usage(Path.cwd())
     return {"Size": disk.total, "SizeRemaining": disk.free}
@@ -494,10 +379,6 @@ SEED = 206
 
 THREADS = 4
 
-QUERIES = 512
-
-FIT_FRAMES = (0, 16, 33, 50, 67, 84, 101, 118)
-
 INITIAL = ROOT / 'assets/initial.pt'
 
 INITIAL_SHA = 'ed51958b2d6bceda108c35c96e3e6d101cdb11310d4fb2fe92d8e13a9647626d'
@@ -510,37 +391,18 @@ def digest(path):
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
-def coverage_data():
-    import gzip
-    with gzip.open(COVERAGE) as stream:
-        manifest = json.load(stream)
-    records = sorted(manifest['records'], key=lambda r: r['source'] != 'normal_stu')
-    logs = set(manifest['calibration_logs'])
-    groups = {'fit': [], 'calibration': []}
-    for i, row in enumerate(records):
-        source = row['source']
-        expected = 'calibration' if row.get('log_token') in logs else 'fit'
-        if (row['subset'] != 'train' or row['role'] != expected
-                or source not in ('normal_stu', 'nuscenes')
-                or (source == 'normal_stu' and row['scene'] not in ('201','206'))):
-            raise ValueError('Invalid coverage population membership')
-        groups[expected].append(i)
-    if (sum(r['source'] == 'normal_stu' for r in records), len(groups['fit']),
-            len(groups['calibration'])) != (1131, 1131, 762):
-        raise ValueError('Incomplete coverage population')
-    mapping = {int(k): tuple(v) for k,v in manifest['mapping'].items()}
-    return NormalScans(records, queries=QUERIES, seed=SEED, source_mapping=mapping), groups
-
 def stu_normal_split():
     """All of STU 206 for fitting, all of STU 201 reserved for normal calibration."""
-    data, _ = coverage_data()
-    fit, calibration = ([r for r in data.records if r['source'] == 'normal_stu' and r['scene'] == seq]
+    import gzip
+    with gzip.open(COVERAGE) as stream:
+        records = json.load(stream)['records']
+    fit, calibration = ([r for r in records if r['source'] == 'normal_stu' and r['scene'] == seq]
                         for seq in ('206', '201'))
     if ([r['frame'] for r in fit] != list(range(449))
             or [r['frame'] for r in calibration] != list(range(682))
             or {r['scan_sha256'] for r in fit} & {r['scan_sha256'] for r in calibration}):
         raise ValueError('Invalid sequence-held-out normal populations')
-    return NormalScans(fit, queries=QUERIES, seed=SEED), NormalScans(calibration, queries=QUERIES, seed=SEED)
+    return fit, calibration
 
 def development_population(full):
     # Proportional sequence quotas preserve the full population's frame mix.
@@ -568,50 +430,3 @@ def development_population(full):
         # Midpoints of equal-width temporal rank strata, using integer arithmetic.
         indices.extend(ordered[(2*j + 1)*len(ordered)//(2*count)] for j in range(count))
     return subset_manifest(full, sorted(indices))
-
-
-@torch.no_grad()
-def evaluate(model, manifest, output, *, budget=None):
-    """Official point selection, original order, exact pooled AP; bounded storage."""
-    model.eval()
-    calculator = PointOODMetricsCalculator()
-    dataset = PreparedScans(manifest)
-    count = sum(r['normal'] + r['anomaly'] for r in manifest['records'] if r['eligible'])
-    disk_check(count * 5 + 10_000_000)
-    output.mkdir(parents=True, exist_ok=True)
-    scores = np.lib.format.open_memmap(output / 'scores.npy', mode='w+', dtype=np.float32, shape=(count,))
-    labels = np.lib.format.open_memmap(output / 'labels.npy', mode='w+', dtype=np.int8, shape=(count,))
-    cursor = 0
-    start = time.perf_counter()
-    for i in range(len(dataset)):
-        if budget is not None and time.perf_counter() - start >= budget:
-            raise TimeoutError('Validation exceeded its 600-second budget')
-        sample = dataset[i]
-        truth = np.where(sample['targets'].numpy() < 0, 0, sample['targets'].numpy() + 1)
-        inputs = {k: v for k, v in sample.items() if k not in ('targets', 'instance', 'index')}
-        prediction = model.predict(to_device(inputs, 'cuda'))['score'].detach().float().cpu().numpy()
-        if prediction.shape != truth.shape or not np.isfinite(prediction).all():
-            raise ValueError('Invalid prediction shape or values')
-        calculator.update(sample['xyzi'][:, :3].numpy(), prediction, truth)
-        if len(calculator.all_scores) != 1:
-            raise ValueError('Fixed eligible frame omitted by official evaluator')
-        values, targets = calculator.all_scores.pop(), calculator.all_labels.pop()
-        stop = cursor + len(values)
-        scores[cursor:stop], labels[cursor:stop] = values, targets
-        cursor = stop
-        if (i + 1) % 25 == 0 or i + 1 == len(dataset):
-            disk_check()
-            print(f'validation {i+1}/{len(dataset)}; {cursor} points; {time.perf_counter()-start:.1f}s', flush=True)
-    if cursor != count:
-        raise ValueError('Point population changed')
-    scores.flush(); labels.flush()
-    calculator.all_scores, calculator.all_labels = [scores], [labels]
-    metrics = {k: float(v) for k, v in calculator.compute_metrics().items()}
-    independent = rank_metrics(scores[labels == 0].copy(), scores[labels == 1].copy())
-    if abs(metrics['AP'] - independent['AP']) > 1e-9:
-        raise ValueError('Independent AP recomputation disagrees')
-    if budget is not None and time.perf_counter() - start > budget:
-        raise TimeoutError('Validation exceeded its 600-second budget')
-    return dict(metrics=metrics, independent=independent, scans=len(dataset), points=len(labels),
-                manifest_sha256=manifest['sha256'], seconds=time.perf_counter()-start,
-                scope='STU subset AP; not official full-validation AP')
