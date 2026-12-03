@@ -24,7 +24,7 @@ To refit the conditional-reference and local-shape heads from the supplied inter
 
 ## Progressive research on AR
 
-Read [program.md](program.md) for the research question, populations and decision rules, [the readiness report](docs/readiness.md) for asset provenance and measured limits, and [results.tsv](results.tsv) for the experiment ledger. The original 1,960-frame validation command includes the 1,768 reserved frames. Its explicit archive mode requires separate authorization.
+Read [program.md](program.md) for the research question, populations and decision rules, [the readiness report](docs/readiness.md) for asset provenance and measured limits, and [results.tsv](results.tsv) for the experiment ledger. The [campaign report](docs/campaign.md) gives the Dev-192 results, uncertainty, alarm costs and Stage 2 recommendation. The original 1,960-frame validation command includes the 1,768 reserved frames. Its explicit archive mode requires separate authorization.
 
 After activating the environment and setting STU_ROOT above, the following commands inspect one retained frame. Use fresh output names. Evidence indices are zero-based within the named population. A shard contains native-precision discrepancies, calibrated A/G/D/E/C/L, four reference IDs, semantic output, final scores and original return slots. Training selects valid normal queries separately.
 
