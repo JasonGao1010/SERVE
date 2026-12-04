@@ -2,7 +2,15 @@
 
 Can a jointly learned enhancement recover unfamiliar obstacles by interpreting complementary semantic appearance and physical geometry against learned normal templates? The practical target is detection at affordable false alarm rates with the deployed semantic output preserved. The frozen host includes its original semantic head. A new host may use lightweight adapters and normal-only adaptation. Architecture reuse requires the same learning principle, core and decision mechanism across structurally different hosts.
 
-## Active campaign · Autonomous public-host research
+## Active campaign · Strong initialization on the adapted host
+
+Restore the frozen original STU-adapted LitePT and its native semantic decision. The enhancement consumes aligned decoded features, ordinary native semantic logits and raw multiscale neighborhoods. It cannot consume legacy verifier scores, enrolled reference IDs, internal geometry taps or a teacher. Use the same point and sensor contract. Preserve the public-host campaign as separate evidence.
+
+Start with normal modes initialized in observed coordinates, an information-preserving residual path, a learned multiscale point encoder and three pre-normalized four-head interaction blocks. Fit class support and masked physical or appearance observations on real normals. Compare genuine and broken identities, a matched unguided learner, independently fitted modalities, anchored distances and optimization exposure. Judge all variants on every eligible fixed Dev-192 point with strict alarms, normal calibration and sequence uncertainty. Compare directly with the adapted-host controls. Do not select deployment thresholds on unknowns.
+
+Allocate 45 minutes of single-device process time to fitting, input preparation and full development scoring, with one final in-flight evaluation allowed to finish. Earlier complete evaluations took 181–400 seconds and 4,096-update fits took 25–34 seconds for smaller nets. Measure the larger model and adapt exposure to throughput. Use short normal probes, substantive fits and longer or second-seed confirmation, continuing while the measured allocation permits another informative complete comparison. Preserve fixed training, calibration, development and reserved boundaries. Stop earlier only for supported competitive performance or a demonstrated premise failure.
+
+## Completed campaign · Autonomous public-host research
 
 Fix the author-released nuScenes LitePT-S at snapshot a8e76e92efbb2061639f5c683968bc5d248ee002. Its encoder and semantic head are immutable. Preserve original slot identities, variable-width native features, native logits and raw coordinates across the host boundary. Specify intensity, beam count, ring indices, vertical angles and field of view when available. The learner must work when optional metadata is missing. Single-sensor data can test conditioning within this acquisition but cannot identify transfer between beam counts.
 
