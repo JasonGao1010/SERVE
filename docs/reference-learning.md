@@ -1,5 +1,7 @@
 # R2 · Learning contextual support for individual references
 
+R2 retains the shape-free four-reference verifier jointly optimized with the marginal readout as the **learned architecture contender**. The two fits reached 49.7429% and 49.4744% AP and recovered 3,862 and 3,836 unknown returns at 1,889 false alarms. Full additive reached 48.2351% and 3,783. The paired sequence intervals for joint minus additive AP were [−0.10, +4.30] and [−0.10, +3.76]. These repeated point estimates support architectural progress and leave the overall performance advantage uncertain. All 17 fits used normal data. Evaluation used only the fixed 192 development scans.
+
 ## Observations and leakage
 
 The frozen host computes semantic ambiguity and paired-view appearance radii before A. G uses independent geometry matching and a cross-scale residual. D uses the absolute distance to the closest joint reference in a whitened space. The joint descriptor concatenates unit appearance, unit geometry and the difference between the two learned scene projections. E compares the normalized center appearance and geometry with a linear prediction from neighboring semantic probabilities. C asks how the probability of the four retrieved identities changes between range alone and range plus semantic context. L compares local paired-view shape identities with reference-conditioned normal co-occurrence and consumes the C network's weights over those identities. Retaining L would therefore retain part of the original C computation.
@@ -75,3 +77,132 @@ The event and distribution students replace the original C network. The event st
 The jointly fitted event verifier uses its own continuous C and three learned readout branches for D, E and C. Its C threshold and width inherit the retained normal quantiles. It runs the frozen encoder, A/G branches, joint bank/retrieval, original E predictor and spatial median. It omits shape capture and L, the original conditional C computation, and any parallel teacher. The original checkpoint is loaded for compatibility with the host archive. The joint checkpoint contains all learned inference weights. The first-seed joint checkpoint reads its parent fit's small architecture metadata. Second-seed joint checkpoints also embed that metadata. Training used archived normal C and spatial targets. Score generation does not read those targets.
 
 The cross-modal density learner replaces the E affine prediction and error calculation. It keeps original C and omits L. It also reads a normal map fitted against the original E distribution. Training avoided changing any bank descriptor or retrieval assignment. The fixed bank, two-view host and hand-specified neighborhood construction are still dependencies shared by the experiments. None establishes cross-host transfer or a fully learned enhancement.
+
+## Complete practical comparison
+
+Counts are ordered by empirical normal FPR ceiling (0.01%, 0.1%, 1%). Each recovery denominator is 8,450 unknown returns. Coverage counts the 273 labeled scan-instances with at least one eligible detected return. Coverage has no minimum object recall requirement.
+
+| Group | Scorer | AP % | AUROC % | FPR95 % | Unknown returns | Scan-instances |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| Fixed controls | original | 45.6691 | 98.8034 | 5.3612 | 3556/5380/7462 | 105/149/220 |
+| Fixed controls | additive | 48.2351 | 98.8069 | 5.3561 | 3783/5404/7463 | 117/158/221 |
+| Fixed controls | ec | 48.1291 | 98.8099 | 5.3119 | 3769/5406/7467 | 117/158/222 |
+| Fixed controls | r1 | 48.4633 | 98.8075 | 5.2800 | 3848/5399/7465 | 117/157/220 |
+| Fixed controls | R1 marginal seed 207 (archived) | 48.3061 | 98.8040 | 5.3084 | 3834/5380/7461 | 118/157/220 |
+| Fixed controls | r1joint | 48.3046 | 98.7973 | 5.3865 | 3781/5382/7429 | 117/157/216 |
+| Fixed controls | r1transfer | 48.1457 | 98.8077 | 5.4046 | 3753/5413/7468 | 116/156/221 |
+| Event transfer | genuine | 48.4447 | 98.8010 | 5.3763 | 3753/5425/7460 | 118/159/221 |
+| Event transfer | blind | 48.3048 | 98.7839 | 5.4785 | 3682/5478/7478 | 116/162/220 |
+| Event transfer | semantic | 48.1425 | 98.8053 | 5.3367 | 3711/5405/7463 | 113/157/221 |
+| Event transfer | donor | 45.3238 | 98.8038 | 5.3358 | 3529/5356/7447 | 105/150/219 |
+| Event transfer | template_donor | 47.1094 | 98.8318 | 5.1368 | 3588/5383/7464 | 117/159/222 |
+| Seed confirmation and readout fitting | repeat | 47.8180 | 98.7977 | 5.3771 | 3711/5439/7451 | 114/159/221 |
+| Seed confirmation and readout fitting | blind-repeat | 48.7627 | 98.8088 | 5.3004 | 3528/5496/7500 | 111/159/220 |
+| Seed confirmation and readout fitting | staged | 48.8509 | 98.8068 | 5.2588 | 3846/5426/7463 | 117/158/219 |
+| Seed confirmation and readout fitting | joint | 49.7429 | 98.8074 | 5.2658 | 3862/5430/7474 | 118/160/220 |
+| Seed confirmation and readout fitting | donor | 44.8153 | 98.8007 | 5.3591 | 3454/5349/7442 | 105/150/219 |
+| Seed confirmation and readout fitting | template_donor | 46.6251 | 98.8273 | 5.1538 | 3560/5363/7459 | 110/157/222 |
+| Observed identity | bank | 46.5485 | 98.8113 | 5.2917 | 3560/5396/7478 | 112/155/220 |
+| Observed identity | bank-semantic | 44.4259 | 98.7987 | 5.3278 | 3139/5340/7461 | 103/152/221 |
+| Observed identity | donor | 45.5778 | 98.8122 | 5.2744 | 3521/5387/7486 | 107/150/220 |
+| Observed identity | template_donor | 46.1449 | 98.8206 | 5.2372 | 3581/5392/7491 | 109/153/220 |
+| Joint and identity confirmation | joint-repeat | 49.4744 | 98.8053 | 5.3062 | 3836/5403/7461 | 119/160/218 |
+| Joint and identity confirmation | staged-repeat | 48.1636 | 98.8054 | 5.2961 | 3786/5407/7461 | 116/156/218 |
+| Joint and identity confirmation | bank-repeat | 46.7301 | 98.8091 | 5.3077 | 3557/5411/7467 | 112/156/220 |
+| Joint and identity confirmation | bank-semantic-repeat | 43.5105 | 98.8029 | 5.3018 | 2979/5322/7481 | 96/153/221 |
+| Joint and identity confirmation | donor | 45.9378 | 98.8010 | 5.2950 | 3606/5346/7446 | 107/151/218 |
+| Joint and identity confirmation | template_donor | 47.1215 | 98.8126 | 5.2026 | 3675/5345/7463 | 112/155/219 |
+| Cross-modal density | cross | 44.6005 | 98.7418 | 6.0941 | 3342/5290/7331 | 96/154/213 |
+| Cross-modal density | independent | 45.8749 | 98.7628 | 5.8267 | 3509/4912/7390 | 112/145/217 |
+| Cross-modal density | donor | 46.1611 | 98.7492 | 6.0713 | 3635/5342/7339 | 104/151/213 |
+| Cross-modal density | cross_donor | 45.5345 | 98.7612 | 6.0165 | 3419/5413/7357 | 100/153/210 |
+| Full distribution transfer | distribution | 48.1165 | 98.8110 | 5.3036 | 3748/5408/7471 | 117/159/222 |
+| Full distribution transfer | distribution-permuted | 48.6941 | 98.8157 | 5.2825 | 3731/5435/7487 | 118/158/222 |
+| Full distribution transfer | donor | 45.4451 | 98.8067 | 5.3147 | 3530/5380/7452 | 106/150/220 |
+| Full distribution transfer | template_donor | 47.4529 | 98.8328 | 5.1172 | 3650/5394/7476 | 119/159/224 |
+
+## Recovery and calibration
+
+Strict-budget point and instance exchanges use full additive as the comparator. The four A/G groups at 1% use the two frozen branches’ separate 1% ceilings. The simultaneous-mismatch cohort contains 2,993 unknown points and the high-confidence cohort contains 1,911. Sampled 201 transfer lists the achieved FPR on the opposite temporal strata at a nominal 1%.
+
+| Model | Strict new/lost points | Strict gained/lost scan-instances | Strict simultaneous / confident | Strict boundary alarms | False alarms (three ceilings) | Cutoff ties | 1% A only / G only / both / neither | Sampled 201 transfer % |
+| --- | --- | --- | --- | ---: | --- | --- | --- | --- |
+| genuine | 63/93 | 2/1 | 2367/205 | 1183 | 1889/18895/188962 | 1/6/1 | 2691/539/3828/402 | 0.631 / 1.352 |
+| blind | 179/280 | 6/7 | 2234/198 | 1208 | 1889/18895/188959 | 1/3/10 | 2702/546/3828/402 | 0.625 / 1.352 |
+| semantic | 46/118 | 1/5 | 2325/201 | 1135 | 1889/18896/188962 | 1/2/2 | 2692/540/3828/403 | 0.636 / 1.347 |
+| repeat | 51/123 | 1/4 | 2349/207 | 1156 | 1889/18896/188961 | 1/1/2 | 2691/539/3828/393 | 0.627 / 1.352 |
+| blind-repeat | 201/456 | 4/10 | 2187/177 | 1104 | 1889/18896/188962 | 1/2/1 | 2709/550/3828/413 | 0.622 / 1.357 |
+| staged | 177/114 | 3/3 | 2341/207 | 1156 | 1888/18896/188962 | 3/1/1 | 2705/547/3828/383 | 0.640 / 1.358 |
+| joint | 174/95 | 3/2 | 2371/212 | 1138 | 1889/18896/188961 | 1/4/4 | 2704/547/3828/395 | 0.634 / 1.361 |
+| bank | 28/251 | 1/6 | 2234/204 | 1026 | 1889/18896/188962 | 1/1/1 | 2702/544/3828/404 | 0.715 / 1.309 |
+| bank-semantic | 6/650 | 1/15 | 2042/160 | 730 | 1889/18896/188951 | 1/1/14 | 2692/540/3828/401 | 0.755 / 1.297 |
+| joint-repeat | 156/103 | 3/1 | 2362/213 | 1125 | 1889/18896/188960 | 1/1/6 | 2703/548/3828/382 | 0.650 / 1.355 |
+| staged-repeat | 153/150 | 3/4 | 2307/209 | 1110 | 1889/18896/188962 | 1/1/1 | 2703/548/3828/382 | 0.646 / 1.359 |
+| bank-repeat | 0/226 | 0/5 | 2261/201 | 935 | 1889/18896/188962 | 1/1/4 | 2694/542/3828/403 | 0.642 / 1.346 |
+| bank-semantic-repeat | 0/804 | 0/21 | 1929/150 | 664 | 1889/18893/188960 | 1/5/3 | 2702/544/3828/407 | 0.756 / 1.307 |
+| cross | 145/586 | 3/24 | 2058/154 | 903 | 1889/18896/188962 | 7/1/1 | 2693/531/3828/279 | 0.617 / 1.389 |
+| independent | 95/369 | 1/6 | 2256/172 | 897 | 1889/18895/188962 | 1/2/1 | 2695/532/3828/335 | 0.797 / 1.274 |
+| distribution | 25/60 | 2/2 | 2392/205 | 1110 | 1887/18896/188956 | 3/2/7 | 2693/542/3828/408 | 0.630 / 1.353 |
+| distribution-permuted | 29/81 | 2/1 | 2383/209 | 1035 | 1889/18893/188953 | 1/8/12 | 2702/544/3828/413 | 0.634 / 1.348 |
+
+The local result files named in results.tsv give all three exact cutoffs, tied normal counts, actual false alarms, paired AP intervals, strict recall intervals with recomputed cutoffs, and the exchanged sequence/frame/instance identities. They also retain the fitting diagnostics, model identities and comparison revisions. The native host semantic output is fixed. Independent ID-Wrong performance remains unavailable.
+
+## Measured costs
+
+| Fit | Parameters | Updates | Training passes | Fit s | Peak allocated GPU MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| genuine | 36,739 | 32,768 | 26.01 | 60.11 | 436.2 |
+| blind | 36,739 | 32,768 | 26.01 | 59.18 | 436.2 |
+| semantic | 36,739 | 32,768 | 26.01 | 63.53 | 436.9 |
+| repeat | 36,739 | 32,768 | 26.01 | 57.88 | 436.2 |
+| blind-repeat | 36,739 | 32,768 | 26.01 | 56.80 | 436.2 |
+| staged | 38,151 | 8,192 | 6.50 | 11.60 | 456.8 |
+| joint | 38,151 | 8,192 | 6.50 | 22.94 | 457.2 |
+| bank | 55,744 | 32,768 | 26.01 | 47.82 | 448.6 |
+| bank-semantic | 55,744 | 32,768 | 26.01 | 48.90 | 448.5 |
+| joint-repeat | 38,151 | 8,192 | 6.50 | 21.05 | 457.2 |
+| staged-repeat | 38,151 | 8,192 | 6.50 | 14.30 | 456.8 |
+| bank-repeat | 55,744 | 32,768 | 26.01 | 45.76 | 448.6 |
+| bank-semantic-repeat | 55,744 | 32,768 | 26.01 | 46.01 | 448.5 |
+| cross | 37,504 | 16,384 | 13.00 | 30.50 | 990.5 |
+| independent | 37,504 | 16,384 | 13.00 | 30.34 | 991.4 |
+| distribution | 19,776 | 131,072 | 104.03 | 167.43 | 449.0 |
+| distribution-permuted | 19,776 | 131,072 | 104.03 | 168.54 | 449.0 |
+
+| Evaluation | Calibration fit s | Dev scoring s | Metrics s | Total s | Peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Event transfer | 7.7 | 109.8 | 77.0 | 206.3 | 4237 |
+| Seed confirmation and readout fitting | 7.7 | 111.5 | 86.1 | 218.0 | 4332 |
+| Observed identity | 8.7 | 102.7 | 68.7 | 190.4 | 4533 |
+| Joint and identity confirmation | 9.3 | 126.9 | 90.5 | 241.3 | 4754 |
+| Cross-modal density | 11.2 | 117.6 | 69.9 | 209.9 | 4478 |
+| Full distribution transfer | 8.0 | 99.3 | 69.5 | 187.4 | 4464 |
+
+
+## Confirmation and R3 recommendation
+
+With seed 207, joint versus staged fitting improved AP by 1.31 points (+0.46 to +2.48), compared with +0.89 for seed 206 (−0.06 to +2.52). The two fits reuse the same initial R1 seed-206 readout. Their reference verifier initialization and minibatch streams differ by seed. At the strict ceiling, the joint models exceeded full additive by 79 and 53 returns and by one and two scan-instances. They exceeded the seed-matched R1 marginal fits by 14 and two returns and by one instance each. The seed-207 joint model gained 156 returns and lost 103 relative to additive. Both joint fits gained first hits on the same three scan-instances (125/161/1, 140/284/1 and 150/266/2). The first lost two other instances and the repeat lost one. At 1% FPR the joint fits covered 220 and 218 instances versus additive's 221. Additional strict hits and reliable object recovery are different outcomes.
+
+For the repeat joint model, rank matching the intervened **raw C** on 201 before the readout left recipient D, E, thresholds and spatial support fixed. Genuine context exceeded compatible donor context by 3.54 AP (+1.83 to +6.90), 230 strict points and 12 instances. Genuine references exceeded donor references by 2.35 AP (+1.15 to +4.88), 161 points and seven instances. The separately fitted blind controls and stable-code test still limit claims about the intrinsic value of native descriptor geometry. Joint optimization preserved a useful contextual relationship. It did not demonstrate that learning new templates would automatically improve detection.
+
+The seed-207 categorical bank gained 3.22 AP (+0.89 to +5.69), 578 strict unknown returns and 16 instances from the raw physical neighborhood relative to its matched semantic-only fit. The seed-206 gains were 2.12 AP, 421 returns and nine instances. This repeats a complementary physical-context effect **within identity supervision**. Absolute performance remained below E+C in both fits. Conversely, conditioning either center modality on the other improved normal density and reduced detection. The learning target determines whether extra information preserves useful disagreement.
+
+**R3 recommendation.** Start with the two joint checkpoints, retained fixed-bank E+C, full additive and R1. Test whether normal-trained template updates preserve the contextual reference event and improve discrimination beyond a stable arbitrary identity coding at matched capacity. Keep fixed assignments as the initial control, absolute support and separate modality explanations. Compare genuine and compatible donor relationships and hold the readout training stream fixed. A better normal likelihood or a single higher AP cannot establish useful template learning. If bank movement only improves normal fit or erodes strict-budget recovery, retain the fixed-bank verifier. The independent E predictor remains a meaningful open component. This report closes R2; R3 requires separate authorization.
+
+The campaign used 622,592 optimizer updates, 637,534,208 normal sample draws and 952.70 seconds of measured training including in-fit diagnostics. The 574 rich shards were independently checked against their parent file digests. They contain 1,433,600 fitting rows, 3,664,567 observed sampled-calibration rows and 22,825,494 observed development rows. Official evaluation used precisely 18,904,679 eligible returns from 14 sequences, including 8,450 positives, under manifest d35b91ae3322e29f5657310ea1032a00ae465431918183955aa6d010591fe0cf. No reserved data were evaluated.
+
+Three early fit JSON files captured the current revision at completion. The source at launch was 9284716 for the semantic event fit, 4ad4b40 for the first semantic-only categorical fit and 871d355 for the first joint fit. The intervening commits did not change their fitting computation. Later fits record the launch revision directly.
+
+## Deployment check and timing
+
+Six live models (event transfer, inherited categorical bank, cross-modal E replacement, full-distribution transfer and both joint seeds) reproduced the cached scores and original semantic predictions **elementwise** on 125,458, 116,605 and 103,283 observed returns of development scans 0, 96 and 191. All three alarm decisions matched for every observed return. The single-scan entry point also matched every original slot, including empty returns, on scan 0 for all six. These checks used original XYZI and the actual live scorer.
+
+The following median times are for a prevoxelized scan through final prediction, with the CLI's four-thread limit, one warm-up and two measured repeats per scorer in alternating order. The joint verifier was slower on all three scans.
+
+| Dev scan | Retained E+C seconds | Joint seed 207 seconds |
+| ---: | ---: | ---: |
+| 0 | 1.670 | 1.897 |
+| 96 | 1.422 | 1.581 |
+| 191 | 1.551 | 1.776 |
+
+A separate synchronized phase trace on scan 96 measured frozen encoding, branch matching/retrieval, and local verification at 0.300, 2.499 and 0.308 seconds for the repeat joint model. The diagnostic trace used the process BLAS defaults, so its absolute times are separate from the CLI-matched table. The shared metric search remains the largest measured component. Windows E retained over 27 GB at the final resource check.

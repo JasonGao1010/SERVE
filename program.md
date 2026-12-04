@@ -27,7 +27,7 @@ Adding simultaneous verifier responses improved AP by 2.57 points (paired sequen
 | R5 · End-to-end consolidation | Jointly optimize the complete enhancement. Absorb transitional adapters, teacher paths, legacy scores and separate calibration or verification systems wherever justified. The deployed module must run without a parallel original detector. |
 | R6 · Generalization and practical validation | Investigate cross-host reuse, real sensor and dataset adaptation, sampling density, runtime, memory and practical reliability. Simulated sparsity and physical sensor transfer require separate evidence. Dense-to-sparse guidance is a later question. |
 
-Architecture development takes priority over ranking individual scores. Later evidence may revise the sequence or combine stages. R1 concluded at 07e2a4c. R2 is the active authorized stage. Stop before R3, reserved validation, hidden evaluation, backbone replacement, sensor experiments and template redesign.
+Architecture development takes priority over ranking individual scores. Later evidence may revise the sequence or combine stages. R1 concluded at 07e2a4c. R2 concluded after the authorized verification campaign. Its [report](docs/reference-learning.md) records the two joint contenders, uncertainties and R3 recommendation. Stop before R3, reserved validation, hidden evaluation, backbone replacement, sensor experiments and template redesign.
 
 ## Rule inclusion and learning objectives
 
@@ -65,7 +65,7 @@ Evaluate every official eligible return on fixed Dev-192 against original, full 
 
 Keep the immutable readers and protocol in prepare.py, active research in train.py and large assets under assets/runs/. Follow AGENTS.md for measured resource limits, one formal GPU job at a time, bounded streaming and the 10,000,000,000-byte Windows E reserve. Reuse only identity-verified producer evidence. Record the separate consumer revision. Commit the research program before formal experiments and each candidate before measurement. Record commands, costs, evidence and decisions in results.tsv. Preserve valid intermediate learners and all Phase I controls.
 
-## Active R2 research
+## Completed R2 research contract
 
 Start from the archived [R1 findings](docs/learning.md). Compare full additive (48.2351 AP), E+C (48.1291) and the two R1 marginal fits (48.4633 and 48.3061). Preserve original SERVE and the interacting and transfer controls.
 
