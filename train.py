@@ -3747,9 +3747,9 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
             stats[k]['ceilings'][str(denominator)]=counts
         if k in cal_scores:
             blocks=[np.concatenate(cal_scores[k][j::2]) for j in (0,1)]
-            cutoffs=[np.quantile(b,.99,method='higher') for b in blocks]
+            transfer_cutoffs=[np.quantile(b,.99,method='higher') for b in blocks]
             stats[k]['calibration']=dict(points=sum(map(len,blocks)),opposite_fpr=[
-                float((blocks[1-j]>v).mean()) for j,v in enumerate(cutoffs)])
+                float((blocks[1-j]>v).mean()) for j,v in enumerate(transfer_cutoffs)])
     intervals={k+'-'+b:np.quantile((boot[k]-boot[b])[1:],[.025,.5,.975]).tolist()
                for k in boot for b in (*comparators,'guided','untied') if k!=b and b in boot}
     p.write_json(destination/'result.json',dict(**meta,statistics=stats,paired_ap=intervals,
@@ -4159,7 +4159,7 @@ class PairedTemplates:
 
 
 @torch.inference_mode()
-def prototype_campaign(anchor,normal,destination):
+def prototype_campaign(anchor,normal,destination,centers=None):
     import time
     start = time.perf_counter()
     fit,cal = p.stu_normal_split()
@@ -4174,7 +4174,7 @@ def prototype_campaign(anchor,normal,destination):
         rows = assignment_rows(role,i,dataset.records[i],raw,shard,checkpoint,source)
         return templates.features(model,raw,rows,shard),rows
     probe = []
-    for i in range(350):
+    for i in (range(4,350,8) if centers else range(350)):
         with np.load(normal/f'fit-{i:04}.npz') as sh:
             raw = p.read_normal_record(fit.records[i])
             x,rows = features('fit',i,raw,sh)
@@ -4186,9 +4186,18 @@ def prototype_campaign(anchor,normal,destination):
                 templates.update(x)
         if i%50==0:
             print('prototype fit frame',i,time.perf_counter()-start,flush=True)
-    templates.finalize()
-    np.savez(destination/'centers.npz',**{k+str(i):v.cpu().numpy()
-             for k,b in [('paired',templates.learned),('independent',templates.independent)] for i,v in enumerate(b)})
+    if centers is None:
+        templates.finalize()
+        centers = destination/'centers.npz'
+        np.savez(centers,**{k+str(i):v.cpu().numpy() for k,b in
+                 [('paired',templates.learned),('independent',templates.independent)] for i,v in enumerate(b)})
+    else:
+        with np.load(centers) as saved:
+            for key,name in [('paired','learned'),('independent','independent')]:
+                bank = [torch.from_numpy(saved[key+str(i)]).to(b.device) for i,b in enumerate(templates.original)]
+                if any(v.shape!=b.shape or v.dtype!=b.dtype or not v.isfinite().all() for v,b in zip(bank,templates.original)):
+                    raise ValueError('Invalid fitted centers')
+                setattr(templates,name,bank)
     losses = [templates.score(x) for x,_ in probe]
     usage = {}
     for name,bank in [('original',templates.original),('learned',templates.learned)]:
@@ -4201,7 +4210,7 @@ def prototype_campaign(anchor,normal,destination):
 
     meta = dict(probe_distortion={k:float(np.mean([v[k].mean() for v in losses])) for k in losses[0]},
                 probe_usage=usage,probe_frames_improved=sum(v['learned'].mean()<v['paired'].mean() for v in losses).item(),
-                counts={k:v.tolist() for k,v in templates.counts.items()},fit_seconds=time.perf_counter()-start,
+                centers_sha256=p.digest(centers),fit_or_probe_seconds=time.perf_counter()-start,
                 manifest=p.screen_population()['sha256'],seed=SEED)
     del probe
     meta['matching_seconds'] = {}
@@ -4400,6 +4409,7 @@ if __name__ == "__main__":
     prototype = tasks.add_parser("prototype")
     for name in ("anchor","normal","destination"):
         prototype.add_argument(name,type=Path)
+    prototype.add_argument("--centers",type=Path,help="Evaluate paired and independent centers already fitted on these normal queries and feature coordinates")
     assignment = tasks.add_parser("assignment")
     for name in ("anchor","normal","destination"):
         assignment.add_argument(name,type=Path)
@@ -4422,7 +4432,7 @@ if __name__ == "__main__":
         elif args.task == "verify-diagnostics":
             verifier_diagnostics(args.anchor,args.fitted,args.destination)
         elif args.task == "prototype":
-            prototype_campaign(args.anchor,args.normal,args.destination)
+            prototype_campaign(args.anchor,args.normal,args.destination,args.centers)
         elif args.task == "assignment":
             assignment_campaign(args.anchor,args.normal,args.destination)
         elif args.task == "confirm-ec":
