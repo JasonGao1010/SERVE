@@ -4966,6 +4966,32 @@ class ContextualBank(nn.Module):
         return prior.gather(1,ids).logsumexp(1)-log_prob.gather(1,ids).logsumexp(1)
 
 
+class DescriptorDistribution(nn.Module):
+    """Predict every normal reference's support from a shared query and descriptor key."""
+    def __init__(self,bank,mean,scale,width,mode):
+        super().__init__()
+        self.mode=mode
+        self.register_buffer('bank',bank)
+        self.register_buffer('mean',mean)
+        self.register_buffer('scale',scale)
+        self.register_buffer('prior',torch.zeros(4,len(bank)))
+        self.query=nn.Sequential(nn.Linear(len(mean)-4,width),nn.SiLU(),nn.Linear(width,width))
+        self.key=nn.Sequential(nn.Linear(bank.shape[1],width),nn.SiLU(),nn.Linear(width,width))
+        # The initial distribution is the normal range prior.
+        nn.init.zeros_(self.query[-1].weight)
+        nn.init.zeros_(self.query[-1].bias)
+
+    def distribution(self,x):
+        prior=self.prior[ConditionalReferences.range_band(x[:,-5])]
+        q=self.query(((x-self.mean)/self.scale)[:,:-4])
+        logits=prior+q@self.key(self.bank).T/math.sqrt(q.shape[1])
+        return logits.log_softmax(1),prior
+
+    def forward(self,x,ids):
+        logp,prior=self.distribution(x)
+        return prior.gather(1,ids).logsumexp(1)-logp.gather(1,ids).logsumexp(1)
+
+
 def reference_inputs(sh):
     return np.column_stack((sh['context'],sh['physical'],sh['ranges'],np.log1p(sh['distances']))).astype(np.float32)
 
@@ -5006,10 +5032,19 @@ def fit_reference(normal,cache,destination,mode,steps,width,batch,seed):
     del train,hold
     state = torch.load(p.ROOT/'model.pt',map_location='cpu',weights_only=True)
     bank = state['joint_memory.bank'].float().cuda()
-    categorical = mode.startswith('bank')
-    architecture = ContextualBank if categorical else ReferenceVerifier
+    distill = mode.startswith('distribution')
+    categorical = mode.startswith('bank') or distill
+    architecture = DescriptorDistribution if distill else ContextualBank if categorical else ReferenceVerifier
+    if mode=='distribution-permuted':
+        perm=torch.randperm(len(bank),generator=torch.Generator().manual_seed(907))
+        bank=bank[perm]
     model = architecture(bank,x.mean(0),x.std(0).clamp_min(1e-5),width,mode).cuda()
-    if categorical:
+    if distill:
+        teacher=ConditionalReferences(len(bank)).cuda().eval()
+        teacher.load_state_dict({k.removeprefix('conditional.'):v for k,v in state.items() if k.startswith('conditional.')})
+        teacher.requires_grad_(False)
+        model.prior.copy_(teacher.log_prior)
+    elif categorical:
         model.conditional.load_state_dict({k.removeprefix('conditional.'):v for k,v in state.items()
                                            if k.startswith('conditional.')})
         with torch.no_grad():
@@ -5034,7 +5069,12 @@ def fit_reference(normal,cache,destination,mode,steps,width,batch,seed):
     before = time.perf_counter()
     for step in range(1,steps+1):
         idx = torch.randint(len(y),(batch,),generator=generator,device='cuda')
-        if categorical:
+        if distill:
+            features=x[idx]
+            with torch.no_grad():
+                teacher_logp=teacher.logits(features[:,:-13],features[:,-5])[0].log_softmax(1)
+            loss=F.kl_div(model.distribution(features)[0],teacher_logp,reduction='batchmean',log_target=True)
+        elif categorical:
             loss = -model.distribution(x[idx])[0].gather(1,j[idx]).mean()
         else:
             loss = F.mse_loss(model(x[idx],j[idx]),y[idx])
@@ -5213,7 +5253,8 @@ def restore_reference(path):
         readout,_,_,scales=load_evidence_core(p.ROOT/'assets/runs/r1-marginal-hinge/core.pt')
         core=JointVerifier(verifier,readout,*scales[2]).cuda()
     else:
-        architecture=ContextualBank if mode.startswith('bank') else ReferenceVerifier
+        architecture=(DescriptorDistribution if mode.startswith('distribution') else
+                      ContextualBank if mode.startswith('bank') else ReferenceVerifier)
         core=architecture(state['bank'],state['mean'],state['scale'],cfg['width'],mode).cuda()
     core.load_state_dict(state)
     return core,cfg
@@ -5573,7 +5614,7 @@ if __name__ == "__main__":
     ref = tasks.add_parser("reference-fit")
     for name in ("normal","cache","destination"):
         ref.add_argument(name,type=Path)
-    ref.add_argument("--mode",choices=("genuine","blind","semantic","bank","bank-semantic"),required=True)
+    ref.add_argument("--mode",choices=("genuine","blind","semantic","bank","bank-semantic","distribution","distribution-permuted"),required=True)
     ref.add_argument("--steps",type=int,default=32768)
     ref.add_argument("--batch",type=int,default=1024)
     ref.add_argument("--width",type=int,default=64)
