@@ -5247,25 +5247,32 @@ class JointVerifier(nn.Module):
         return (z[:,2:5]+shifts[:,:3]).clamp(0,1).sum(1)
 
 
+def reference_network(state,mode):
+    architecture=(DescriptorDistribution if mode.startswith('distribution') else
+                  ContextualBank if mode.startswith('bank') else ReferenceVerifier)
+    return architecture(state['bank'],state['mean'],state['scale'],state['query.0.weight'].shape[0],mode)
+
+
 def restore_reference(path):
     cfg=torch.load(path/'core.pt',map_location='cuda',weights_only=True)
     state,mode=cfg['state'],cfg['mode']
     if mode in ('cross','independent'):
         core=CrossModalVerifier(state['appearance'],state['geometry'],state['bandwidth'],state['context_mean'],
-                                state['context_scale'],cfg['width'],mode).cuda()
+                                state['context_scale'],cfg['width'],mode)
     elif mode in ('staged','joint'):
-        import json
-        parent=path.parent/cfg['parent']
-        info=json.loads((path/'fit.json').read_text())
-        if p.digest(parent/'core.pt')!=info['parent_checkpoint']:
-            raise ValueError('Joint verifier parent changed')
-        verifier,_=restore_reference(parent)
-        readout,_,_,scales=load_evidence_core(p.ROOT/'assets/runs/r1-marginal-hinge/core.pt')
-        core=JointVerifier(verifier,readout,*scales[2]).cuda()
+        verifier_mode=cfg.get('verifier_mode')
+        if verifier_mode is None:
+            # The first two joint checkpoints stored architecture metadata in the parent fit.
+            import json
+            verifier_mode=json.loads((path.parent/cfg['parent']/'fit.json').read_text())['mode']
+        verifier=reference_network({k.removeprefix('verifier.'):v for k,v in state.items()
+                                    if k.startswith('verifier.')},verifier_mode)
+        readout=SpatialEvidenceCore('marginal-hinge',state['readout.center'],state['readout.scale'],
+                                    state['readout.hidden.0.weight'].shape[0])
+        core=JointVerifier(verifier,readout,state['offset'],state['width'])
     else:
-        architecture=(DescriptorDistribution if mode.startswith('distribution') else
-                      ContextualBank if mode.startswith('bank') else ReferenceVerifier)
-        core=architecture(state['bank'],state['mean'],state['scale'],cfg['width'],mode).cuda()
+        core=reference_network(state,mode)
+    core=core.cuda()
     core.load_state_dict(state)
     return core,cfg
 
@@ -5325,7 +5332,7 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
     if not math.isfinite(history[-1]['probe_mse']):
         raise ValueError('Nonfinite joint fit')
     destination.mkdir(parents=True,exist_ok=False)
-    torch.save(dict(state=core.state_dict(),parent=parent.name,mode=mode,producer=cfg['producer']),destination/'core.pt')
+    torch.save(dict(state=core.state_dict(),parent=parent.name,verifier_mode=cfg['mode'],mode=mode,producer=cfg['producer']),destination/'core.pt')
     p.write_json(destination/'fit.json',dict(revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
         mode=mode,parent=parent.name,parent_checkpoint=p.digest(parent/'core.pt'),seed=seed,steps=steps,batch=batch,
         train=len(x),probe=len(h),samples=steps*batch,passes=steps*batch/len(x),parameters=sum(v.numel() for v in core.parameters()),
