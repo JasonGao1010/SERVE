@@ -1,5 +1,7 @@
 # R4 · A shared semantic and physical interface
 
+The same standalone joint architecture reached 29.5316 / 37.2938 AP on LitePT and 0.2674 / 0.2607 on SqueezeSeg. At 1,889 false alarms, it recovered 2,191 / 2,954 and 10 / 1 unknown returns, respectively. Keep R3 as the detection reference. The paired comparisons below separate the value of observing real geometry from the value of explicit template guidance.
+
 ## Populations and frozen hosts
 
 The reference implementation is f7373ed. Normal fitting uses 4,096 identified returns per frame on 350 STU 206 scans. Every tenth scan is held out, leaving 1,290,240 training and 143,360 probe queries. Calibration uses the existing 32 time strata of 201. All anomaly comparisons use the same 192 development scans. The R3 teacher has historical upstream exposure to both 206 and 201. The normal probe measures enhancement generalization within this sequence. Independent ID-Wrong FPR remains unavailable.
@@ -108,7 +110,7 @@ Historical A-only / G-only / both / neither cohorts use each frozen SERVE margin
 
 On LitePT, joint seed 206 added 7.07 AP over appearance alone (paired 95% sequence interval +2.45 to +10.84). A compatible donor patch reduced AP by 5.68 (+2.00 to +7.63 genuine minus donor), and donor IDs reduced it by 2.92 (+1.32 to +3.72). With its own genuine patch the joint fit hit 1,019 strict positives missed by both separate modality alarms. Geometry alone hit none at this ceiling. These comparisons support use of geometry conditional on appearance. They leave open which raw patch attributes matter, including range, height and remission. Treating the joint gain alone as proof of two independent detectors recovering distinct obstacles would overstate the evidence.
 
-On SqueezeSeg, joint seed 206 improved by 0.084 AP over appearance (+0.022 to +0.239), while its contrast to geometry alone was −0.054 (−0.155 to +0.175). Its strict recovery was 10 unknown returns in five instances; seed 207 hit one return in one instance. The shared core improved AP over native MSP on both hosts, but its improvement over the independently trained average was 19.56 points on LitePT and approximately zero on SqueezeSeg. The paired difference between these effects was 19.55 (+7.76 to +26.19) using identical sequence draws. A new host can fit the interface, and genuine relationships affect scores on both, but useful strict-budget detection did not transfer.
+On SqueezeSeg, joint seed 206 improved by 0.084 AP over appearance (+0.022 to +0.239), while its contrast to geometry alone was −0.054 (−0.155 to +0.175). Its strict recovery was 10 unknown returns in five instances; seed 207 hit one return in one instance. The shared core improved AP over native MSP on both hosts, but its improvement over the independently trained average was 19.55 points on LitePT and approximately zero on SqueezeSeg. The paired difference between these effects was 19.55 (+7.76 to +26.19) using identical sequence draws. A new host can fit the interface, and genuine relationships affect scores on both, but useful strict-budget detection did not transfer.
 
 The projector assigned 22,825,494 observed development returns to 11,800,979 distinct scan-pixels in total. Of those returns, 8,923,776 were outside the native vertical field, and none received the native ignore prediction. All 8,450 eligible positives were within the angular field. Of these, 1,682 shared a pixel whose retained depth belonged to another return. Four of seed 206's ten strict hits were in this group. Projection coverage therefore matters, but direct clipping of positives cannot explain the cross-host gap. Other possible explanations include native semantics, the teacher's host-specific identity vocabulary, receptive field, projection-induced mixing and LitePT's prior STU adaptation. This experiment changes these factors together.
 
@@ -125,3 +127,38 @@ LitePT still runs both semantic views to preserve the deployed class. Its anomal
 On 192 development scans, synchronized median runtime for the native host plus raw patch extraction and one joint readout was 0.381 s/scan for LitePT (10th–90th percentile 0.356–0.591 s) and 0.119 s/scan for SqueezeSeg (0.113–0.126 s). Timings start with an in-memory XYZI array and include both LitePT semantic views. R3's earlier measurements used three prevoxelized scans and a different timing boundary. These measurements do not identify a matched speedup over R3. The entire first comparison took 611 s / 463 s, including pooled metrics and bootstraps. Peak RSS was 6.77 / 6.37 GiB, and peak CUDA allocations were 1.27 / 0.68 GB. The new 350-shard fit cache occupies 979,371,751 bytes including its normal projection probe. No persistent development feature cache was needed.
 
 The full measurements, operating cutoffs, tie counts, sequence intervals, per-identity exchanges and calibration transfer are in the two local result files and sequence-draw archives under `assets/runs/r4-lite` and `assets/runs/r4-squeeze`. The checked-in ledger retains scalar detection results, commands, revisions and checkpoint identities.
+
+## Seed confirmation and spatial readout
+
+The six repeated pointwise results (joint 206, joint 207 and unguided 206 on each host) exactly reproduced pooled metrics, sampled calibration and alarm counts. Both unguided models per host reproduced the dense training path on three complete scans when the live implementation skipped the unused 512-way selector. The new fitted controls share the matching seed's teacher, minibatch stream, optimizer, identity objective and 4,096 updates.
+
+| Host and core | Pointwise AP 206 / 207 | Spatial AP 206 / 207 | Pointwise strict hits (instances) | Spatial strict hits (instances) |
+| --- | ---: | ---: | ---: | ---: |
+| LitePT joint | 29.5316 / 37.2938 | 30.3059 / 39.0420 | 2,191 (83) / 2,954 (119) | 2,358 (75) / 3,064 (105) |
+| LitePT unguided | 36.2160 / 37.6269 | 37.7582 / 38.6613 | 2,480 (107) / 2,767 (102) | 2,620 (91) / 2,927 (92) |
+| SqueezeSeg joint | 0.2674 / 0.2607 | 0.2764 / 0.2724 | 10 (5) / 1 (1) | 5 (3) / 0 (0) |
+| SqueezeSeg unguided | 0.2503 / 0.2967 | 0.2567 / 0.3085 | 9 (6) / 0 (0) | 1 (1) / 0 (0) |
+
+On LitePT the seed-207 joint-minus-unguided AP difference was −0.33 (−4.24 to +5.78), compared with −6.68 at seed 206. Joint seed 207 recovered 187 more strict points and 17 more instances than its unguided control. Replacing its IDs reduced AP by 9.93 (+4.84 to +14.02 genuine minus donor); replacing its patch reduced AP by 1.38 (−0.53 to +2.47). On SqueezeSeg, seed 207 favored unguided by 0.036 (+0.006 to +0.104). The genuine-minus-ID-donor difference was −0.021 (−0.162 to +0.036); the genuine patch effect was +0.074 (+0.047 to +0.106). An intervention within a trained model and a separately optimized capacity control answer different questions. Template identity affects the LitePT joint model at both seeds. A positive detection advantage over a same-capacity unguided learner did not repeat on either host.
+
+At 1,889 false alarms, only 3 / 2 SqueezeSeg joint alarms came from vertically clipped returns and 392 / 303 from occluded returns at seeds 206 / 207. These groups can overlap. Removing boundary clipping alone would leave most false alarms. Spatial pooling recovered additional LitePT points but reduced the number of hit instances for every LitePT fit; it also reduced strict SqueezeSeg recovery. Preserve this as a matched diagnostic. It does not close the gap to R3.
+
+## Matched live cost
+
+On the same native XYZI arrays, the warmed median times in seconds below include native preprocessing, semantics and the entire pointwise scoring path. Each cell uses two timed calls after a warmup with model order reversed between calls. All live LitePT variants preserved the native classes. These observations establish lower runtime for the standalone module on these scans, alongside sharply different detection performance.
+
+| Path | Dev scan 0 | Dev scan 96 | Dev scan 191 |
+| --- | ---: | ---: | ---: |
+| R3 two-query 206 | 1.920 | 1.585 | 1.795 |
+| LitePT joint | 0.560 | 0.374 | 0.718 |
+| LitePT unguided | 0.542 | 0.353 | 0.674 |
+| SqueezeSeg joint | 0.124 | 0.111 | 0.128 |
+| SqueezeSeg unguided | 0.113 | 0.100 | 0.111 |
+
+The joint core has 69,539 learned parameters on LitePT and 69,027 on SqueezeSeg. The adapter accounts for the difference. All 29 completed fitting runs together consumed 477.03 seconds inside their fit loops, including probe measurements, and 155,189,248 sampled examples. Peak fit allocation was 2.41 GB on CUDA. The seed confirmation took 579.50 s and the matched live cost process peaked at 1.62 GB CUDA and 2.92 GiB RSS. The resource check after completion found 25,833,275,392 bytes free on Windows E. The seed confirmation and live timings are in `assets/runs/r4-confirm`.
+
+## Retention and R5 handoff
+
+Retain both R3 two-query models as the detection reference, their fixed-key controls and the earlier R2 and additive evidence. Keep the R4 joint and unguided models from both hosts and seeds as the common-interface research starting set. The unguided LitePT fits gave the more consistent pointwise AP, while the guided seed 207 covered more instances at the strict ceiling. The explicit-support and longer fits, interventions, marginal replacements and spatial comparisons remain available as controls. The R4 data do not justify promoting any common module to replace R3 for deployment.
+
+For R5, the unresolved dependency is how to acquire useful physical and semantic reference identities from normal observations on a new host. A discriminating next comparison would hold the raw patch, core and budget fixed and learn host-native identities versus transfer from LitePT. Compare these with a geometry encoder that sees a larger physical neighborhood, keeping query identities and native predictions fixed. Measure within-host normal identity learnability as well as strict recovery, and stratify by projection ownership and coverage. The present results cannot distinguish limited physical context from limits of the transferred objective. R5, cross-sensor work and reserved evaluation remain outside the completed campaign.

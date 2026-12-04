@@ -24,7 +24,7 @@ To refit the conditional-reference and local-shape heads from the supplied inter
 
 ## Phase II on AR
 
-R4 is authorized from f7373ed. It compares point-aligned semantic features and an independent raw-neighborhood encoder on LitePT and SqueezeSeg under the fixed Dev-192 protocol.
+R4 completed from f7373ed with 29 normal-only fits. The same standalone core reached 29.5316 / 37.2938 AP on LitePT and 0.2674 / 0.2607 AP on SqueezeSeg. R3 remains the detection reference. Both R4 joint fits and their matched unguided controls are retained for each host. The [R4 report](docs/interface-learning.md) gives paired uncertainty, operating points, computation and the R5 handoff.
 
 R1 completed the first Phase II campaign. It trained expressive, rule-inclusive readouts on frozen SERVE evidence with normal-only supervision. The retained marginal-threshold core recovered 51–65 additional unknown returns at 1,889 false alarms in two fits on Dev-192. R2 continued from 07e2a4c and completed 17 normal-only fits. Its retained joint four-reference verifier replaces C, omits L and retains E. It reached 49.7429% and 49.4744% AP in two fits. Their paired AP differences from additive remain uncertain. R3 reused the 574 rich evidence shards and both joint checkpoints. Its retained two-query fits reached 49.9835% and 49.8795% AP on Dev-192. The completed Stages 0–3 constitute Phase I. Their controls and reproduction commands follow. The R1–R6 roadmap and authorization boundary are in [program.md](program.md).
 
@@ -135,4 +135,5 @@ for host in lite squeeze; do
     python train.py interface-fit "$runs/r4-interface" "$runs/my-fits" "$host" unguided --seed 207
 done
 python train.py interface-confirm "$runs/my-fits" "$runs/my-confirm"
+python train.py interface-cost "$runs/my-fits" "$runs/my-confirm/cost.json"
 ```
