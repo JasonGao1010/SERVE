@@ -3781,6 +3781,12 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
             transfer_cutoffs=[np.quantile(b,.99,method='higher') for b in blocks]
             stats[k]['calibration']=dict(points=sum(map(len,blocks)),opposite_fpr=[
                 float((blocks[1-j]>v).mean()) for j,v in enumerate(transfer_cutoffs)])
+            if meta.get('mode')=='reference':
+                calibration=np.concatenate(blocks)
+                threshold=np.quantile(calibration,.99,method='higher')
+                stats[k]['calibration'].update(sampled_q99=float(threshold),
+                    sampled_fpr=float((calibration>threshold).mean()),
+                    dev_alarms=int(((x>threshold)&~pos).sum()),dev_hits=int(((x>threshold)&pos).sum()))
     if meta.get('mode') in (*SPATIAL_MODES,'reference'):
         draws=np.vstack([np.ones(len(slices),dtype=int),weights])
         recall={}
