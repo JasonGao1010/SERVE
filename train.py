@@ -6184,6 +6184,9 @@ class InterfaceCore(nn.Module):
             # Same selector and absolute distances. Rank tokens cannot tell the
             # compatibility MLP which normal exemplar produced a distance.
             ids=torch.arange(4,device=q.device).expand_as(ids)
+        return self.compatibility(q,g,ids,distances),logits,ids
+
+    def compatibility(self,q,g,ids,distances):
         keys=self.keys[ids]
         pair=self.match(torch.cat((q[:,None]*keys,g[:,None]*keys,q[:,None]-keys,
                                    g[:,None]-keys,distances[:,:,None]),2))
@@ -6194,7 +6197,7 @@ class InterfaceCore(nn.Module):
             # A positive absolute-support term survives normalization in the
             # learned MLP. Both constituent radii name the same plausible ID.
             score=score+F.softplus(self.support_weight)*distances.amin(1)
-        return score,logits,ids
+        return score
 
 
 def interface_training(cache,host,legacy):
@@ -6340,7 +6343,15 @@ def live_interface_inputs(host,xyzi):
 def interface_scores(core,a,g,donor=None):
     scores,ids=[],[]
     for ix in torch.arange(len(a),device=a.device).split(4096):
-        score,_,selected=core(a[ix],g[ix],None if donor is None else donor[ix])
+        if core.mode=='unguided':
+            # This fit used identities for auxiliary training. Its deployed
+            # compatibility has four constant rank keys and zero distances.
+            q=core.adapter((a[ix]-core.mean)/core.scale)
+            physical=core.points(g[ix]).amax(1)
+            selected=torch.arange(4,device=a.device).expand(len(ix),4)
+            score=core.compatibility(q,physical,selected,q.new_zeros(selected.shape))
+        else:
+            score,_,selected=core(a[ix],g[ix],None if donor is None else donor[ix])
         scores.append(score)
         ids.append(selected)
     return torch.cat(scores),torch.cat(ids)
@@ -6494,6 +6505,7 @@ def confirm_interface(fitted,destination):
         patch=torch.from_numpy(raw_patch(xyzi,np.arange(len(xyzi)))).cuda()
         bands=ConditionalReferences.range_band(patch[:,0,-1]*50)
         results={}
+        mode_check=role=='dev' and i in (0,96,191)
         for host,network in hosts.items():
             a,logits=network(xyzi)
             cls=logits.argmax(1)
@@ -6503,6 +6515,10 @@ def confirm_interface(fitted,destination):
                 if not name.startswith(host+'-'):
                     continue
                 v,ids=interface_scores(core,a,patch)
+                if mode_check and core.mode=='unguided':
+                    dense=torch.cat([core(a[ix],patch[ix])[0] for ix in torch.arange(len(a),device='cuda').split(4096)])
+                    if not torch.equal(v,dense):
+                        raise ValueError('Eliminating the unused selector changed the unguided score')
                 results[name]=v.cpu().numpy()
                 results['spatial-'+name]=spatial_median(results[name],near)
                 if name==host+'-joint-207':
