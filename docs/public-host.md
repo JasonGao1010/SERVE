@@ -17,3 +17,25 @@ Separate near/far pooling of learned pointwise relative-XYZ and remission featur
 Finite allocation: 32,768 updates and three full development comparisons. One GPU job runs at a time. Normal input cache peak is under 1.9 GB plus one shard; the host E drive had more than 25 GB free before the public campaign and retains a 10 GB reserve. The first comparison uses 12,288 updates for six matched fits. Each assessment scores all eligible Dev-192 returns and calibrates separately on the normal 201 sampled strata. The seed-206 matched sequence resampling has 1,000 draws. MSP, negative log-sum-exp energy and distance to native normal class means use this same public host. Historical R3 AP provides context across different frozen weights.
 
 The host-independent baseline had nonzero gradients on 512 real normal points for the appearance projection, geometry point encoder, attention projection and templates (norms 0.5025, 0.0304, 0.0831 and 0.1690 in the diagnostic). This checks the computational path. Learning and comparative detection require held-out probe and complete development results.
+
+## Complete baseline on fixed Dev-192
+
+| Score | AP (%) | AUROC (%) | FPR95 (%) | Strict hits / instances |
+|---|---:|---:|---:|---:|
+| joint-206 | 0.345 | 90.417 | 33.279 | 1 / 1 |
+| appearance-206 | 0.104 | 73.679 | 79.256 | 0 / 0 |
+| geometry-206 | 0.077 | 64.951 | 88.926 | 3 / 3 |
+| unguided-206 | 0.583 | 91.840 | 30.985 | 36 / 20 |
+| metadata-206 | 1.297 | 94.152 | 20.786 | 148 / 25 |
+| compact-206 | 0.630 | 93.631 | 26.571 | 0 / 0 |
+| relative | 0.302 | 89.416 | 30.400 | 25 / 16 |
+| misaligned | 1.037 | 88.203 | 56.011 | 62 / 15 |
+| donor | 0.339 | 88.328 | 45.425 | 2 / 1 |
+| native-msp | 0.267 | 83.135 | 40.366 | 34 / 20 |
+| native-energy | 0.565 | 93.917 | 20.849 | 12 / 5 |
+| feature-distance | 0.064 | 61.144 | 91.543 | 0 / 0 |
+| independent | 0.111 | 76.875 | 66.236 | 0 / 0 |
+
+Every row scores 18,904,679 eligible returns, including 8,450 anomalies. The strict ceiling permits 1,889 false alarms across 273 annotated scan-instances. The joint baseline improved on the independent combination by 0.234 AP (95% paired sequence interval 0.15 to 0.33). It scored below unguided by 0.238 AP (interval −0.77 to −0.05). Rolling the physical class pairing improved AP, and exchanging raw patches within the predicted class had little effect. These findings prevent attributing the joint-over-independent difference to useful genuine template guidance. A constant beam-count input increased AP at this seed, but this one-sensor experiment cannot distinguish conditioning on acquisition from a changed bias or optimization trajectory.
+
+The joint probe selected 13 of 17 fitted classes and had effective rank 5.39 in the centered class-distance vector. Geometry-only selected 11, appearance-only 14. On this probe the median joint minimum distance was 0.267 without compactness and 0.00352 with compactness. Absolute support can become sharply concentrated while known-class accuracy remains high. The compact public fit had higher AP than its matched baseline, whereas compactness hurt the adapted-host fit. Their host weights and interaction blocks differ, so the sign change cannot be assigned to host adaptation alone.
