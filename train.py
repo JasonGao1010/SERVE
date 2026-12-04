@@ -4348,8 +4348,9 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
         local = dict(ec=sh['D']+ec,additive=sh['D']+additive_verifier(sh))
         if contributions:
             for k,v in contributions(role,i,raw,sh).items():
-                local[k] = sh['D']+(error+v) if component=='C' else v+ec
+                local[k] = sh['D']+(error+v) if component=='C' else (v if component=='local' else v+ec)
         return {k:(base+spatial_median(v,near)).astype(np.float32) for k,v in local.items()}
+    cal_start=time.perf_counter()
     calibration={k:[] for k in scores}
     for i in CAL_FRAMES:
         with np.load(normal/f'calibration-{i:04}.npz') as sh:
@@ -4357,6 +4358,8 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
                 raise ValueError('Calibration producer changed')
             for k,x in evaluate(sh,sh['support'],'calibration',i).items():
                 calibration[k].append(x[sh['eligible']])
+    if meta is not None and component=='local':
+        meta['calibration_seconds']=time.perf_counter()-cal_start
     offsets=[0]
     masks={k:np.empty(len(labels),bool) for k in ('multiple','confident','boundary')}
     ag={k:np.empty(len(labels)) for k in ('A','G')}
@@ -4410,6 +4413,162 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
     verification_report(destination,anchor,scores,labels,offsets,dataset.records,calibration,masks,instances,
                         dict(**(meta or {}),checkpoint=p.paper_config()['model_sha256'],
                              producer_source=p.producer_source(),live=verified,revision=revision),start)
+
+
+
+class EvidenceCore(nn.Module):
+    """Predict three verifier responses on normal points with one nonlinear integration core.
+
+    Each output sees A/G/D. Conditional prediction hides that verifier's own calibrated
+    and continuous measurements. Transfer predicts all three calibrations from raw inputs.
+    """
+    def __init__(self, fields, mode, center, scale, width):
+        super().__init__()
+        masks = torch.ones(3, len(fields))
+        for j, name in enumerate(('E', 'C', 'L')):
+            if mode == 'transfer':
+                masks[:, fields.index(name)] = 0
+            else:
+                masks[j, fields.index(name)] = 0
+                raw = CONTINUOUS[3+j]
+                if raw in fields:
+                    masks[j, fields.index(raw)] = 0
+        self.register_buffer('mask', masks)
+        self.register_buffer('center', center)
+        self.register_buffer('scale', scale)
+        self.hidden = nn.Sequential(nn.Linear(len(fields)+3,width),nn.SiLU(),
+                                    nn.Linear(width,width),nn.SiLU())
+        self.output = nn.Linear(width,1)
+        nn.init.zeros_(self.output.weight)
+        nn.init.zeros_(self.output.bias)
+        self.register_buffer('identity',torch.eye(3))
+
+    def features(self, x):
+        normalized = ((x-self.center)/self.scale)[:,None,:]*self.mask
+        return self.hidden(torch.cat((normalized,self.identity.expand(len(x),-1,-1)),dim=-1))
+
+    def forward(self, x):
+        return self.output(self.features(x)).squeeze(-1)
+
+
+def r1_campaign(anchor,normal,destination,mode,seed,steps,width,batch,probe):
+    import json,time
+    torch.set_num_threads(p.THREADS)
+    torch.backends.cuda.matmul.allow_tf32=False
+    start=time.perf_counter()
+    fields = CALIBRATED if mode=='clipped' else tuple(dict.fromkeys(CALIBRATED+CONTINUOUS))
+    records=p.stu_normal_split()[0].records
+    model_id=p.paper_config()['model_sha256']
+    source=p.producer_source()
+    prep=p.digest(p.__file__)
+    train, held=[],[]
+    for i in range(350):
+        with np.load(normal/f'fit-{i:04}.npz') as sh:
+            expected=dict(index=i,population='fit',seed=SEED,producer_source=source,
+                          checkpoint=model_id,prepare_source=prep,scan_sha256=records[i]['scan_sha256'],
+                          label_sha256=records[i]['label_sha256'])
+            if any(sh[k].item()!=v for k,v in expected.items()):
+                raise ValueError('Incorrect fitting evidence identity')
+            if i in (0,175,349):
+                assignment_rows('fit',i,records[i],p.read_normal_record(records[i]),sh,model_id,source)
+            (held if i%10==9 else train).append(np.column_stack([sh[k] for k in fields]))
+    def tensor(parts):
+        return torch.from_numpy(np.concatenate(parts)).to('cuda',torch.float32)
+    x,h=tensor(train),tensor(held)
+    del train,held
+    torch.manual_seed(seed)
+    gen=torch.Generator(device='cuda').manual_seed(seed)
+    core=EvidenceCore(fields,mode,x.mean(0).cpu(),x.std(0).clamp_min(1e-6).cpu(),width).cuda()
+    opt=torch.optim.AdamW(core.parameters(),lr=.001,weight_decay=.0001)
+    target=slice(3,6)
+    # E/C/L are archived float32. The enclosing additive readout stays native precision.
+    if core(h[:4096]).count_nonzero().item()!=0:
+        raise ValueError('Residual initialization changed additive evidence')
+    trace=[]
+    @torch.no_grad()
+    def diagnostics(step):
+        losses=[]
+        for part in h.split(8192):
+            losses.append((core(part)-part[:,target]).square().sum(0))
+        z=core.features(h[:4096]).flatten(0,1)
+        eig=torch.linalg.eigvalsh(torch.cov(z.T)).clamp_min(0)
+        mass=eig/eig.sum().clamp_min(1e-20)
+        pred=core(h[:4096])
+        return dict(step=step,pred_mean=pred.mean(0).tolist(),pred_sd=pred.std(0).tolist(),probe_mse=(sum(losses)/len(h)).tolist(),
+                    effective_rank=float(torch.exp(-torch.special.xlogy(mass,mass).sum())),
+                    feature_variance=float(z.var(0).mean()))
+    # At zero output, both residual readouts must reproduce the full native
+    # additive score after the actual spatial median, including tied values.
+    with np.load(normal/f'calibration-{CAL_FRAMES[0]:04}.npz') as sh:
+        data=np.column_stack([sh[k] for k in fields])
+        with torch.no_grad():
+            initial=core(torch.as_tensor(data,device='cuda',dtype=torch.float32)).cpu().numpy()
+        local=additive_verifier(sh)
+        near=sh['support']
+        reference=(sh['A']+sh['G']+spatial_median(sh['D']+local,near)).astype(np.float32)
+        for adjustment in (initial.sum(1),(initial*data[:,target]).sum(1)):
+            replay=(sh['A']+sh['G']+spatial_median(sh['D']+(local-adjustment),near)).astype(np.float32)
+            if not np.array_equal(reference,replay):
+                raise ValueError('Initial residual changed deployed score')
+    trace.append(diagnostics(0))
+    torch.cuda.synchronize()
+    phase=time.perf_counter()
+    prepare_seconds=phase-start
+    for step in range(1,steps+1):
+        rows=torch.randint(len(x),(batch,),generator=gen,device='cuda')
+        obs=x[rows]
+        loss=F.mse_loss(core(obs),obs[:,target])
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        if step in (1,steps//4,steps//2,steps):
+            trace.append(dict(**diagnostics(step),batch_mse=float(loss.detach()),
+                              output_gradient=float(core.output.weight.grad.norm()),
+                              hidden_gradient=float(core.hidden[0].weight.grad.norm()),
+                              weight_update=float(core.output.weight.detach().norm())))
+    torch.cuda.synchronize()
+    fit_seconds=time.perf_counter()-phase
+    print(dict(mode=mode,steps=steps,seconds=fit_seconds,trace=trace),flush=True)
+    if probe:
+        return
+    destination.mkdir(parents=True,exist_ok=False)
+    torch.save(dict(fields=fields,mode=mode,width=width,state=core.state_dict()),destination/'core.pt')
+    meta=dict(mode=mode,fields=fields,seed=seed,width=width,batch=batch,steps=steps,
+              fit_rows=len(x),probe_rows=len(h),samples=steps*batch,epochs=steps*batch/len(x),
+              parameters=sum(t.numel() for t in core.parameters()),trace=trace,
+              prepare_seconds=prepare_seconds,fit_seconds=fit_seconds,head_seconds=0.,
+              head_points=0,head_scans=0)
+    with torch.enable_grad():
+        sample=h[:4096].detach().requires_grad_()
+        response=core(sample)
+        meta['sensitivity']=[torch.autograd.grad(response[:,j].sum(),sample,retain_graph=j<2)[0]
+                             .abs().mean(0).tolist() for j in range(3)]
+    del x,h
+    if p.screen_population()['sha256']!='d35b91ae3322e29f5657310ea1032a00ae465431918183955aa6d010591fe0cf':
+        raise ValueError('Unexpected development population')
+    coeff=np.asarray(json.loads((p.ROOT/'assets/runs/distilled/result.json').read_text())['normal_fit']['coefficients'])
+    names=('learned','distilled') if mode=='transfer' else ('learned','centered','distilled')
+    @torch.no_grad()
+    def contributions(role,i,raw,sh):
+        data=np.column_stack([sh[k] for k in fields])
+        t0=time.perf_counter()
+        pred=core(torch.as_tensor(data,device='cuda',dtype=torch.float32)).cpu().numpy().astype(np.float64)
+        if role=='dev':
+            meta['head_seconds']+=time.perf_counter()-t0
+            meta['head_points']+=len(data)
+            meta['head_scans']+=1
+        obs=data[:,target]
+        base=additive_verifier(sh)
+        out=dict(distilled=sh['D']+obs@coeff)
+        if mode=='transfer':
+            out['learned']=sh['D']+pred.sum(1)
+        else:
+            # Two readouts of identical estimates. Gating discounts only active
+            # evidence; centering can lower the score even when a channel is silent.
+            out['learned']=sh['D']+(base-(obs*pred).sum(1))
+            out['centered']=sh['D']+(base-pred.sum(1))
+        return out
+    confirm_ec(anchor,normal,destination,contributions,meta,start,'local',names)
 
 
 def anchor_diagnostics(directory):
@@ -4491,6 +4650,15 @@ if __name__ == "__main__":
     assignment = tasks.add_parser("assignment")
     for name in ("anchor","normal","destination"):
         assignment.add_argument(name,type=Path)
+    r1 = tasks.add_parser("r1")
+    for name in ("anchor","normal","destination"):
+        r1.add_argument(name,type=Path)
+    r1.add_argument("--mode",choices=("clipped","continuous","transfer"),required=True)
+    r1.add_argument("--steps",type=int,required=True)
+    r1.add_argument("--seed",type=int,default=206)
+    r1.add_argument("--width",type=int,default=32)
+    r1.add_argument("--batch",type=int,default=4096)
+    r1.add_argument("--probe",action="store_true")
     verifier = tasks.add_parser("verify")
     for name in ("anchor","normal","destination"):
         verifier.add_argument(name,type=Path)
@@ -4517,6 +4685,10 @@ if __name__ == "__main__":
             assignment_campaign(args.anchor,args.normal,args.destination)
         elif args.task == "confirm-ec":
             confirm_ec(args.anchor,args.normal,args.destination)
+        elif args.task == "r1":
+            if min(args.steps,args.width,args.batch)<=0:
+                parser.error("R1 requires positive steps, width and batch")
+            r1_campaign(args.anchor,args.normal,args.destination,args.mode,args.seed,args.steps,args.width,args.batch,args.probe)
         elif args.task == "verify":
             unified_verify(args.anchor,args.normal,args.destination,args.probe)
         elif args.task == "compare":
