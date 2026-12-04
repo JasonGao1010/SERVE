@@ -7225,6 +7225,7 @@ class RelationalTemplates(StrongTemplates):
     """Learn class-discriminative residual coordinates while retaining measured support."""
     def __init__(self,inputs,classes,mode,native_width):
         super().__init__(inputs,classes,mode,native_width)
+        del self.shift_a,self.shift_g
         self.center_a = network(self.adim,256,128)
         self.center_g = network(15,256,128)
         self.read_a = nn.LayerNorm(128)
@@ -7232,7 +7233,10 @@ class RelationalTemplates(StrongTemplates):
         # Softplus keeps a positive contribution from each observed-coordinate radius.
         self.anchor_weight = nn.Parameter(torch.full((2,),-3.))
 
-    def energies(self,a,g,disrupt=False):
+        if mode=='strong-relation-prior':
+            self.prior_query = network(256,256,128)
+
+    def energies(self,a,g,disrupt=False,details=False):
         va,vg,ctx,outer = self.observations(a,g)
         za,zg = (va-self.mean_a)@self.zca_a,(vg-self.mean_g)@self.zca_g
         da,dg = self.distance(za,self.keys_a),self.distance(zg,self.keys_g)
@@ -7241,7 +7245,8 @@ class RelationalTemplates(StrongTemplates):
         keys = self.template(torch.cat((self.keys_a,self.keys_g),1))
         local = self.point(outer).reshape(len(a),2,8,-1).amax(2)
         qa,qg = self.center_a(za),self.center_g(zg)
-        tokens = torch.cat((qa[:,None],qg[:,None],self.context_a(ctx),local),1)
+        contextual_a = self.context_a(ctx)
+        tokens = torch.cat((qa[:,None],qg[:,None],contextual_a,local),1)
         if self.mode!='strong-relation-blind':
             tokens = torch.cat((tokens,keys[shortlist]),1)
         for block in self.blocks:
@@ -7253,7 +7258,22 @@ class RelationalTemplates(StrongTemplates):
         weight = F.softplus(self.anchor_weight)+.01
         ea,eg = angle_a+weight[0]*ra,angle_g+weight[1]*rg
         cost = (ea+(eg.roll(self.components,1) if disrupt else eg))*.5
-        return cost.reshape(len(a),self.classes,self.components).amin(-1),ea,eg,da,dg
+        extra = {}
+        if self.mode=='strong-relation-prior':
+            # Predict the prior without the center query or the target-selected shortlist.
+            query = self.prior_query(torch.cat((contextual_a.mean(1),local.mean(1)),1))
+            log_prior = (12*F.normalize(query,dim=1)@F.normalize(keys,dim=1).T).log_softmax(1)
+            def marginal(energy,prior):
+                return -(prior-16*energy).reshape(len(a),self.classes,self.components).logsumexp(-1)/16
+            result = marginal(cost,log_prior)
+            if details:
+                extra['uniform-prior'] = marginal(cost,-math.log(keys.shape[0])).amin(1)
+                extra['shifted-prior'] = marginal(cost,log_prior.roll(self.components,1)).amin(1)
+                extra['misaligned'] = marginal((ea+eg.roll(self.components,1))*.5,log_prior).amin(1)
+        else:
+            result = cost.reshape(len(a),self.classes,self.components).amin(-1)
+        outputs = (result,ea,eg,da,dg)
+        return (*outputs,extra) if details else outputs
 
 def strong_observed_inputs(obs,rows):
     # The native logits and their measured neighborhood means share the stable sensor interface.
@@ -7434,6 +7454,8 @@ def evaluate_forward(paths,destination):
         raise ValueError('Cannot mix frozen hosts in a matched comparison')
     host = p.PublicLitePT() if public else interface_host('lite')
     names = [*models,'relative','misaligned','donor']
+    if models[primary].mode=='strong-relation-prior':
+        names += ['uniform-prior','shifted-prior']
     if strong:
         names += ['raw-joint','raw-semantic','raw-physical','separate','native-msp','native-energy']
     if public:
@@ -7477,13 +7499,20 @@ def evaluate_forward(paths,destination):
         if strong:
             core = models[primary]
             chunks = []
+            prior_chunks = []
             for ix in torch.arange(len(a),device=a.device).split(2048):
-                d,ea,eg,da,dg = core.energies(a[ix],g[ix])
+                if core.mode=='strong-relation-prior':
+                    d,ea,eg,da,dg,terms = core.energies(a[ix],g[ix],details=True)
+                    prior_chunks.append(terms)
+                else:
+                    d,ea,eg,da,dg = core.energies(a[ix],g[ix])
                 ra,rg = torch.log1p(da/core.radius[0]),torch.log1p(dg/core.radius[1])
                 chunks.append((d,(ra+rg).amin(1)*.5,ra.amin(1),rg.amin(1),
                                (ea.amin(1)+eg.amin(1))*.5,(ea+eg.roll(core.components,1)).amin(1)*.5))
             d,*diagnostics = [torch.cat(v) for v in zip(*chunks)]
             extra.update(zip(('raw-joint','raw-semantic','raw-physical','separate','misaligned'),diagnostics))
+            if prior_chunks:
+                extra.update({k:torch.cat([v[k] for v in prior_chunks]) for k in prior_chunks[0]})
         else:
             d = forward_score(models[primary],a,g)
         torch.cuda.synchronize()
@@ -7819,7 +7848,7 @@ if __name__ == "__main__":
     forward_fit = tasks.add_parser("forward-fit")
     forward_fit.add_argument("cache",type=Path)
     forward_fit.add_argument("destination",type=Path)
-    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional","public-wide","public-modes-wide","strong-joint","strong-unguided","strong-appearance","strong-geometry","strong-relation","strong-relation-blind"))
+    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional","public-wide","public-modes-wide","strong-joint","strong-unguided","strong-appearance","strong-geometry","strong-relation","strong-relation-blind","strong-relation-prior"))
     forward_fit.add_argument("--steps",type=int,default=2048)
     forward_fit.add_argument("--context",type=Path)
     forward_fit.add_argument("--classification",type=float,default=1.)
