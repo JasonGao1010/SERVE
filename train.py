@@ -5064,6 +5064,114 @@ def fit_reference(normal,cache,destination,mode,steps,width,batch,seed):
         peak_device_bytes=torch.cuda.max_memory_allocated()))
 
 
+class CrossModalVerifier(nn.Module):
+    """Score normal appearance and geometry under mixtures over the original paired bank.
+
+    Each distribution is conditioned on the neighborhood and optionally the opposite
+    modality. Its observed modality enters only through its distance to each fixed
+    normal descriptor. Modalities can choose different plausible explanations.
+    """
+    def __init__(self,appearance,geometry,bandwidth,context_mean,context_scale,width,mode):
+        super().__init__()
+        self.mode=mode
+        self.register_buffer('appearance',appearance)
+        self.register_buffer('geometry',geometry)
+        self.register_buffer('bandwidth',bandwidth)
+        self.register_buffer('context_mean',context_mean)
+        self.register_buffer('context_scale',context_scale)
+        self.queries=nn.ModuleList()
+        self.keys=nn.ModuleList()
+        for target,other in ((appearance,geometry),(geometry,appearance)):
+            self.keys.append(nn.Sequential(nn.Linear(target.shape[1],width),nn.SiLU(),nn.Linear(width,width)))
+            self.queries.append(nn.Sequential(nn.Linear(len(context_mean)+other.shape[1],width),
+                                              nn.SiLU(),nn.Linear(width,width)))
+
+    def energy(self,context,center,conditioning_center=None):
+        z=(context-self.context_mean)/self.context_scale
+        split=(self.appearance.shape[1],self.geometry.shape[1])
+        sources=center.split(split,1)
+        supports=(center if conditioning_center is None else conditioning_center).split(split,1)
+        losses=[]
+        for i,templates in enumerate((self.appearance,self.geometry)):
+            opposite=supports[1-i]
+            if self.mode=='independent':
+                opposite=torch.zeros_like(opposite)
+            query=self.queries[i](torch.cat((z,opposite),1))
+            logits=query @ self.keys[i](templates).T/math.sqrt(query.shape[1])
+            # Both sides have unit length. Squared distance retains absolute support
+            # even when a soft assignment would concentrate on a distant reference.
+            squared=(sources[i].square().sum(1,keepdim=True)+templates.square().sum(1)
+                     -2*sources[i]@templates.T).clamp_min(0)
+            losses.append(-(logits.log_softmax(1)-squared/self.bandwidth[i]).logsumexp(1))
+        return torch.stack(losses,1)
+
+
+def fit_cross_modal(normal,cache,destination,mode,steps,width,batch,seed):
+    import subprocess,time
+    start=time.perf_counter()
+    revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+    if destination.exists():
+        raise FileExistsError(destination)
+    torch.set_num_threads(p.THREADS)
+    torch.backends.cuda.matmul.allow_tf32=False
+    p.seed_all(seed)
+    train,probe=[],[]
+    producer=None
+    for i in range(350):
+        with np.load(normal/f'fit-{i:04}.npz') as sh,checked_reference(cache,'fit',i,sh) as rich:
+            if producer is not None and producer!=rich['producer'].item():
+                raise ValueError('Mixed observation producers')
+            producer=rich['producer'].item()
+            (probe if i%10==9 else train).append((reference_inputs(rich)[:,:-4],rich['center']))
+    def tensors(rows):
+        return [torch.from_numpy(np.concatenate(v)).cuda() for v in zip(*rows)]
+    x,y=tensors(train)
+    h,t=tensors(probe)
+    del train,probe
+    state=torch.load(p.ROOT/'model.pt',map_location='cpu',weights_only=True)
+    bank=state['joint_memory.bank']
+    transform=state['joint_memory.transform']
+    original=torch.linalg.solve_triangular(transform.T,bank.T,upper=True).T*state['joint_memory.scale']+state['joint_memory.center']
+    if not torch.allclose(((original-state['joint_memory.center'])/state['joint_memory.scale'])@transform,bank,atol=1e-10,rtol=1e-10):
+        raise ValueError('Could not recover original feature coordinates')
+    widths=[state[k+'_memory.bank'].shape[1] for k in ('appearance','geometry')]
+    templates=original[:,:sum(widths)].float().cuda().split(widths,1)
+    # Fixed normal-only scale: median fourth-neighbor squared distance on an
+    # evenly spaced subset of training queries. Never fit kernel scales on Dev.
+    bandwidth=torch.stack([torch.cat([torch.cdist(a.contiguous(),b.contiguous()).square().kthvalue(4).values
+                           for a in v.split(4096)]).median() for v,b in zip(y[::16].split(widths,1),templates)])
+    if torch.any(bandwidth<=0):
+        raise ValueError('Degenerate marginal reference dispersion')
+    core=CrossModalVerifier(*templates,bandwidth,x.mean(0),x.std(0).clamp_min(1e-5),width,mode).cuda()
+    opt=torch.optim.AdamW(core.parameters(),lr=.001,weight_decay=.0001)
+    generator=torch.Generator(device='cuda').manual_seed(seed)
+    history=[]
+    @torch.no_grad()
+    def diagnose(step):
+        pred=torch.cat([core.energy(a,b) for a,b in zip(h.split(4096),t.split(4096))])
+        history.append(dict(step=step,probe_energy=pred.mean(0).tolist(),std=pred.std(0).tolist()))
+    diagnose(0)
+    before=time.perf_counter()
+    for step in range(1,steps+1):
+        ix=torch.randint(len(x),(batch,),device='cuda',generator=generator)
+        loss=core.energy(x[ix],y[ix]).mean()
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        if step in (1,steps//4,steps//2,steps):
+            diagnose(step)
+            history[-1].update(train_loss=loss.item(),grad=core.queries[0][0].weight.grad.norm().item())
+            print(mode,history[-1],flush=True)
+    if not np.isfinite(history[-1]['probe_energy']).all():
+        raise ValueError('Nonfinite modality support')
+    destination.mkdir(parents=True,exist_ok=False)
+    torch.save(dict(state=core.state_dict(),mode=mode,width=width,producer=producer),destination/'core.pt')
+    p.write_json(destination/'fit.json',dict(revision=revision,mode=mode,seed=seed,steps=steps,width=width,batch=batch,
+        train=len(x),probe=len(h),samples=steps*batch,passes=steps*batch/len(x),parameters=sum(v.numel() for v in core.parameters()),
+        bandwidth=bandwidth.tolist(),trace=history,prepare_seconds=before-start,train_seconds=time.perf_counter()-before,
+        producer=producer,peak_device_bytes=torch.cuda.max_memory_allocated()))
+
+
 class JointVerifier(nn.Module):
     """A learned C replaces the original C inside a shape-free R1 marginal readout."""
     def __init__(self,verifier,readout,offset,width):
@@ -5165,7 +5273,13 @@ def evaluate_references(anchor,normal,cache,destination,paths):
     cores, fits = {},{}
     for path in paths:
         info = json.loads((path/'fit.json').read_text())
-        if info['mode'] in ('staged','joint'):
+        if info['mode'] in ('cross','independent'):
+            cfg=torch.load(path/'core.pt',map_location='cuda',weights_only=True)
+            state=cfg['state']
+            core=CrossModalVerifier(state['appearance'],state['geometry'],state['bandwidth'],state['context_mean'],
+                                    state['context_scale'],cfg['width'],cfg['mode']).cuda()
+            core.load_state_dict(state)
+        elif info['mode'] in ('staged','joint'):
             parent=path.parent/info['parent']
             if p.digest(parent/'core.pt')!=info['parent_checkpoint']:
                 raise ValueError('Joint verifier parent changed')
@@ -5181,6 +5295,10 @@ def evaluate_references(anchor,normal,cache,destination,paths):
         cores[name] = core.eval()
         fits[name] = dict(**json.loads((path/'fit.json').read_text()),checkpoint=p.digest(path/'core.pt'))
     main = next(iter(cores))
+    cross = isinstance(cores[main],CrossModalVerifier)
+    if cross!=all(isinstance(c,CrossModalVerifier) for c in cores.values()):
+        raise ValueError('Compare cross-modal E replacements in a separate group')
+    intervention_name='cross_donor' if cross else 'template_donor'
     controls = {name:load_evidence_core(p.ROOT/'assets/runs'/path/'core.pt') for name,path in
                 [('r1','r1-marginal-hinge'),('r1joint','r1-hinge'),('r1transfer','r1-transfer')]}
     def predict(role,i,sh):
@@ -5188,12 +5306,24 @@ def evaluate_references(anchor,normal,cache,destination,paths):
             if any(f['producer']!=rich['producer'].item() for f in fits.values()):
                 raise ValueError('Rich observation producer changed since fitting')
             x = torch.as_tensor(reference_inputs(rich),device='cuda')
+            center=torch.from_numpy(rich['center']).cuda() if cross else None
             j = torch.as_tensor(rich['ids'].astype(np.int64),device='cuda')
             cls = torch.as_tensor(rich['semantic'].astype(np.int64),device='cuda')
         bands = ConditionalReferences.range_band(x[:,-5])
         perm = paired_context_permutation(torch.zeros_like(cls),cls,bands)
         outputs = {}
         for name,core in cores.items():
+            if isinstance(core,CrossModalVerifier):
+                for intervention in ([name,'donor',intervention_name] if name==main else [name]):
+                    values=[]
+                    for ix in torch.arange(len(j),device='cuda').split(4096):
+                        context=x[ix,:-4]
+                        if intervention=='donor':
+                            context[:,:-1]=x[perm[ix],:-5]
+                        opposite=center[perm[ix]] if intervention==intervention_name else center[ix]
+                        values.append(core.energy(context,center[ix],opposite).mean(1))
+                    outputs[intervention]=torch.cat(values).cpu().numpy()
+                continue
             if isinstance(core,JointVerifier):
                 e=torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
                 outputs[name]=torch.cat([core(a,b,d) for a,b,d in zip(x.split(4096),j.split(4096),e.split(4096))]).cpu().numpy()
@@ -5215,7 +5345,7 @@ def evaluate_references(anchor,normal,cache,destination,paths):
     for i in CAL_FRAMES:
         with np.load(normal/f'calibration-{i:04}.npz') as sh:
             outputs=predict('calibration',i,sh)
-            for name,v in dict(parent=sh['C'],**outputs).items():
+            for name,v in dict(parent=sh['E' if cross else 'C'],**outputs).items():
                 if not isinstance(cores.get(name),JointVerifier):
                     tables.setdefault(name,[]).append(v[sh['eligible']])
             publish_shard(destination/f'cal-{i}.npz',outputs)
@@ -5246,11 +5376,11 @@ def evaluate_references(anchor,normal,cache,destination,paths):
                 continue
             knots,levels=maps[name]
             c=levels[(knots.searchsorted(raw_score,side='right')-1).clip(min=0)]
-            local[name]=sh['D']+(base+c)
+            local[name]=sh['D']+(c.astype(np.float64)+sh['C'] if cross else base+c)
         for name,core in controls.items():
             local[name]=neural_local(sh,core)['learned']
         return local
-    names=(*cores,'donor','template_donor',*controls)
+    names=(*cores,'donor',intervention_name,*controls)
     meta=dict(mode='reference',fits=fits,main=main,calibration_fit_seconds=time.perf_counter()-start,
               launch_revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
               strict_comparators=list(names),primary=main)
@@ -5411,6 +5541,14 @@ if __name__ == "__main__":
     assignment = tasks.add_parser("assignment")
     for name in ("anchor","normal","destination"):
         assignment.add_argument(name,type=Path)
+    cross = tasks.add_parser("cross-fit")
+    for name in ("normal","cache","destination"):
+        cross.add_argument(name,type=Path)
+    cross.add_argument("--mode",choices=("cross","independent"),required=True)
+    cross.add_argument("--steps",type=int,default=16384)
+    cross.add_argument("--batch",type=int,default=1024)
+    cross.add_argument("--width",type=int,default=64)
+    cross.add_argument("--seed",type=int,default=206)
     joint = tasks.add_parser("reference-joint")
     for name in ("normal","cache","parent","destination"):
         joint.add_argument(name,type=Path)
@@ -5469,6 +5607,8 @@ if __name__ == "__main__":
             assignment_campaign(args.anchor,args.normal,args.destination)
         elif args.task == "confirm-ec":
             confirm_ec(args.anchor,args.normal,args.destination)
+        elif args.task == "cross-fit":
+            fit_cross_modal(args.normal,args.cache,args.destination,args.mode,args.steps,args.width,args.batch,args.seed)
         elif args.task == "reference-joint":
             fit_joint_reference(args.normal,args.cache,args.parent,args.destination,args.mode,args.steps,args.batch,args.seed)
         elif args.task == "reference-evaluate":
