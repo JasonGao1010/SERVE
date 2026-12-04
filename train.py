@@ -5020,7 +5020,7 @@ def fit_reference(normal,cache,destination,mode,steps,width,batch,seed):
             identity_loss = (sum(-model.distribution(a)[0].gather(1,b).mean().item()*len(a)
                                  for a,b in zip(h.split(4096),k.split(4096)))/len(h) if categorical else None)
             trace.append(dict(step=step,identity_nll=identity_loss,probe_mse=F.mse_loss(pred,t).item(),probe_std=pred.std().item(),
-                              effective_rank=torch.special.entr(probs).sum().exp().item()))
+                              effective_rank=torch.special.entr(probs).sum().exp().item() if spectrum.sum().item()>0 else 0.))
     diagnostics(0)
     torch.cuda.synchronize()
     before = time.perf_counter()
@@ -5040,10 +5040,25 @@ def fit_reference(normal,cache,destination,mode,steps,width,batch,seed):
     torch.cuda.synchronize()
     if not math.isfinite(trace[-1]['probe_mse']):
         raise ValueError('Nonfinite reference fit')
+    with torch.no_grad():
+        # Probe feature sensitivity using adjacent probe rows only as numerical perturbations.
+        # Formal contextual interventions below use same-scan/class/range compatible donors.
+        a,b=h[:4096],k[:4096]
+        base=model(a,b)
+        interventions={}
+        for label,block in [('context',slice(None,-13)),('physical',slice(-13,-5)),('distances',slice(-4,None))]:
+            other=a.clone()
+            other[:,block]=a[:,block].roll(1,0)
+            interventions[label]=(model(other,b)-base).abs().mean().item()
+        interventions['identities']=(model(a,b.roll(1,0))-base).abs().mean().item()
+        if categorical:
+            probs=model.distribution(a)[0].exp()
+            interventions['effective_reference_count']=torch.special.entr(probs).sum(1).mean().exp().item()
     destination.mkdir(parents=True,exist_ok=False)
     torch.save(dict(state=model.state_dict(),mode=mode,width=width,producer=producer),destination/'core.pt')
     p.write_json(destination/'fit.json',dict(revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
         seed=seed,mode=mode,steps=steps,batch=batch,width=width,train=len(x),probe=len(h),samples=batch*steps,
+        optimizer='AdamW',lr=.001,weight_decay=.0001,probe_interventions=interventions,
         passes=batch*steps/len(x),parameters=sum(v.numel() for v in model.parameters()),trace=trace,
         prepare_seconds=before-start,train_seconds=time.perf_counter()-before,producer=producer,
         peak_device_bytes=torch.cuda.max_memory_allocated()))
