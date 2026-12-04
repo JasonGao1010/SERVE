@@ -6818,8 +6818,8 @@ class ContextTemplates(nn.Module):
         self.register_buffer('whiten',torch.eye(self.native))
         self.keys = nn.Parameter(torch.zeros(classes*self.components,self.native))
         self.descriptor = network(self.native,width*2,width)
-        self.physical = network(4,width,width)
-        self.geometry = network(2*width,width,width)
+        self.physical = network(7 if mode.endswith('-wide') else 4,width,width)
+        self.geometry = network((4 if mode.endswith('-wide') else 2)*width,width,width)
         self.attention = nn.MultiheadAttention(width,4,batch_first=True)
         self.update = network(width,width*2,width)
         self.physical_key = nn.Linear(width,width)
@@ -6856,8 +6856,11 @@ class ContextTemplates(nn.Module):
         tokens = self.descriptor(native)
         if self.mode in ('center-modes','public-mode-center'):
             tokens = tokens[:,:1]
-        point = self.physical(g[:,:,:4])
-        geometry = self.geometry(torch.cat((point[:,:6].amax(1),point[:,6:].amax(1)),1))
+        if self.mode.endswith('-wide'):
+            geometry = wide_token(g,self.physical,self.geometry)
+        else:
+            point = self.physical(g[:,:,:4])
+            geometry = self.geometry(torch.cat((point[:,:6].amax(1),point[:,6:].amax(1)),1))
         # All selected template, semantic and physical tokens share the attention block.
         observations = torch.cat((tokens,geometry[:,None]),1)
         joined = observations if self.mode in ("unguided-modes","public-mode-unguided") else torch.cat((observations,desc[selected]),1)
@@ -6945,8 +6948,8 @@ class PublicJoint(nn.Module):
         self.native = inputs//3
         self.templates = nn.Parameter(torch.randn(classes,width)/math.sqrt(width))
         self.appearance = network(self.native,width*2,width)
-        self.point = network(8,width,width)
-        self.geometry = network(width*2,width*2,width)
+        self.point = network(7 if mode.endswith('-wide') else 8,width,width)
+        self.geometry = network(width*(4 if mode.endswith('-wide') else 2),width*2,width)
         self.attention = nn.MultiheadAttention(width,4,batch_first=True)
         self.residual = network(width,width*2,width)
         self.register_buffer('center',torch.zeros(inputs))
@@ -6963,7 +6966,9 @@ class PublicJoint(nn.Module):
         tokens = []
         if self.mode!='public-geometry':
             tokens.extend(self.appearance(((a-self.center)/self.scale).reshape(len(a),3,-1)).unbind(1))
-        if self.mode!='public-appearance':
+        if self.mode.endswith('-wide'):
+            tokens.append(wide_token(g,self.point,self.geometry))
+        elif self.mode!='public-appearance':
             if self.mode!='public-metadata':
                 g = F.pad(g[:,:,:4],(0,4))
             local = self.point(g)
@@ -6983,9 +6988,70 @@ class PublicJoint(nn.Module):
         return (da+(dg.roll(1,-1) if disrupt else dg))*.5
 
 
+
+def wide_patch(xyzi,rows):
+    """Select eight real neighboring cell representatives at each of two broader scales."""
+    xyz = xyzi[:,:3].astype(np.float64)
+    probe = np.linspace(0,len(xyz)-1,min(2048,len(xyz)),dtype=np.int64)
+    distances = cKDTree(xyz).query(xyz[probe],k=[min(9,len(xyz))],workers=2)[0]
+    spacing = max(float(np.median(distances)),1e-6)
+    neighborhoods = []
+    for width in (4*spacing,12*spacing):
+        grid = np.floor(xyz/width).astype(np.int64)
+        offset = xyz/width-grid-.5
+        # Closest real return to each cell center, with input index as final tie breaker.
+        order = np.lexsort((np.arange(len(xyz)),np.square(offset).sum(1),*grid.T))
+        first = np.r_[True,np.any(np.diff(grid[order],axis=0)!=0,axis=1)]
+        reps = order[first]
+        ranks = np.minimum(np.arange(1,9),len(reps))
+        ids = reps[cKDTree(xyz[reps]).query(xyz[rows],k=ranks,workers=2)[1]]
+        values = xyzi[ids].copy()
+        values[:,:,:3] = np.arcsinh(values[:,:,:3]-xyzi[rows,None,:3])
+        neighborhoods.append(values)
+    position = np.column_stack((np.arcsinh(xyzi[rows,2]),np.arcsinh(np.linalg.norm(xyz[rows],axis=1)),
+                                xyzi[rows,3])).astype(np.float32)
+    return np.concatenate(neighborhoods,axis=1),position
+
+
+def wide_inputs(g,broad,position):
+    broad = np.pad(broad,((0,0),(0,0),(0,4)))
+    geometry = np.concatenate((g,broad),axis=1)
+    return np.concatenate((geometry,np.broadcast_to(position[:,None],geometry.shape[:2]+(3,))),axis=-1)
+
+
+def wide_source():
+    import inspect,hashlib
+    return hashlib.sha256(inspect.getsource(wide_patch).encode()).hexdigest()
+
+
+def cache_wide(destination):
+    destination.mkdir(parents=True,exist_ok=True)
+    for i,rec in enumerate(p.stu_normal_split()[0].records[:350]):
+        if i%100==0:
+            p.disk_check((350-i)*1_200_000,destination)
+        raw = p.read_normal_record(rec)
+        rows = np.sort(np.random.default_rng([SEED,i]).choice(np.flatnonzero(raw['normal']),4096,replace=False))
+        identity = dict(scan=rec['scan_sha256'],slots=raw['slots'][rows],source=wide_source())
+        path = destination/f'fit-{i:04}.npz'
+        if path.exists():
+            with np.load(path) as old:
+                if any(not np.array_equal(old[k],v) for k,v in identity.items()):
+                    raise ValueError('Broad geometry population or producer differs')
+            continue
+        broad,position = wide_patch(raw['xyzi'],rows)
+        publish_shard(path,dict(**identity,broad=broad,position=position))
+
+
+def wide_token(g,encoder,projection):
+    # World-up coordinate is sensor-frame Z on this dataset. Express the raw
+    # differences, query height/range/remission and three extents in a shared MLP.
+    points = encoder(torch.cat((g[:,:,:4],g[:,:,8:]),-1))
+    return projection(torch.cat([group.amax(1) for group in points.split((6,6,8,8),dim=1)],1))
+
+
 def make_forward(inputs,classes,mode):
     if mode.startswith('public-'):
-        if mode in ('public-modes','public-mode-unguided','public-mode-center'):
+        if mode in ('public-modes','public-mode-unguided','public-mode-center','public-modes-wide'):
             return ContextTemplates(inputs,classes,mode)
         if mode=='public-conditional':
             return ConditionalTemplates(inputs,classes,mode)
@@ -7021,7 +7087,14 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
                             or sh['scan']!=extra['scan'] or extra['source']!=hashlib.sha256(inspect.getsource(context_features).encode()).hexdigest()):
                         raise ValueError('Context cache and normal queries differ')
                     a = np.concatenate((a,extra['context']),axis=1)
-            groups[int(i%10 == 9)].append((a,sh['g'],sh['y']))
+            g = sh['g']
+            if mode.endswith('-wide'):
+                with np.load(context/f'fit-{i:04}.npz') as extra:
+                    if (not np.array_equal(extra['slots'],sh['slots']) or extra['scan']!=sh['scan']
+                            or extra['source']!=wide_source()):
+                        raise ValueError('Broad and local geometry do not match')
+                    g = wide_inputs(g,extra['broad'],extra['position'])
+            groups[int(i%10 == 9)].append((a,g,sh['y']))
     train, probe = [tuple(torch.from_numpy(np.concatenate(v)).cuda() for v in zip(*group)) for group in groups]
     del groups
     a,g,y = train
@@ -7082,6 +7155,8 @@ def restore_forward(path):
 
 @torch.inference_mode()
 def forward_score(model,a,g,disrupt=False):
+    if model.mode.startswith('public-') and not model.mode.endswith('-wide'):
+        g = g[:,:12,:8]
     distances = torch.cat([model(a[ix],g[ix],disrupt) for ix in torch.arange(len(a),device=a.device).split(2048)])
     return distances
 
@@ -7099,7 +7174,11 @@ def forward_observation_batch(host,xyzi,rows,model):
 @torch.inference_mode()
 def public_prediction(model,observations):
     rows = np.arange(len(observations.ids))
-    a,g = (torch.from_numpy(v).cuda() for v in public_batch(observations,rows))
+    a,g = public_batch(observations,rows)
+    if model.mode.endswith('-wide'):
+        intensity = np.zeros(len(rows),np.float32) if observations.intensity is None else observations.intensity
+        g = wide_inputs(g,*wide_patch(np.column_stack((observations.xyz,intensity)),rows))
+    a,g = torch.from_numpy(a).cuda(),torch.from_numpy(g).cuda()
     return dict(ids=observations.ids,score=forward_score(model,a,g).amin(1).cpu().numpy(),
                 semantic=observations.logits.argmax(1).cpu().numpy(),logits=observations.logits.cpu().numpy())
 
@@ -7144,7 +7223,10 @@ def evaluate_forward(paths,destination):
         t = time.perf_counter()
         if public:
             observed = public_observe(host,raw)
-            a,g = (torch.from_numpy(v).cuda() for v in public_batch(observed,rows))
+            a,g = public_batch(observed,rows)
+            if any(m.mode.endswith('-wide') for m in models.values()):
+                g = wide_inputs(g,*wide_patch(raw['xyzi'],rows))
+            a,g = torch.from_numpy(a).cuda(),torch.from_numpy(g).cuda()
         else:
             a,g = forward_observation_batch(host,raw['xyzi'],rows,models[primary])
         d = forward_score(models[primary],a,g)
@@ -7267,7 +7349,10 @@ def public_cost(path,destination):
             torch.cuda.synchronize()
             measured.append([host_end-start,time.perf_counter()-host_end])
         rows = np.arange(0,len(raw['slots']),17)
-        a,g = (torch.from_numpy(v).cuda() for v in public_batch(observations,rows))
+        a,g = public_batch(observations,rows)
+        if model.mode.endswith('-wide'):
+            g = wide_inputs(g,*wide_patch(raw['xyzi'],rows))
+        a,g = torch.from_numpy(a).cuda(),torch.from_numpy(g).cuda()
         score = forward_score(model,a,g).amin(1).cpu().numpy()
         delta = float(np.abs(score-pred['score'][rows]).max())
         if (not np.array_equal(pred['ids'],raw['slots'])
@@ -7445,6 +7530,8 @@ if __name__ == "__main__":
     timing=tasks.add_parser("interface-cost")
     timing.add_argument("fitted",type=Path)
     timing.add_argument("destination",type=Path)
+    wide = tasks.add_parser("public-wide-cache")
+    wide.add_argument("destination",type=Path)
     pub = tasks.add_parser("public-cache")
     pub.add_argument("destination",type=Path)
     forward_cache = tasks.add_parser("forward-cache")
@@ -7452,7 +7539,7 @@ if __name__ == "__main__":
     forward_fit = tasks.add_parser("forward-fit")
     forward_fit.add_argument("cache",type=Path)
     forward_fit.add_argument("destination",type=Path)
-    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional"))
+    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional","public-wide","public-modes-wide"))
     forward_fit.add_argument("--steps",type=int,default=2048)
     forward_fit.add_argument("--context",type=Path)
     forward_fit.add_argument("--classification",type=float,default=1.)
@@ -7473,7 +7560,9 @@ if __name__ == "__main__":
     forward_eval.add_argument("fits",type=Path,nargs="+")
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "public-cache":
+        if args.task == "public-wide-cache":
+            cache_wide(args.destination)
+        elif args.task == "public-cache":
             public_cache(args.destination)
         elif args.task == "forward-cache":
             forward_data(args.destination)
