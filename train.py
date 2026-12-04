@@ -3710,6 +3710,7 @@ def unified_verify(anchor, normal, destination, probe=False):
 
 def verification_report(destination,anchor,scores,labels,offsets,records,cal_scores,masks,instances,meta,start):
     import resource,time
+    metric_start = time.perf_counter()
     pos = labels==1
     scores = dict(original=np.load(anchor/'scores.npy',mmap_mode='r'),**scores)
     changes = np.flatnonzero(np.r_[True,np.diff([r['sequence'] for r in records])!=0,True])
@@ -3717,6 +3718,8 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
     weights = np.random.default_rng(206).multinomial(len(slices),np.full(len(slices),1/len(slices)),size=1000)
     boot = {}
     stats = {}
+    comparators = [k for k in ('original','additive','ec','hard','soft','paired','separate','learned','unguided') if k in scores]
+    cutoffs = {k:{n:fpr_cutoff(scores[k],labels,n) for n in (10000,1000,100)} for k in scores}
     for k,x in scores.items():
         calc = p.PointOODMetricsCalculator()
         calc.all_scores,calc.all_labels = [x],[labels]
@@ -3726,20 +3729,21 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
             raise ValueError('Paired AP differs from official metric')
         stats[k] = dict(metrics=metrics,ceilings={})
         for denominator in (10000,1000,100):
-            cutoff = fpr_cutoff(x,labels,denominator)
+            cutoff = cutoffs[k][denominator]
             alarm = x>cutoff
             counts = dict(threshold=float(cutoff),ties=int(((x==cutoff)&~pos).sum()),
                           detected=int((alarm&pos).sum()),alarms=int((alarm&~pos).sum()),
                           instances=int(len(np.unique(instances[alarm&pos&(instances!=0)]))),
                           boundary_alarms=int((alarm&~pos&masks['boundary']).sum()),
                           cohorts={n:int((alarm&pos&m).sum()) for n,m in masks.items() if n!='boundary'})
-            for base in ('original','additive',*(('ec','hard','soft') if 'soft' in scores else ())):
+            for base in comparators:
                 ref = scores[base]
-                other = ref>fpr_cutoff(ref,labels,denominator)
+                other = ref>cutoffs[base][denominator]
                 hit = np.unique(instances[alarm&pos&(instances!=0)])
                 other_hit = np.unique(instances[other&pos&(instances!=0)])
                 counts[base]=dict(new_instances=int(np.setdiff1d(hit,other_hit).size),lost_instances=int(np.setdiff1d(other_hit,hit).size),new=int((alarm&~other&pos).sum()),lost=int((~alarm&other&pos).sum()),
                                   new_alarms=int((alarm&~other&~pos).sum()),lost_alarms=int((~alarm&other&~pos).sum()))
+            counts['recall_pct']=100*counts['detected']/int(pos.sum())
             stats[k]['ceilings'][str(denominator)]=counts
         if k in cal_scores:
             blocks=[np.concatenate(cal_scores[k][j::2]) for j in (0,1)]
@@ -3747,11 +3751,11 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
             stats[k]['calibration']=dict(points=sum(map(len,blocks)),opposite_fpr=[
                 float((blocks[1-j]>v).mean()) for j,v in enumerate(cutoffs)])
     intervals={k+'-'+b:np.quantile((boot[k]-boot[b])[1:],[.025,.5,.975]).tolist()
-               for k in boot for b in ('original','additive','guided','ec','hard','soft') if k!=b and b in boot}
+               for k in boot for b in (*comparators,'guided','untied') if k!=b and b in boot}
     p.write_json(destination/'result.json',dict(**meta,statistics=stats,paired_ap=intervals,
                  instances=int(len(np.unique(instances[pos&(instances!=0)]))),boundary_normals=int((~pos&masks['boundary']).sum()),
                  cohorts={k:int((m&pos).sum()) for k,m in masks.items() if k!='boundary'},
-                 wall_seconds=time.perf_counter()-start,peak_cuda_bytes=torch.cuda.max_memory_allocated(),
+                 metric_seconds=time.perf_counter()-metric_start,wall_seconds=time.perf_counter()-start,peak_cuda_bytes=torch.cuda.max_memory_allocated(),
                  peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
 
 
@@ -4014,8 +4018,19 @@ def fit_assignment(context, ranges, ids, membership, train, probe, seed):
     return head.eval(), history
 
 
+def assignment_rows(role,i,record,raw,shard,checkpoint,source):
+    rows = np.arange(len(raw['slots']))
+    if role=='fit':
+        valid = np.flatnonzero(raw['normal'])
+        rows = np.sort(np.random.default_rng([SEED,i]).choice(valid,4096,replace=False))
+    if (not np.array_equal(raw['slots'][rows],shard['slots']) or shard['scan_sha256'].item()!=record['scan_sha256']
+            or shard['producer_source'].item()!=source or shard['checkpoint'].item()!=checkpoint):
+        raise ValueError('Evidence provenance or rows changed')
+    return rows
+
+
 def assignment_campaign(anchor,normal,destination):
-    import subprocess,time
+    import time
     start = time.perf_counter()
     fit,cal = p.stu_normal_split()
     manifest = p.screen_population()
@@ -4030,13 +4045,7 @@ def assignment_campaign(anchor,normal,destination):
     meta = dict(manifest=manifest['sha256'],spacing=float(spacing),seed=SEED,producer=source)
     def observations(role,i,raw,shard):
         record = {'fit':fit,'calibration':cal,'dev':dev}[role].records[i]
-        rows = np.arange(len(raw['slots']))
-        if role=='fit':
-            valid = np.flatnonzero(raw['normal'])
-            rows = np.sort(np.random.default_rng([SEED,i]).choice(valid,4096,replace=False))
-        if (not np.array_equal(raw['slots'][rows],shard['slots']) or shard['scan_sha256'].item()!=record['scan_sha256']
-                or shard['producer_source'].item()!=source or shard['checkpoint'].item()!=checkpoint):
-            raise ValueError('Evidence provenance or rows changed')
+        rows = assignment_rows(role,i,record,raw,shard,checkpoint,source)
         return assignment_observations(model,raw,rows,shard,spacing,i==0)
     size = 350*4096
     weights = torch.empty((size,512),device='cuda',dtype=torch.float64)
@@ -4083,32 +4092,161 @@ def assignment_campaign(anchor,normal,destination):
                 b = (weight*logits.double().softmax(1)).sum(1)
                 output[key].append((a.log()-b.log()).cpu().numpy())
         return {k:np.concatenate(v) for k,v in output.items()}
+    compare_template_evidence(anchor,normal,destination,cal,surprises,'C',meta,start)
+
+
+class PairedTemplates:
+    """Match the two marginal views of each normal exemplar in their native marginal metrics."""
+
+    def __init__(self, memory, appearance_width, geometry_width):
+        widths = (appearance_width, geometry_width)
+        self.slices = [slice(0,widths[0]),slice(widths[0],sum(widths))]
+        # Recover standardized normal exemplars before the full precision transform.
+        centers = torch.linalg.solve_triangular(memory.transform.T,memory.bank.T,upper=True).T
+        covariance = torch.cholesky_inverse(memory.transform)
+        self.factors = [torch.linalg.cholesky(torch.linalg.inv(covariance[s,s])) for s in self.slices]
+        self.mean, self.scale = memory.center, memory.scale
+        self.original = tuple(centers[:,s] @ f for s,f in zip(self.slices,self.factors))
+        self.counts = {k:np.zeros(len(centers),np.int64) for k in ('paired','appearance','geometry')}
+        self.sums = {k:[np.zeros(b.shape) for b in self.original] for k in ('paired','independent')}
+
+    def features(self,model,raw,rows,shard):
+        sample = p.to_device(p.voxelize(raw['xyzi']), 'cuda')
+        encoded = model.encode(sample)
+        idx = torch.as_tensor(rows,device='cuda')
+        if 'semantic' in shard and not np.array_equal(encoded['semantic_full'][idx].argmin(1).cpu(),shard['semantic']):
+            raise ValueError('Changed host predictions')
+        return tuple(((F.normalize(encoded[k][idx],dim=1).double()-self.mean[s])/self.scale[s]) @ f
+                     for k,s,f in zip(('appearance','geometry'),self.slices,self.factors))
+
+    @staticmethod
+    def distances(x,bank):
+        return [torch.cdist(v,b).square() for v,b in zip(x,bank)]
+
+    def update(self,x):
+        # One Lloyd update keeps each initialized identity and allows multiple normal modes.
+        a,g = self.distances(x,self.original)
+        groups = [(a+g).argmin(1),a.argmin(1),g.argmin(1)]
+        joint,appearance,geometry = [v.cpu().numpy() for v in groups]
+        for key,v in zip(self.counts,(joint,appearance,geometry)):
+            self.counts[key] += np.bincount(v,minlength=len(self.counts[key]))
+        for i,idx in enumerate((appearance,geometry)):
+            values = x[i].cpu().numpy()
+            np.add.at(self.sums['paired'][i],joint,values)
+            np.add.at(self.sums['independent'][i],idx,values)
+
+    def finalize(self):
+        def centers(key,groups):
+            result = []
+            for old,total,name in zip(self.original,self.sums[key],groups):
+                n = self.counts[name][:,None]
+                value = np.divide(total,n,out=old.cpu().numpy().copy(),where=n>0)
+                result.append(torch.as_tensor(value,device=old.device))
+            return result
+        self.learned = centers('paired',('paired','paired'))
+        self.independent = centers('independent',('appearance','geometry'))
+
+    def score(self,x):
+        output = {k:[] for k in ('paired','separate','learned','untied','unguided')}
+        for block in zip(*(v.split(4096) for v in x)):
+            for bank,joint,ind in ((self.original,'paired','separate'),(self.learned,'learned','untied'),
+                                   (self.independent,None,'unguided')):
+                a,g = self.distances(block,bank)
+                if joint:
+                    output[joint].append((a+g).amin(1).cpu().numpy())
+                output[ind].append((a.amin(1)+g.amin(1)).cpu().numpy())
+        return {k:np.concatenate(v) for k,v in output.items()}
+
+
+@torch.inference_mode()
+def prototype_campaign(anchor,normal,destination):
+    import time
+    start = time.perf_counter()
+    fit,cal = p.stu_normal_split()
+    model = load_scoring_model(p.ROOT/'model.pt','ec')
+    templates = PairedTemplates(model.joint_memory,model.appearance_memory.dimensions,model.geometry_memory.dimensions)
+    destination.mkdir(parents=True,exist_ok=False)
+    p.disk_check(1_000_000_000,destination)
+    dev = p.Scans(p.screen_population())
+    checkpoint,source = p.digest(p.ROOT/'model.pt'),p.producer_source()
+    def features(role,i,raw,shard):
+        dataset = {'fit':fit,'calibration':cal,'dev':dev}[role]
+        rows = assignment_rows(role,i,dataset.records[i],raw,shard,checkpoint,source)
+        return templates.features(model,raw,rows,shard),rows
+    probe = []
+    for i in range(350):
+        with np.load(normal/f'fit-{i:04}.npz') as sh:
+            raw = p.read_normal_record(fit.records[i])
+            x,rows = features('fit',i,raw,sh)
+            if i%8==4:
+                allowed = raw['allowed'][rows]
+                fine = np.where(allowed.sum(1)==1,allowed.argmax(1),19)
+                probe.append((x,fine))
+            else:
+                templates.update(x)
+        if i%50==0:
+            print('prototype fit frame',i,time.perf_counter()-start,flush=True)
+    templates.finalize()
+    np.savez(destination/'centers.npz',**{k+str(i):v.cpu().numpy()
+             for k,b in [('paired',templates.learned),('independent',templates.independent)] for i,v in enumerate(b)})
+    losses = [templates.score(x) for x,_ in probe]
+    usage = {}
+    for name,bank in [('original',templates.original),('learned',templates.learned)]:
+        counts = np.zeros((20,len(bank[0])),np.int64)
+        for x,fine in probe:
+            a,g = templates.distances(x,bank)
+            np.add.at(counts,(fine,(a+g).argmin(1).cpu().numpy()),1)
+        usage[name] = dict(hits=counts.sum(0).tolist(),queries_per_class=counts.sum(1).tolist(),
+                           active_per_class=(counts>0).sum(1).tolist())
+
+    meta = dict(probe_distortion={k:float(np.mean([v[k].mean() for v in losses])) for k in losses[0]},
+                probe_usage=usage,probe_frames_improved=sum(v['learned'].mean()<v['paired'].mean() for v in losses).item(),
+                counts={k:v.tolist() for k,v in templates.counts.items()},fit_seconds=time.perf_counter()-start,
+                manifest=p.screen_population()['sha256'],seed=SEED)
+    del probe
+    meta['matching_seconds'] = {}
+    meta['encoding_seconds'] = {}
+    def measure(role,i,raw,sh):
+        before = time.perf_counter()
+        x,_ = features(role,i,raw,sh)
+        torch.cuda.synchronize()
+        split = time.perf_counter()
+        scores = templates.score(x)
+        meta['encoding_seconds'][role] = meta['encoding_seconds'].get(role,0)+split-before
+        meta['matching_seconds'][role] = meta['matching_seconds'].get(role,0)+time.perf_counter()-split
+        scores['distance'] = sh['joint_distance']
+        return scores
+    compare_template_evidence(anchor,normal,destination,cal,measure,'D',meta,start)
+
+
+def compare_template_evidence(anchor,normal,destination,cal,measure,component,meta,start):
+    import time
     before = time.perf_counter()
-    tables = {k:[] for k in ('hard','soft','shuffled','parent')}
+    tables = {}
     for i in CAL_FRAMES:
         with np.load(normal/f'calibration-{i:04}.npz') as sh:
             raw = p.read_normal_record(cal.records[i])
-            parts = surprises('calibration',i,raw,sh)
-            for k,v in dict(parent=sh['C'],**parts).items():
-                tables[k].append(v[sh['eligible']])
+            parts = measure('calibration',i,raw,sh)
+            for k,v in dict(parent=sh[component],**parts).items():
+                tables.setdefault(k,[]).append(v[sh['eligible']])
             publish_shard(destination/f'cal-{i}.npz',parts)
     tables = {k:np.sort(np.concatenate(v)) for k,v in tables.items()}
     np.savez(destination/'tables.npz',**tables)
     meta['calibration_seconds'] = time.perf_counter()-before
     def contributions(role,i,raw,sh):
         if role=='dev':
-            parts = surprises(role,i,raw,sh)
+            parts = measure(role,i,raw,sh)
         else:
             path = destination/f'cal-{i}.npz'
             with np.load(path) as saved:
                 parts = dict(saved)
             path.unlink()
         return {k:tables['parent'][np.maximum(0,tables[k].searchsorted(v,side='right')-1)] for k,v in parts.items()}
-    confirm_ec(anchor,normal,destination,contributions,meta,start)
+    confirm_ec(anchor,normal,destination,contributions,meta,start,component,tuple(k for k in tables if k!='parent'))
 
 
 @torch.inference_mode()
-def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None):
+def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None,component=None,names=()):
     """Score the E+C ablation with fixed evidence; check live inference against its replay."""
     import subprocess,time
     start=time.perf_counter() if start is None else start
@@ -4118,13 +4256,16 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
     dataset=p.Scans(manifest)
     labels=np.load(anchor/'labels.npy',mmap_mode='r')
     models={k:load_scoring_model(p.ROOT/'model.pt',k) for k in ('ec','additive') if contributions is None}
-    scores={k:np.empty(len(labels),np.float32) for k in ('ec','additive',*(('hard','soft','shuffled') if contributions else ()))}
+    scores={k:np.empty(len(labels),np.float32) for k in ('ec','additive',*names)}
     def evaluate(sh,near,role,i,raw=None):
         base=sh['A']+sh['G']
-        local = dict(ec=sh['E'].astype(np.float64)+sh['C'],additive=additive_verifier(sh))
+        error = sh['E'].astype(np.float64)
+        ec = error+sh['C']
+        local = dict(ec=sh['D']+ec,additive=sh['D']+additive_verifier(sh))
         if contributions:
-            local.update({k:sh['E'].astype(np.float64)+v for k,v in contributions(role,i,raw,sh).items()})
-        return {k:(base+spatial_median(sh['D']+v,near)).astype(np.float32) for k,v in local.items()}
+            for k,v in contributions(role,i,raw,sh).items():
+                local[k] = sh['D']+(error+v) if component=='C' else v+ec
+        return {k:(base+spatial_median(v,near)).astype(np.float32) for k,v in local.items()}
     calibration={k:[] for k in scores}
     for i in CAL_FRAMES:
         with np.load(normal/f'calibration-{i:04}.npz') as sh:
@@ -4256,6 +4397,9 @@ if __name__ == "__main__":
     confirm = tasks.add_parser("confirm-ec")
     for name in ("anchor","normal","destination"):
         confirm.add_argument(name,type=Path)
+    prototype = tasks.add_parser("prototype")
+    for name in ("anchor","normal","destination"):
+        prototype.add_argument(name,type=Path)
     assignment = tasks.add_parser("assignment")
     for name in ("anchor","normal","destination"):
         assignment.add_argument(name,type=Path)
@@ -4277,6 +4421,8 @@ if __name__ == "__main__":
             anchor_diagnostics(args.directory)
         elif args.task == "verify-diagnostics":
             verifier_diagnostics(args.anchor,args.fitted,args.destination)
+        elif args.task == "prototype":
+            prototype_campaign(args.anchor,args.normal,args.destination)
         elif args.task == "assignment":
             assignment_campaign(args.anchor,args.normal,args.destination)
         elif args.task == "confirm-ec":
