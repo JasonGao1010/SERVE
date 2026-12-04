@@ -5049,6 +5049,96 @@ def fit_reference(normal,cache,destination,mode,steps,width,batch,seed):
         peak_device_bytes=torch.cuda.max_memory_allocated()))
 
 
+class JointVerifier(nn.Module):
+    """A learned C replaces the original C inside a shape-free R1 marginal readout."""
+    def __init__(self,verifier,readout,offset,width):
+        super().__init__()
+        self.verifier=verifier
+        self.readout=readout
+        self.register_buffer('offset',torch.as_tensor(offset))
+        self.register_buffer('width',torch.as_tensor(width))
+
+    def forward(self,x,ids,evidence):
+        c=(self.verifier(x,ids)-self.offset)/self.width
+        # R1's fourth (shape) branch is absent, including its learned shift.
+        z=torch.cat((evidence,c[:,None],torch.zeros_like(c[:,None])),1)
+        shifts=self.readout.output(self.readout.features(z)).diagonal(dim1=1,dim2=2)
+        return (z[:,2:5]+shifts[:,:3]).clamp(0,1).sum(1)
+
+
+def restore_reference(path):
+    cfg=torch.load(path/'core.pt',map_location='cuda',weights_only=True)
+    state,mode=cfg['state'],cfg['mode']
+    architecture=ContextualBank if mode.startswith('bank') else ReferenceVerifier
+    core=architecture(state['bank'],state['mean'],state['scale'],cfg['width'],mode).cuda()
+    core.load_state_dict(state)
+    return core,cfg
+
+
+def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
+    import json,time,subprocess
+    if destination.exists():
+        raise FileExistsError(destination)
+    start=time.perf_counter()
+    torch.set_num_threads(p.THREADS)
+    torch.backends.cuda.matmul.allow_tf32=False
+    p.seed_all(seed)
+    verifier,cfg=restore_reference(parent)
+    readout,_,_,scales=load_evidence_core(p.ROOT/'assets/runs/r1-marginal-hinge/core.pt')
+    core=JointVerifier(verifier,readout,*scales[2]).cuda()
+    verifier.requires_grad_(mode=='joint')
+    train,probe=[],[]
+    for i in range(350):
+        with np.load(normal/f'fit-{i:04}.npz') as sh,checked_reference(cache,'fit',i,sh) as rich:
+            if rich['producer'].item()!=cfg['producer']:
+                raise ValueError('Verifier producer mismatch')
+            data=integration_observations(sh,scales)
+            local=data[:,2:6].clip(0,1)
+            spatial=sh['score'].astype(np.float64)-data[:,:2].sum(1)-local[:,0]-local[:,1:].max(1)
+            target=local[:,:3].sum(1)+spatial
+            (probe if i%10==9 else train).append((reference_inputs(rich),rich['ids'],data[:,:4].astype(np.float32),target.astype(np.float32)))
+    def tensors(rows):
+        x,j,e,y=[torch.from_numpy(np.concatenate(v)).cuda() for v in zip(*rows)]
+        return x,j.long(),e,y
+    x,j,e,y=tensors(train)
+    h,k,f,t=tensors(probe)
+    del train,probe
+    groups=[dict(params=readout.parameters(),lr=.0003)]
+    if mode=='joint':
+        groups.append(dict(params=verifier.parameters(),lr=.0001))
+    opt=torch.optim.AdamW(groups,weight_decay=.0001)
+    gen=torch.Generator(device='cuda').manual_seed(seed)
+    history=[]
+    @torch.no_grad()
+    def diagnose(step):
+        predicted=torch.cat([core(a,b,c) for a,b,c in zip(h.split(4096),k.split(4096),f.split(4096))])
+        history.append(dict(step=step,probe_mse=(predicted-t).square().mean().item(),std=predicted.std().item()))
+    diagnose(0)
+    before=time.perf_counter()
+    for step in range(1,steps+1):
+        idx=torch.randint(len(x),(batch,),device='cuda',generator=gen)
+        loss=F.mse_loss(core(x[idx],j[idx],e[idx]),y[idx])
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        if step in (1,steps//4,steps//2,steps):
+            diagnose(step)
+            history[-1].update(train_loss=loss.item(),readout_gradient=readout.output.weight.grad.norm().item())
+            if mode=='joint':
+                history[-1]['verifier_gradient']=verifier.query[0].weight.grad.norm().item()
+            print(mode,history[-1],flush=True)
+    if not math.isfinite(history[-1]['probe_mse']):
+        raise ValueError('Nonfinite joint fit')
+    destination.mkdir(parents=True,exist_ok=False)
+    torch.save(dict(state=core.state_dict(),parent=parent.name,mode=mode,producer=cfg['producer']),destination/'core.pt')
+    p.write_json(destination/'fit.json',dict(revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
+        mode=mode,parent=parent.name,parent_checkpoint=p.digest(parent/'core.pt'),seed=seed,steps=steps,batch=batch,
+        train=len(x),probe=len(h),samples=steps*batch,passes=steps*batch/len(x),parameters=sum(v.numel() for v in core.parameters()),
+        trainable=sum(v.numel() for v in core.parameters() if v.requires_grad),trace=history,
+        prepare_seconds=before-start,train_seconds=time.perf_counter()-before,producer=cfg['producer'],
+        peak_device_bytes=torch.cuda.max_memory_allocated()))
+
+
 @torch.inference_mode()
 def evaluate_references(anchor,normal,cache,destination,paths):
     import json,subprocess,time
@@ -5059,11 +5149,17 @@ def evaluate_references(anchor,normal,cache,destination,paths):
     torch.backends.cuda.matmul.allow_tf32=False
     cores, fits = {},{}
     for path in paths:
-        cfg = torch.load(path/'core.pt',map_location='cuda',weights_only=True)
-        mode,state = cfg['mode'],cfg['state']
-        architecture = ContextualBank if mode.startswith('bank') else ReferenceVerifier
-        core = architecture(state['bank'],state['mean'],state['scale'],cfg['width'],mode).cuda()
-        core.load_state_dict(state)
+        info = json.loads((path/'fit.json').read_text())
+        if info['mode'] in ('staged','joint'):
+            parent=path.parent/info['parent']
+            if p.digest(parent/'core.pt')!=info['parent_checkpoint']:
+                raise ValueError('Joint verifier parent changed')
+            verifier,cfg=restore_reference(parent)
+            readout,_,_,scales=load_evidence_core(p.ROOT/'assets/runs/r1-marginal-hinge/core.pt')
+            core=JointVerifier(verifier,readout,*scales[2]).cuda()
+            core.load_state_dict(torch.load(path/'core.pt',map_location='cuda',weights_only=True)['state'])
+        else:
+            core,cfg=restore_reference(path)
         name = path.name.removeprefix('r2-')
         if name in cores:
             raise ValueError('Duplicate candidate name')
@@ -5083,6 +5179,10 @@ def evaluate_references(anchor,normal,cache,destination,paths):
         perm = paired_context_permutation(torch.zeros_like(cls),cls,bands)
         outputs = {}
         for name,core in cores.items():
+            if isinstance(core,JointVerifier):
+                e=torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
+                outputs[name]=torch.cat([core(a,b,d) for a,b,d in zip(x.split(4096),j.split(4096),e.split(4096))]).cpu().numpy()
+                continue
             outputs[name] = torch.cat([core(a,b) for a,b in zip(x.split(4096),j.split(4096))]).cpu().numpy()
             if name==main:
                 for intervention in ('donor','template_donor'):
@@ -5101,7 +5201,8 @@ def evaluate_references(anchor,normal,cache,destination,paths):
         with np.load(normal/f'calibration-{i:04}.npz') as sh:
             outputs=predict('calibration',i,sh)
             for name,v in dict(parent=sh['C'],**outputs).items():
-                tables.setdefault(name,[]).append(v[sh['eligible']])
+                if not isinstance(cores.get(name),JointVerifier):
+                    tables.setdefault(name,[]).append(v[sh['eligible']])
             publish_shard(destination/f'cal-{i}.npz',outputs)
     tables = {k:np.sort(np.concatenate(v)) for k,v in tables.items()}
     # Store only the knots needed to reproduce the zero-inflated clipped parent.
@@ -5125,6 +5226,9 @@ def evaluate_references(anchor,normal,cache,destination,paths):
         base=sh['E'].astype(np.float64)
         local={}
         for name,raw_score in outputs.items():
+            if isinstance(cores.get(name),JointVerifier):
+                local[name]=raw_score.astype(np.float64)
+                continue
             knots,levels=maps[name]
             c=levels[(knots.searchsorted(raw_score,side='right')-1).clip(min=0)]
             local[name]=sh['D']+(base+c)
@@ -5219,6 +5323,13 @@ if __name__ == "__main__":
     assignment = tasks.add_parser("assignment")
     for name in ("anchor","normal","destination"):
         assignment.add_argument(name,type=Path)
+    joint = tasks.add_parser("reference-joint")
+    for name in ("normal","cache","parent","destination"):
+        joint.add_argument(name,type=Path)
+    joint.add_argument("--mode",choices=("staged","joint"),required=True)
+    joint.add_argument("--steps",type=int,default=8192)
+    joint.add_argument("--batch",type=int,default=1024)
+    joint.add_argument("--seed",type=int,default=206)
     evaluation = tasks.add_parser("reference-evaluate")
     for name in ("anchor","normal","cache","destination"):
         evaluation.add_argument(name,type=Path)
@@ -5270,6 +5381,8 @@ if __name__ == "__main__":
             assignment_campaign(args.anchor,args.normal,args.destination)
         elif args.task == "confirm-ec":
             confirm_ec(args.anchor,args.normal,args.destination)
+        elif args.task == "reference-joint":
+            fit_joint_reference(args.normal,args.cache,args.parent,args.destination,args.mode,args.steps,args.batch,args.seed)
         elif args.task == "reference-evaluate":
             evaluate_references(args.anchor,args.normal,args.cache,args.destination,args.fits)
         elif args.task == "reference-fit":
