@@ -24,7 +24,7 @@ To refit the conditional-reference and local-shape heads from the supplied inter
 
 ## Phase II on AR
 
-R1 completed the first Phase II campaign. It trained expressive, rule-inclusive readouts on frozen SERVE evidence with normal-only supervision. The retained marginal-threshold core recovered 51–65 additional unknown returns at 1,889 false alarms in two fits on Dev-192. R2 awaits authorization. The completed Stages 0–3 constitute Phase I. Their controls and reproduction commands follow. The R1–R6 roadmap and authorization boundary are in [program.md](program.md).
+R1 completed the first Phase II campaign. It trained expressive, rule-inclusive readouts on frozen SERVE evidence with normal-only supervision. The retained marginal-threshold core recovered 51–65 additional unknown returns at 1,889 false alarms in two fits on Dev-192. R2 is active from revision 07e2a4c. It tests whether semantic and physical observations support individual retrieved normal templates, starting with contextual verification. The completed Stages 0–3 constitute Phase I. Their controls and reproduction commands follow. The R1–R6 roadmap and authorization boundary are in [program.md](program.md).
 
 The [R1 learning report](docs/learning.md) documents the normal holdout, nonlinear objectives, matched controls, strict alarm budgets and costs. The following commands fit the retained marginal-threshold learner in a fresh directory and use the learned readout on a single XYZI scan. Activate the environment and set STU_ROOT first.
 
@@ -42,7 +42,7 @@ python train.py evidence dev-192 0 assets/runs/check/frame.npz
 python prepare.py diagnose assets/runs/check/frame.npz
 ```
 
-The completed Stage 0 campaign used this command to establish the retained checkpoint's development baseline. Reuse the existing anchor in R1.
+The completed Stage 0 campaign used this command to establish the retained checkpoint's development baseline. Reuse the existing anchor in Phase II.
 
 ```bash
 python -u train.py validate assets/runs/anchor-192 --population dev-192 --save-evidence
