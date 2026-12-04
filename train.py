@@ -6678,6 +6678,81 @@ class ForwardTemplates(nn.Module):
         return (1-differences).mean(1)
 
 
+
+class ConditionalTemplates(nn.Module):
+    """Predict observed coordinates with class templates and target-excluding context.
+
+    The outer shell explains center semantics. The outer shell and center semantics
+    explain near-shell geometry. For each target, its value enters only the residual.
+    The two mean Student-t losses give equal weight to the two observation spaces.
+    """
+    def __init__(self, inputs, classes, mode, width=32):
+        super().__init__()
+        self.mode = mode
+        self.appearance = network(inputs,width*2,width)
+        self.point = network(4,width,width)
+        self.templates = nn.Parameter(torch.randn(classes,width)/math.sqrt(width))
+        self.attention = nn.MultiheadAttention(width,4,batch_first=True)
+        self.update = network(width,width*2,width)
+        self.semantic_shift = nn.Linear(width,inputs)
+        self.physical_shift = nn.Linear(width,6)
+        for head in (self.semantic_shift,self.physical_shift):
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+        self.register_buffer('center',torch.zeros(inputs))
+        self.register_buffer('scale',torch.ones(inputs))
+        self.register_buffer('locations',torch.zeros(classes,inputs+6))
+        self.register_buffer('spreads',torch.ones(classes,inputs+6))
+
+    @staticmethod
+    def measured_geometry(g):
+        # Near-shell mean and variation of horizontal extent, vertical offset and remission.
+        xyz = g[:,:6,:3].sinh()
+        observed = torch.stack((xyz[:,:,:2].norm(dim=-1).asinh(),g[:,:6,2],g[:,:6,3]),-1)
+        return torch.cat((observed.mean(1),observed.std(1,unbiased=False)),1)
+
+    @torch.no_grad()
+    def initialize(self,a,g,y,classes):
+        z = torch.cat(((a-self.center)/self.scale,self.measured_geometry(g)),1)
+        population = z[y>=0].var(0,unbiased=False)
+        for j,c in enumerate(classes):
+            values = z[y==c]
+            self.locations[j] = values.mean(0)
+            self.spreads[j] = (.95*values.var(0,unbiased=False)+.05*population).clamp_min(1e-8).sqrt()
+
+    def condition(self,observations):
+        batch = len(observations)
+        templates = self.templates.expand(batch,-1,-1)
+        tokens = torch.cat((templates,observations),1)
+        attended = self.attention(tokens,tokens,tokens,need_weights=False)[0]
+        state = (tokens+attended)[:,:templates.shape[1]]
+        return state+self.update(state)
+
+    def forward(self,a,g,disrupt=False):
+        a = (a-self.center)/self.scale
+        geom = self.measured_geometry(g)
+        outer = self.point(g[:,6:]).amax(1)
+        appearance = self.appearance(a)
+        hidden_a = self.condition(outer[:,None])
+        hidden_g = self.condition(torch.stack((outer,appearance),1))
+        shift = torch.cat((self.semantic_shift(hidden_a),self.physical_shift(hidden_g)),-1)
+        z = torch.cat((a,geom),1)
+        residual = (z[:,None]-self.locations)/self.spreads-shift
+        # Student-t (three degrees of freedom), omitting only the shared normalizer.
+        nll = 2*torch.log1p(residual.square()/3)+self.spreads.log()
+        da = nll[:,:,:a.shape[1]].mean(-1)
+        dg = nll[:,:,a.shape[1]:].mean(-1)
+        if disrupt:
+            dg = dg.roll(1,-1)
+        return (da+dg)*.5
+
+
+def make_forward(inputs,classes,mode):
+    if mode=='conditional':
+        return ConditionalTemplates(inputs,classes,mode)
+    return ForwardTemplates(inputs,classes,mode)
+
+
 def fit_forward(cache, destination, mode, seed, steps, compact):
     import time, json
     start = time.perf_counter()
@@ -6695,9 +6770,11 @@ def fit_forward(cache, destination, mode, seed, steps, compact):
     del groups
     a,g,y = train
     classes = y[y>=0].unique()
-    model = ForwardTemplates(a.shape[1], len(classes), mode).cuda()
+    model = make_forward(a.shape[1], len(classes), mode).cuda()
     model.center.copy_(a.mean(0))
     model.scale.copy_(a.std(0).clamp_min(1e-5))
+    if mode=="conditional":
+        model.initialize(a,g,y,classes)
     opt = torch.optim.AdamW(model.parameters(), lr=.001)
     def labeled(data):
         labels = data[-1]
@@ -6738,7 +6815,7 @@ def fit_forward(cache, destination, mode, seed, steps, compact):
 
 def restore_forward(path):
     state = torch.load(path/'core.pt',weights_only=True,map_location='cpu')
-    model = ForwardTemplates(state['inputs'],len(state['classes']),state['mode'])
+    model = make_forward(state['inputs'],len(state['classes']),state['mode'])
     model.load_state_dict(state['state'])
     return model.cuda().eval()
 
@@ -6974,7 +7051,7 @@ if __name__ == "__main__":
     forward_fit = tasks.add_parser("forward-fit")
     forward_fit.add_argument("cache",type=Path)
     forward_fit.add_argument("destination",type=Path)
-    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided"))
+    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional"))
     forward_fit.add_argument("--steps",type=int,default=2048)
     forward_fit.add_argument("--compact",type=float,default=1.)
     forward_fit.add_argument("--seed",type=int,default=206)
