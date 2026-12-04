@@ -4395,11 +4395,12 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
             sl=slice(offsets[-2],offsets[-1])
             if not np.array_equal(raw['targets'][rows],labels[sl]):
                 raise ValueError('Eligible rows changed')
+            near,dist=other_neighbors(raw['xyzi'][:,:3],8)
+            raw['spacing']=dist[:,7]
             full=evaluate(sh,sp['support'],'dev',i,raw)
             for k,x in full.items():
                 scores[k][sl]=x[rows]
             cls=sh['semantic']
-            near,dist=other_neighbors(raw['xyzi'][:,:3],8)
             masks['boundary'][sl]=((cls[near]!=cls[:,None])&(dist<=1.)).any(1)[rows]
             masks['multiple'][sl]=sum((sh[k][rows]>0).astype(int) for k in ('E','C','L'))>=2
             masks['confident'][sl]=sh['confidence'][rows]>=.9
@@ -4429,7 +4430,7 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
     masks.update(appearance=a&~g,geometry=g&~a,both=a&g,neither=~a&~g)
     verification_report(destination,anchor,scores,labels,offsets,dataset.records,calibration,masks,instances,
                         dict(**(meta or {}),checkpoint=p.paper_config()['model_sha256'],
-                             producer_source=p.producer_source(),live=verified,revision=revision),start)
+                             producer_source=p.producer_source(),live=verified,revision=(meta or {}).get('launch_revision',revision)),start)
 
 
 
@@ -4452,6 +4453,19 @@ def integration_observations(sh, scales, *, check=False):
     return np.column_stack([sh['A'],sh['G'],*cols])
 
 
+QUALITY_MODES=('quality','quality-blind')
+SPATIAL_MODES=('spatial','hinge','marginal-hinge',*QUALITY_MODES)
+
+
+def observation_quality(xyzi,rows=slice(None),spacing=None):
+    """Log range and eighth-other-return spacing in meters, before semantic filtering."""
+    xyz=xyzi[:,:3]
+    points=xyz[rows]
+    if spacing is None:
+        spacing=cKDTree(xyz).query(points,k=[9],workers=p.THREADS)[0][:,0]
+    return np.log1p(np.column_stack((np.linalg.norm(points,axis=1),spacing)))
+
+
 class SpatialEvidenceCore(nn.Module):
     """Learn how much of a point's mismatch would persist under spatial corroboration.
 
@@ -4464,15 +4478,19 @@ class SpatialEvidenceCore(nn.Module):
         self.mode=mode
         if mode=='marginal-hinge':
             self.register_buffer('mask',torch.eye(6)[2:])
+        elif mode=='quality-blind':
+            self.register_buffer('mask',torch.tensor([1,1,1,1,1,1,0,0],dtype=torch.float32))
         self.register_buffer('center',center)
         self.register_buffer('scale',scale)
-        self.hidden=nn.Sequential(nn.Linear(6,width),nn.SiLU(),nn.Linear(width,width),nn.SiLU())
+        self.hidden=nn.Sequential(nn.Linear(len(center),width),nn.SiLU(),nn.Linear(width,width),nn.SiLU())
         self.output=nn.Linear(width,4)
         nn.init.zeros_(self.output.weight)
         nn.init.zeros_(self.output.bias)
 
     def features(self,x):
         z=(x-self.center)/self.scale
+        if self.mode=='quality-blind':
+            z=z*self.mask
         if self.mode=='marginal-hinge':
             z=z[:,None,:]*self.mask
         return self.hidden(z)
@@ -4481,8 +4499,8 @@ class SpatialEvidenceCore(nn.Module):
         shift=self.output(self.features(x))
         if self.mode=='marginal-hinge':
             shift=shift.diagonal(dim1=1,dim2=2)
-        if self.mode in ('hinge','marginal-hinge'):
-            z=x[:,2:]
+        if self.mode!='spatial':
+            z=x[:,2:6]
             shift=(z+shift).clamp(0,1)-z.clamp(0,1)
         return shift.sum(1,keepdim=True)
 
@@ -4525,9 +4543,10 @@ class EvidenceCore(nn.Module):
         return self.output(self.features(x)).squeeze(-1)
 
 
-def r1_inputs(sh,fields,mode,scales):
+def r1_inputs(sh,fields,mode,scales,quality):
     if scales is not None:
-        return integration_observations(sh,scales)
+        data=integration_observations(sh,scales)
+        return np.column_stack((data,quality)) if mode in QUALITY_MODES else data
     # The distilled head never observes the calibrated teacher outputs at inference.
     zero=np.zeros_like(sh['D']) if mode in ('transfer','marginal') else None
     return np.column_stack([zero if mode in ('transfer','marginal') and k in ('E','C','L')
@@ -4535,8 +4554,8 @@ def r1_inputs(sh,fields,mode,scales):
 
 
 def r1_readouts(mode,data,pred):
-    if mode in ('spatial','hinge','marginal-hinge'):
-        local=data[:,2:].clip(0,1)
+    if mode in SPATIAL_MODES:
+        local=data[:,2:6].clip(0,1)
         base=local[:,0]+local[:,1:].sum(1)
         value=base+pred[:,0]
         return dict(learned=value,point=value,point_parent=base)
@@ -4553,16 +4572,16 @@ def load_evidence_core(path):
     fields,mode,width=cfg['fields'],cfg['mode'],cfg['width']
     state=cfg['state']
     center,scale=state['center'],state['scale']
-    core=(SpatialEvidenceCore(mode,center,scale,width) if mode in ('spatial','hinge','marginal-hinge') else
+    core=(SpatialEvidenceCore(mode,center,scale,width) if mode in SPATIAL_MODES else
           EvidenceCore(fields,mode,center,scale,width))
     core.load_state_dict(state,strict=True)
     return core.cuda().eval(),fields,mode,cfg.get('scales')
 
 
 @torch.no_grad()
-def neural_local(sh,loaded):
+def neural_local(sh,loaded,quality=None):
     core,fields,mode,scales=loaded
-    data=r1_inputs(sh,fields,mode,scales)
+    data=r1_inputs(sh,fields,mode,scales,quality)
     pred=core(torch.as_tensor(data,device='cuda',dtype=torch.float32)).cpu().numpy().astype(np.float64)
     return r1_readouts(mode,data,pred)
 
@@ -4584,22 +4603,26 @@ class LearnedModel(Model):
         super().joint_excess(values,sample,encoded)
         evidence.update(A=sample['_r1_appearance'],G=sample['_r1_geometry'],joint_distance=values[:,3])
         fields=self.r1[1]
-        inputs={k:evidence[k].detach().cpu().numpy() for k in fields
+        inputs={k:evidence[k].detach().cpu().numpy() for k in fields if k in evidence
                 if self.r1[2] not in ('transfer','marginal') or k not in CALIBRATED[3:]}
-        value=neural_local(inputs,self.r1)['learned']
+        quality=None
+        if self.r1[2] in QUALITY_MODES:
+            quality=observation_quality(sample['xyzi'].cpu().numpy(),spacing=sample['_spatial_neighbors'][1][:,7])
+        value=neural_local(inputs,self.r1,quality)['learned']
         return torch.as_tensor(value,device=values.device)
 
 
 def r1_campaign(anchor,normal,destination,mode,seed,steps,width,batch,probe,compare_cores):
-    import json,time
+    import json,subprocess,time
+    launch_revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
     torch.set_num_threads(p.THREADS)
     torch.backends.cuda.matmul.allow_tf32=False
     start=time.perf_counter()
     fields = CALIBRATED if mode=='clipped' else tuple(dict.fromkeys(CALIBRATED+CONTINUOUS))
-    spatial=mode in ('spatial','hinge','marginal-hinge')
+    spatial=mode in SPATIAL_MODES
     scales=evidence_scales() if spatial else None
     if spatial:
-        fields=CONTINUOUS
+        fields=CONTINUOUS+(('log_range','log_spacing') if mode in QUALITY_MODES else ())
     records=p.stu_normal_split()[0].records
     model_id=p.paper_config()['model_sha256']
     source=p.producer_source()
@@ -4612,15 +4635,18 @@ def r1_campaign(anchor,normal,destination,mode,seed,steps,width,batch,probe,comp
                           label_sha256=records[i]['label_sha256'])
             if any(sh[k].item()!=v for k,v in expected.items()):
                 raise ValueError('Incorrect fitting evidence identity')
-            if i in (0,175,349):
-                assignment_rows('fit',i,records[i],p.read_normal_record(records[i]),sh,model_id,source)
+            if i in (0,175,349) or mode in QUALITY_MODES:
+                raw=p.read_normal_record(records[i])
+                rows=assignment_rows('fit',i,records[i],raw,sh,model_id,source)
             if spatial:
                 data=integration_observations(sh,scales,check=True)
-                local=data[:,2:].clip(0,1)
+                local=data[:,2:6].clip(0,1)
                 teacher=sh['score'].astype(np.float64)-data[:,0]-data[:,1]
                 # Remove the original local maximum before learning the spatial
                 # correction. Simultaneous responses remain in the additive skip.
                 correction=teacher-(local[:,0]+local[:,1:].max(1))
+                if mode in QUALITY_MODES:
+                    data=np.column_stack((data,observation_quality(raw['xyzi'],rows)))
                 data=np.column_stack((data,correction))
             else:
                 data=np.column_stack([sh[k] for k in fields])
@@ -4659,6 +4685,9 @@ def r1_campaign(anchor,normal,destination,mode,seed,steps,width,batch,probe,comp
     with np.load(normal/f'calibration-{CAL_FRAMES[0]:04}.npz') as sh:
         data=(integration_observations(sh,scales,check=True) if spatial else
               np.column_stack([sh[k] for k in fields]))
+        if mode in QUALITY_MODES:
+            cal=p.read_normal_record(p.stu_normal_split()[1].records[CAL_FRAMES[0]])
+            data=np.column_stack((data,observation_quality(cal['xyzi'])))
         with torch.no_grad():
             initial=core(torch.as_tensor(data,device='cuda',dtype=torch.float32)).cpu().numpy()
         local=additive_verifier(sh)
@@ -4694,7 +4723,7 @@ def r1_campaign(anchor,normal,destination,mode,seed,steps,width,batch,probe,comp
         return
     destination.mkdir(parents=True,exist_ok=False)
     torch.save(dict(fields=fields,mode=mode,width=width,scales=scales,state=core.state_dict()),destination/'core.pt')
-    meta=dict(mode=mode,fields=fields,seed=seed,width=width,batch=batch,steps=steps,
+    meta=dict(launch_revision=launch_revision,mode=mode,fields=fields,seed=seed,width=width,batch=batch,steps=steps,
               fit_rows=len(x),probe_rows=len(h),samples=steps*batch,epochs=steps*batch/len(x),
               parameters=sum(t.numel() for t in core.parameters()),trace=trace,
               prepare_seconds=prepare_seconds,fit_seconds=fit_seconds,head_seconds=0.,
@@ -4715,17 +4744,32 @@ def r1_campaign(anchor,normal,destination,mode,seed,steps,width,batch,probe,comp
     if len(others)!=len(compare_cores) or set(others).intersection(names):
         raise ValueError('Comparison checkpoints require distinct run names')
     names=(*names,*others)
+    if mode=='quality':
+        names=(*names,'donor')
+    needs_quality=mode in QUALITY_MODES or any(v[2] in QUALITY_MODES for v in others.values())
+    cal_recs=p.stu_normal_split()[1].records if needs_quality else None
     meta['compared_cores']=[str(path) for path in compare_cores]
     @torch.no_grad()
     def contributions(role,i,raw,sh):
         t0=time.perf_counter()
-        out=neural_local(sh,(core,fields,mode,scales))
+        quality=None
+        if needs_quality:
+            if raw is None:
+                raw=p.read_normal_record(cal_recs[i])
+                if not np.array_equal(raw['slots'],sh['slots']):
+                    raise ValueError('Mismatched calibration quality observations')
+            quality=observation_quality(raw['xyzi'],spacing=raw.get('spacing'))
+        current=(core,fields,mode,scales)
+        out=neural_local(sh,current,quality)
         if role=='dev':
             meta['head_seconds']+=time.perf_counter()-t0
             meta['head_points']+=len(out['learned'])
             meta['head_scans']+=1
         out['distilled']=sh['D']+np.column_stack([sh[k] for k in CALIBRATED[3:]]).astype(np.float64)@coeff
-        out.update({k:neural_local(sh,model)['learned'] for k,model in others.items()})
+        out.update({k:neural_local(sh,model,quality)['learned'] for k,model in others.items()})
+        if mode=='quality':
+            perm=np.random.default_rng([SEED,i]).permutation(len(quality))
+            out['donor']=neural_local(sh,current,quality[perm])['learned']
         return out
     confirm_ec(anchor,normal,destination,contributions,meta,start,'local',names,
                pointwise=('point','point_parent') if spatial else ())
@@ -4815,7 +4859,7 @@ if __name__ == "__main__":
     r1 = tasks.add_parser("r1")
     for name in ("anchor","normal","destination"):
         r1.add_argument(name,type=Path)
-    r1.add_argument("--mode",choices=("clipped","continuous","transfer","marginal","spatial","hinge","marginal-hinge"),required=True)
+    r1.add_argument("--mode",choices=("clipped","continuous","transfer","marginal","spatial","hinge","marginal-hinge","quality","quality-blind"),required=True)
     r1.add_argument("--steps",type=int,required=True)
     r1.add_argument("--seed",type=int,default=206)
     r1.add_argument("--width",type=int,default=32)
