@@ -22,7 +22,9 @@ python prepare.py
 
 To refit the conditional-reference and local-shape heads from the supplied intermediate weights, use `python train.py refit refitted.pt`. Fitting uses STU 206 and calibration uses STU 201. Outputs require a new output path. Local validation outputs include pointwise score and label arrays.
 
-## Progressive research on AR
+## Phase II on AR
+
+R1 is the active campaign. It develops an expressive, rule-inclusive neural readout on frozen SERVE evidence with normal-only learning. The completed Stages 0–3 constitute Phase I. Their controls and reproduction commands follow. The R1–R6 roadmap and authorization boundary are in [program.md](program.md).
 
 Read [program.md](program.md) for the research question, populations and decision rules, [the readiness report](docs/readiness.md) for asset provenance and measured limits, and [results.tsv](results.tsv) for the experiment ledger. The [Stage 1 report](docs/campaign.md) records the additive parent. The [Stage 2 report](docs/verification.md) describes the unified verifier and its matched controls. The [Stage 3 report](docs/templates.md) compares template assignment, learned centers and complementary support on the same returns. The original 1,960-frame validation command includes the 1,768 reserved frames. Its explicit archive mode requires separate authorization.
 
@@ -33,7 +35,7 @@ python train.py evidence dev-192 0 assets/runs/check/frame.npz
 python prepare.py diagnose assets/runs/check/frame.npz
 ```
 
-The completed Stage 0 campaign used this command to establish the retained checkpoint's development baseline. Reuse the existing anchor during Stage 2.
+The completed Stage 0 campaign used this command to establish the retained checkpoint's development baseline. Reuse the existing anchor in R1.
 
 ```bash
 python -u train.py validate assets/runs/anchor-192 --population dev-192 --save-evidence
