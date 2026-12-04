@@ -5064,6 +5064,12 @@ def fit_reference(normal,cache,destination,mode,steps,width,batch,seed):
                                  for a,b in zip(h.split(4096),k.split(4096)))/len(h) if categorical else None)
             trace.append(dict(step=step,identity_nll=identity_loss,probe_mse=F.mse_loss(pred,t).item(),probe_std=pred.std().item(),
                               effective_rank=torch.special.entr(probs).sum().exp().item() if spectrum.sum().item()>0 else 0.))
+            if distill:
+                total=0.
+                for a in h.split(4096):
+                    target=teacher.logits(a[:,:-13],a[:,-5])[0].log_softmax(1)
+                    total+=F.kl_div(model.distribution(a)[0],target,reduction='sum',log_target=True).item()
+                trace[-1]['probe_kl']=total/len(h)
     diagnostics(0)
     torch.cuda.synchronize()
     before = time.perf_counter()
