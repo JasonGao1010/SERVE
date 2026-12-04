@@ -7049,6 +7049,45 @@ def wide_token(g,encoder,projection):
     return projection(torch.cat([group.amax(1) for group in points.split((6,6,8,8),dim=1)],1))
 
 
+
+def semantic_context(observations, rows):
+    logits = observations.logits.cpu().numpy()
+    return np.concatenate((logits[rows],context_features(observations.xyz,logits,rows)),axis=1)
+
+
+def strong_source():
+    import hashlib,inspect
+    return hashlib.sha256(''.join(inspect.getsource(v) for v in
+        (lite_interface,complementary_view,semantic_context,context_features,p.adapted_observations)).encode()).hexdigest()
+
+
+@torch.inference_mode()
+def strong_cache(destination):
+    import time
+    start = time.perf_counter()
+    host = interface_host('lite')
+    destination.mkdir(parents=True,exist_ok=True)
+    for i,rec in enumerate(p.stu_normal_split()[0].records[:350]):
+        if i%50==0:
+            p.disk_check((350-i)*1_100_000,destination)
+        raw = p.read_normal_record(rec)
+        rows = np.sort(np.random.default_rng([SEED,i]).choice(np.flatnonzero(raw['normal']),4096,replace=False))
+        path = destination/f'fit-{i:04}.npz'
+        identity = dict(scan=rec['scan_sha256'],slots=raw['slots'][rows],source=strong_source(),host=p.paper_config()['model_sha256'])
+        if path.exists():
+            with np.load(path) as old:
+                if any(not np.array_equal(old[k],v) for k,v in identity.items()):
+                    raise ValueError('Frozen semantic context producer differs')
+            continue
+        obs = p.adapted_observations(host,raw['xyzi'],raw['slots'])
+        with np.load(R4_RUNS/'forward-inputs'/path.name) as old:
+            if not np.array_equal(old['a'],obs.features[rows].cpu()) or not np.array_equal(old['slots'],identity['slots']):
+                raise ValueError('Native features or fitting identities changed')
+        publish_shard(path,dict(**identity,semantic=semantic_context(obs,rows),native_width=obs.features.shape[1]))
+        if i%50==0:
+            print('Learned host inputs',i,flush=True)
+    p.write_json(destination/'cost.json',dict(seconds=time.perf_counter()-start))
+
 def make_forward(inputs,classes,mode):
     if mode.startswith('public-'):
         if mode in ('public-modes','public-mode-unguided','public-mode-center','public-modes-wide'):
@@ -7541,6 +7580,8 @@ if __name__ == "__main__":
     timing.add_argument("destination",type=Path)
     wide = tasks.add_parser("public-wide-cache")
     wide.add_argument("destination",type=Path)
+    strong_data = tasks.add_parser("strong-cache")
+    strong_data.add_argument("destination",type=Path)
     pub = tasks.add_parser("public-cache")
     pub.add_argument("destination",type=Path)
     forward_cache = tasks.add_parser("forward-cache")
@@ -7570,7 +7611,9 @@ if __name__ == "__main__":
     forward_eval.add_argument("fits",type=Path,nargs="+")
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "public-wide-cache":
+        if args.task == "strong-cache":
+            strong_cache(args.destination)
+        elif args.task == "public-wide-cache":
             cache_wide(args.destination)
         elif args.task == "public-cache":
             public_cache(args.destination)

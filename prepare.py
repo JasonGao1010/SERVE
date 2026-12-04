@@ -841,6 +841,13 @@ class PointObservations:
             raise ValueError('Invalid point alignment, semantic vocabulary or sensor metadata')
 
 
+def adapted_observations(provider,xyzi,ids,sensor=None):
+    """Expose the deployed frozen host output through the common point interface."""
+    feature,logits = provider(xyzi)
+    vocabulary = tuple(LABELS[k] for k in (10,11,15,18,20,30,31,32,40,44,48,49,50,51,70,71,72,80,81))
+    return PointObservations(xyzi[:,:3],ids,feature,logits,vocabulary,xyzi[:,3],sensor or SensorSpec())
+
+
 class PublicLitePT(torch.nn.Module):
     def __init__(self,checkpoint=None):
         super().__init__()
