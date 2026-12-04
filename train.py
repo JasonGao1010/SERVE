@@ -4931,7 +4931,7 @@ class ReferenceVerifier(nn.Module):
     def pooling_weights(self,z,keys,logits):
         return logits.softmax(1)
 
-    def forward(self,x,ids):
+    def relations(self,x,ids):
         z = (x-self.mean)/self.scale
         q = self.query(masked_reference_context(z,self.mode))
         # In the blind fit each rank receives a fixed descriptor for every query.
@@ -4943,6 +4943,10 @@ class ReferenceVerifier(nn.Module):
         pair = self.match(torch.cat((query*keys,keys-query,distance),dim=-1))
         support = pair[:,:,0]
         attention = self.pooling_weights(z,keys,pair[:,:,1])
+        return q,support,attention
+
+    def forward(self,x,ids):
+        q,support,attention=self.relations(x,ids)
         return self.readout(torch.cat((q,(attention*support).sum(1,keepdim=True),
                                        support.mean(1,keepdim=True)),1)).flatten()
 
@@ -5696,6 +5700,72 @@ def load_reference_model(path,scales,checkpoint):
     return model.eval()
 
 
+@torch.inference_mode()
+def check_template_models(anchor,normal,cache,destination,paths):
+    """Check shortlist weights on normal scans and deployed point scores against rich-cache replay."""
+    import resource,time
+    if destination.exists():
+        raise FileExistsError(destination)
+    torch.set_num_threads(p.THREADS)
+    torch.backends.cuda.matmul.allow_tf32=False
+    held=[]
+    for i in range(9,350,10):
+        with np.load(normal/f'fit-{i:04}.npz') as sh,checked_reference(cache,'fit',i,sh) as rich:
+            held.append((reference_inputs(rich),rich['ids']))
+    h,k=[torch.as_tensor(np.concatenate(v),device='cuda') for v in zip(*held)]
+    k=k.long()
+    dataset=p.Scans(p.screen_population())
+    report={}
+    for path in paths:
+        core,cfg=restore_reference(path)
+        parent=path.parent/cfg['parent'] if cfg['mode']=='template' else path
+        base,base_cfg=restore_reference(parent)
+        if base_cfg['mode']=='template':
+            base,_=restore_reference(parent.parent/base_cfg['parent'])
+        weights,reference=[],[]
+        for a,b in zip(h.split(4096),k.split(4096)):
+            weights.append(core.verifier.relations(a,b)[2])
+            reference.append(base.verifier.relations(a,b)[2])
+        w=torch.cat(weights)
+        prior=torch.cat(reference)
+        mass=torch.bincount(k.flatten(),weights=w.flatten(),minlength=512)/len(w)
+        record=dict(checkpoint=p.digest(path/'core.pt'),normal_queries=len(w),
+                    argmax_agreement=(w.argmax(1)==prior.argmax(1)).float().mean().item(),
+                    mean_weight_tv=(w-prior).abs().sum(1).mean().item()*.5,
+                    mean_entropy=(-torch.special.xlogy(w,w)).sum(1).mean().item(),
+                    effective_ids=(-torch.special.xlogy(mass,mass)).sum().exp().item(),
+                    frames=[])
+        model=load_reference_model(path,None,p.ROOT/'model.pt')
+        record['live_core_parameters']=sum(v.numel() for v in model.core.parameters())
+        record['live_core_buffers']=sum(v.numel() for v in model.core.buffers())
+        for i in (0,96,191):
+            raw=dataset[i]
+            sample=p.to_device(p.voxelize(raw['xyzi']),'cuda')
+            with np.load(anchor/f'{i:04}.npz') as sh,np.load(anchor/'support'/f'{i:04}.npz') as support,checked_reference(cache,'dev',i,sh) as rich:
+                x=torch.as_tensor(reference_inputs(rich),device='cuda')
+                ids=torch.as_tensor(rich['ids'].astype(np.int64),device='cuda')
+                e=torch.as_tensor(integration_observations(sh,evidence_scales())[:,:4].astype(np.float32),device='cuda')
+                local=torch.cat([core(a,b,c) for a,b,c in zip(x.split(4096),ids.split(4096),e.split(4096))])
+                replay=(sh['A']+sh['G']+spatial_median(local.double().cpu().numpy(),support['support'])).astype(np.float32)
+                if not np.array_equal(sh['slots'],raw['slots']):
+                    raise ValueError('Dev point order changed')
+                times=[]
+                for repeat in range(3):
+                    torch.cuda.synchronize()
+                    start=time.perf_counter()
+                    live=model.predict(sample)
+                    torch.cuda.synchronize()
+                    if repeat:
+                        times.append(time.perf_counter()-start)
+                    if not (np.array_equal(live['score'].cpu().numpy(),replay)
+                            and np.array_equal(live['semantic'].cpu().numpy(),sh['semantic'])):
+                        raise ValueError(f'Live template scores or native semantics differ on frame {i}')
+                record['frames'].append(dict(index=i,observed=len(replay),seconds=times))
+        report[path.name]=record
+    p.write_json(destination,dict(models=report,peak_cuda_bytes=torch.cuda.max_memory_allocated(),
+                                  peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
+
+
 def anchor_diagnostics(directory):
     """Evaluate fixed A/G controls and describe verifier overlap on the same official point identities."""
     labels = np.load(directory/'labels.npy', mmap_mode='r')
@@ -5799,6 +5869,10 @@ if __name__ == "__main__":
     for name in ("anchor","normal","cache","destination"):
         evaluation.add_argument(name,type=Path)
     evaluation.add_argument("fits",type=Path,nargs="+")
+    check = tasks.add_parser("template-check")
+    for name in ("anchor","normal","cache","destination"):
+        check.add_argument(name,type=Path)
+    check.add_argument("fits",type=Path,nargs="+")
     ref = tasks.add_parser("reference-fit")
     for name in ("normal","cache","destination"):
         ref.add_argument(name,type=Path)
@@ -5850,6 +5924,8 @@ if __name__ == "__main__":
             fit_cross_modal(args.normal,args.cache,args.destination,args.mode,args.steps,args.width,args.batch,args.seed)
         elif args.task == "reference-joint":
             fit_joint_reference(args.normal,args.cache,args.parent,args.destination,args.mode,args.steps,args.batch,args.seed,args.lr_scale)
+        elif args.task == "template-check":
+            check_template_models(args.anchor,args.normal,args.cache,args.destination,args.fits)
         elif args.task == "reference-evaluate":
             evaluate_references(args.anchor,args.normal,args.cache,args.destination,args.fits)
         elif args.task == "reference-fit":
