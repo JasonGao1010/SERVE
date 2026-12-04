@@ -104,3 +104,24 @@ python train.py verify-diagnostics assets/runs/anchor-192 assets/runs/unified as
 ```
 
 Use `python train.py predict SCAN OUTPUT --verification additive` for the retained performance parent or `--verification ec` for the shape-free contender. The default reproduces original SERVE. The paired E+C confirmation used `python train.py confirm-ec assets/runs/anchor-192 assets/runs/normal-192 assets/runs/ec`.
+
+## R4 interface experiments
+
+The [R4 report](docs/interface-learning.md) describes the native host interfaces, privileged normal transfer and paired controls. The SqueezeSeg interface reads the retained archive at `assets/runs/readiness/squeezeseg.tar.gz` directly. Supply the author source checkout alongside it using the commands below. Fitting writes only selected normal inputs. Development scoring streams live inputs.
+
+```bash
+git clone https://github.com/PRBonn/lidar-bonnetal.git assets/runs/lidar-bonnetal
+git -C assets/runs/lidar-bonnetal checkout 99b827f0228ff0e997473ac8e2cecbaa4af7d7c7
+runs=assets/runs
+python train.py interface-cache "$runs/r4-interface"
+for host in lite squeeze; do
+    python train.py interface-fit "$runs/r4-interface" "$runs/my-fits" "$host" joint fixed blind unguided appearance geometry transfer
+    python train.py interface-fit "$runs/r4-interface" "$runs/my-fits" "$host" joint --seed 207
+done
+python train.py interface-fit "$runs/r4-interface" "$runs/my-fits" lite replace-a replace-g
+python train.py interface-fit "$runs/r4-interface" "$runs/my-fits" lite legacy
+for host in lite squeeze; do
+    python train.py interface-evaluate "$runs/my-$host-eval" "$runs"/my-fits/"$host"-*
+done
+python train.py predict SCAN OUTPUT --interface-core "$runs/my-fits/squeeze-joint-206"
+```
