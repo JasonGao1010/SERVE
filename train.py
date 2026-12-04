@@ -4888,6 +4888,115 @@ def reference_cache(anchor, normal, destination):
                 print(role,i,'seconds',round(time.monotonic()-start,1),'bytes',path.stat().st_size,flush=True)
 
 
+class ReferenceVerifier(nn.Module):
+    """A contextual query scores four separate normal references in their frozen metric."""
+    def __init__(self,bank,mean,scale,width,mode):
+        super().__init__()
+        self.mode = mode
+        self.register_buffer('bank',bank)
+        self.register_buffer('mean',mean)
+        self.register_buffer('scale',scale)
+        self.query = nn.Sequential(nn.Linear(len(mean)-4,width),nn.SiLU(),nn.Linear(width,width))
+        self.key = nn.Sequential(nn.Linear(bank.shape[1],width),nn.SiLU(),nn.Linear(width,width))
+        self.distance = nn.Linear(1,width)
+        self.match = nn.Sequential(nn.Linear(3*width,width),nn.SiLU(),nn.Linear(width,2))
+        self.readout = nn.Sequential(nn.Linear(width+2,width),nn.SiLU(),nn.Linear(width,1))
+
+    def forward(self,x,ids):
+        z = (x-self.mean)/self.scale
+        context = z[:,:-4]
+        if self.mode=='semantic':
+            context = context.clone()
+            context[:,-9:-1] = 0
+        q = self.query(context)
+        # In the blind fit each rank receives a fixed descriptor for every query.
+        if self.mode=='blind':
+            ids = torch.arange(ids.shape[1],device=ids.device).expand_as(ids)
+        keys = self.key(self.bank)[ids]
+        distance = self.distance(z[:,-4:,None])
+        query = q[:,None,:].expand_as(keys)
+        pair = self.match(torch.cat((query*keys,keys-query,distance),dim=-1))
+        support = pair[:,:,0]
+        attention = pair[:,:,1].softmax(1)
+        return self.readout(torch.cat((q,(attention*support).sum(1,keepdim=True),
+                                       support.mean(1,keepdim=True)),1)).flatten()
+
+
+def reference_inputs(sh):
+    return np.column_stack((sh['context'],sh['physical'],np.log1p(sh['ranges']),np.log1p(sh['distances']))).astype(np.float32)
+
+
+def checked_reference(cache,role,i,sh):
+    path = cache/f'{role}-{i:04}.npz'
+    rich = np.load(path)
+    if (rich['source'].item()!=p.producer_source() or rich['checkpoint'].item()!=sh['checkpoint'].item()
+            or rich['scan'].item()!=sh['scan_sha256'].item() or not np.array_equal(rich['slots'],sh['slots'])):
+        rich.close()
+        raise ValueError(f'Rich observations do not align with {role} scan {i}')
+    return rich
+
+
+def fit_reference(normal,cache,destination,mode,steps,width,batch,seed):
+    import time,subprocess
+    start = time.perf_counter()
+    if destination.exists():
+        raise FileExistsError(destination)
+    p.seed_all(seed)
+    torch.set_num_threads(p.THREADS)
+    torch.backends.cuda.matmul.allow_tf32=False
+    train,hold = [],[]
+    producer = None
+    for i in range(350):
+        with np.load(normal/f'fit-{i:04}.npz') as sh,checked_reference(cache,'fit',i,sh) as rich:
+            if producer is not None and producer!=rich['producer'].item():
+                raise ValueError('Mixed observation producers')
+            producer = rich['producer'].item()
+            data = reference_inputs(rich)
+            (hold if i%10==9 else train).append((data,rich['ids'],sh['reference_surprise']))
+    def tensors(rows):
+        x,ids,y = [torch.from_numpy(np.concatenate(a)).cuda() for a in zip(*rows)]
+        return x,ids.long(),y
+    x,j,y = tensors(train)
+    h,k,t = tensors(hold)
+    del train,hold
+    bank = torch.load(p.ROOT/'model.pt',map_location='cpu',weights_only=True)['joint_memory.bank'].float().cuda()
+    model = ReferenceVerifier(bank,x.mean(0),x.std(0).clamp_min(1e-5),width,mode).cuda()
+    opt = torch.optim.AdamW(model.parameters(),lr=.001,weight_decay=.0001)
+    generator = torch.Generator(device='cuda').manual_seed(seed)
+    trace=[]
+    def diagnostics(step):
+        with torch.no_grad():
+            pred = torch.cat([model(a,b) for a,b in zip(h.split(4096),k.split(4096))])
+            latent = model.query(((h[:4096]-model.mean)/model.scale)[:,:-4])
+            spectrum = torch.linalg.svdvals(latent-latent.mean(0)).square()
+            probs = spectrum/spectrum.sum().clamp_min(1e-12)
+            trace.append(dict(step=step,probe_mse=F.mse_loss(pred,t).item(),probe_std=pred.std().item(),
+                              effective_rank=torch.special.entr(probs).sum().exp().item()))
+    diagnostics(0)
+    torch.cuda.synchronize()
+    before = time.perf_counter()
+    for step in range(1,steps+1):
+        idx = torch.randint(len(y),(batch,),generator=generator,device='cuda')
+        loss = F.mse_loss(model(x[idx],j[idx]),y[idx])
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        if step in (1,steps//4,steps//2,steps):
+            diagnostics(step)
+            trace[-1].update(train_loss=float(loss.detach()),key_grad=model.key[0].weight.grad.norm().item())
+            print(mode,trace[-1],flush=True)
+    torch.cuda.synchronize()
+    if not math.isfinite(trace[-1]['probe_mse']):
+        raise ValueError('Nonfinite reference fit')
+    destination.mkdir(parents=True,exist_ok=False)
+    torch.save(dict(state=model.state_dict(),mode=mode,width=width,producer=producer),destination/'core.pt')
+    p.write_json(destination/'fit.json',dict(revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
+        seed=seed,mode=mode,steps=steps,batch=batch,width=width,train=len(x),probe=len(h),samples=batch*steps,
+        passes=batch*steps/len(x),parameters=sum(v.numel() for v in model.parameters()),trace=trace,
+        prepare_seconds=before-start,train_seconds=time.perf_counter()-before,producer=producer,
+        peak_device_bytes=torch.cuda.max_memory_allocated()))
+
+
 def anchor_diagnostics(directory):
     """Evaluate fixed A/G controls and describe verifier overlap on the same official point identities."""
     labels = np.load(directory/'labels.npy', mmap_mode='r')
@@ -4969,6 +5078,14 @@ if __name__ == "__main__":
     assignment = tasks.add_parser("assignment")
     for name in ("anchor","normal","destination"):
         assignment.add_argument(name,type=Path)
+    ref = tasks.add_parser("reference-fit")
+    for name in ("normal","cache","destination"):
+        ref.add_argument(name,type=Path)
+    ref.add_argument("--mode",choices=("genuine","blind","semantic"),required=True)
+    ref.add_argument("--steps",type=int,default=32768)
+    ref.add_argument("--batch",type=int,default=1024)
+    ref.add_argument("--width",type=int,default=64)
+    ref.add_argument("--seed",type=int,default=206)
     cache = tasks.add_parser("reference-cache")
     for name in ("anchor","normal","destination"):
         cache.add_argument(name,type=Path)
@@ -5008,6 +5125,8 @@ if __name__ == "__main__":
             assignment_campaign(args.anchor,args.normal,args.destination)
         elif args.task == "confirm-ec":
             confirm_ec(args.anchor,args.normal,args.destination)
+        elif args.task == "reference-fit":
+            fit_reference(args.normal,args.cache,args.destination,args.mode,args.steps,args.width,args.batch,args.seed)
         elif args.task == "reference-cache":
             reference_cache(args.anchor,args.normal,args.destination)
         elif args.task == "r1":
