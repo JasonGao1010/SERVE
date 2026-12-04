@@ -21,3 +21,22 @@ All initial fits use AdamW at 0.001 with 2,048 updates of 512 labeled queries sa
 The second core anchors each template to a normal class mean and dispersion in native semantic coordinates and six near-shell geometry measurements. Shared attention updates both observation and template tokens. Outer-shell geometry conditions semantic location; outer-shell geometry and center semantics condition the near-shell physical location. Neither predictor receives its own target. This factorization admits statistical dependence between near and far samples and between frozen semantic features and geometry. Equal per-modality mean Student-t negative log likelihoods preserve separately measurable residuals. The normal-fitted initial class distributions, a likelihood-only fit and the combined classification and likelihood fits test the source of any change in detection.
 
 The selected near-shell target contains horizontal extent, signed vertical displacement and remission, summarized by their mean and standard deviation. The density is defined on these measured coordinates. It does not model the probability of an entire raw point set. Both families initially use one template per observed class, which can underrepresent multimodal classes.
+
+## Completed adapted-host comparison
+
+| Readout | AP (%) | AUROC (%) | FPR95 (%) | Hits at 1,889 alarms |
+|---|---:|---:|---:|---:|
+| joint-206 | 5.922 | 94.643 | 25.006 | 560 |
+| appearance-206 | 6.955 | 95.253 | 20.201 | 757 |
+| geometry-206 | 0.168 | 81.157 | 55.181 | 0 |
+| unguided-206 | 4.359 | 94.677 | 25.082 | 359 |
+| relative-fit-206 | 18.580 | 97.159 | 18.462 | 1331 |
+| joint-207 | 3.671 | 94.281 | 24.267 | 352 |
+| relative | 2.663 | 92.150 | 29.354 | 306 |
+| misaligned | 0.373 | 78.974 | 76.744 | 0 |
+| donor | 5.580 | 94.518 | 25.584 | 548 |
+| independent | 4.223 | 95.531 | 20.710 | 431 |
+
+The relative-only training objective increased AP by 12.66 points over the joint compact fit (paired 95% sequence interval 6.44 to 17.89), with the same absolute readout. The contrast compares two objectives on one seed. Training with template guidance improved AP by 1.56 points over unguided (0.22 to 3.65). Appearance alone outscored joint. Within-identity donor geometry changed AP by 0.34 points (−0.04 to 1.07). Correct pairing matters under disruption, but these results do not establish improved complementary detection over appearance. The first evaluation file reused the names joint-206 and joint-207 for archived R4 AP contrasts. Those two delta/interval fields compare against R4; their hit exchanges refer to the new angular fits. All point metrics and other contrasts are unaffected. Later evaluators use qualified historical names.
+
+The public-host strategy superseded this campaign. Completed conditional normal fits and the initialized control remain local. They received no detection evaluation. No adapted-host candidate replaced R3.
