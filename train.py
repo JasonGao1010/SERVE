@@ -5535,6 +5535,8 @@ def evaluate_references(anchor,normal,cache,destination,paths,donor_pairs=()):
         core,_=restore_reference(path)
         if isinstance(core,JointVerifier):
             scales=evidence_scales()
+            if donor_pairs and isinstance(core.verifier,TemplateVerifier):
+                core.verifier.materialize_keys()
         name = path.name.removeprefix('r2-')
         if name in cores:
             raise ValueError('Duplicate candidate name')
@@ -5559,7 +5561,12 @@ def evaluate_references(anchor,normal,cache,destination,paths,donor_pairs=()):
     else:
         control_paths.extend([('r1joint','r1-hinge'),('r1transfer','r1-transfer')])
     controls={name:load_evidence_core(p.ROOT/'assets/runs'/path/'core.pt') for name,path in control_paths}
-    def predict(role,i,sh):
+    has_joint=any(isinstance(core,JointVerifier) for core in cores.values())
+    def read_evidence(sh):
+        return torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
+    def predict(role,i,sh,e=None):
+        if has_joint and e is None:
+            e=read_evidence(sh)
         with checked_reference(cache,role,i,sh) as rich:
             if any(f['producer']!=rich['producer'].item() for f in fits.values()):
                 raise ValueError('Rich observation producer changed since fitting')
@@ -5583,7 +5590,6 @@ def evaluate_references(anchor,normal,cache,destination,paths,donor_pairs=()):
                     outputs[intervention]=torch.cat(values).cpu().numpy()
                 continue
             if isinstance(core,JointVerifier):
-                e=torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
                 raw_c=torch.cat([core.verifier(a,b) for a,b in zip(x.split(4096),j.split(4096))])
                 outputs[name]=torch.cat([core.integrate(a,b) for a,b in zip(raw_c.split(4096),e.split(4096))]).cpu().numpy()
                 if name in recipients:
@@ -5640,13 +5646,14 @@ def evaluate_references(anchor,normal,cache,destination,paths,donor_pairs=()):
     np.savez(destination/'scales.npz',**{name:np.stack(v) for name,v in maps.items()})
     recipient_labels={label_for(n,'recipient') for n in recipients}
     def contributions(role,i,raw,sh):
+        e=read_evidence(sh) if has_joint else None
         if role=='calibration':
             path=destination/f'cal-{i}.npz'
             with np.load(path) as saved:
                 outputs=dict(saved)
             path.unlink()
         else:
-            outputs=predict(role,i,sh)
+            outputs=predict(role,i,sh,e)
         base=sh['E'].astype(np.float64)
         local={}
         for name,raw_score in outputs.items():
@@ -5657,7 +5664,6 @@ def evaluate_references(anchor,normal,cache,destination,paths,donor_pairs=()):
                 # the recipient's D, E and their readout branches untouched.
                 table,levels=maps[name]
                 v=levels[(table.searchsorted(raw_score,side='right')-1).clip(min=0)]
-                e=torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
                 z=torch.as_tensor(v,device='cuda')
                 local[name]=torch.cat([cores[donor_owner[name]].integrate(a,b) for a,b in zip(z.split(4096),e.split(4096))]).cpu().numpy().astype(np.float64)
                 continue
