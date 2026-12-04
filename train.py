@@ -4480,6 +4480,10 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
             near,dist=other_neighbors(raw['xyzi'][:,:3],8)
             raw['spacing']=dist[:,7]
             full=evaluate(sh,sp['support'],'dev',i,raw)
+            for name,mask in raw.get('interface_masks',{}).items():
+                if name not in masks:
+                    masks[name]=np.empty(len(labels),bool)
+                masks[name][sl]=mask[rows]
             for k,x in full.items():
                 scores[k][sl]=x[rows]
             cls=sh['semantic']
@@ -6301,7 +6305,7 @@ def evaluate_interface(paths,destination):
     parents={f'r3-{seed}':restore_reference(R4_RUNS/f'r3-matching-{seed}')[0].eval() for seed in (206,207)}
     scales=evidence_scales()
     cal=p.stu_normal_split()[1].records
-    names=(*cores,'independent','msp','energy','distance','donor','context_donor',*parents)
+    names=(*cores,'independent','msp','energy','distance','max_compatibility','donor','context_donor',*parents)
     times=[]
     coverage={}
     def predict(role,i,raw,sh):
@@ -6326,9 +6330,14 @@ def evaluate_interface(paths,destination):
         if squeeze:
             pixels=np.unique(host.scan.proj_y.astype(np.int64)*2048+host.scan.proj_x)
             elev=np.rad2deg(np.arcsin(xyzi[:,2]/np.linalg.norm(xyzi[:,:3],axis=1)))
+            if role=='dev':
+                idx=host.scan.proj_idx[host.scan.proj_y,host.scan.proj_x]
+                raw['interface_masks']=dict(clipped=(elev>3)|(elev< -25),occluded=idx!=np.arange(len(a)))
             c=coverage.setdefault(role,dict(returns=0,pixels=0,clipped=0,ignore=0))
             for k,v in zip(c,(len(a),len(pixels),((elev>3)|(elev< -25)).sum(),(cls==0).sum().item())):
                 c[k]+=int(v)
+        if role=='dev':
+            raw.setdefault('interface_masks',{})['host_confident']=(logit.softmax(1).amax(1)>=.9).cpu().numpy()
         outputs=dict(msp=1-logit.softmax(1).amax(1),energy=-logit.logsumexp(1))
         bands=ConditionalReferences.range_band(g[:,0,-1]*50)
         perm=paired_context_permutation(torch.zeros_like(cls),cls,bands)
@@ -6342,6 +6351,8 @@ def evaluate_interface(paths,destination):
                 outputs['context_donor']=interface_scores(core,a,g[perm])[0]
                 z=(a-core.mean)/core.scale
                 outputs['distance']=torch.cat([torch.cdist(b,core.centers).amin(1) for b in z.split(4096)])
+                outputs['max_compatibility']=torch.cat([-core(a[ix],g[ix])[1].amax(1)
+                    for ix in torch.arange(len(a),device='cuda').split(4096)])
         outputs['independent']=(outputs['appearance-206']+outputs['geometry-206'])*.5
         e=torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
         for name,parent in parents.items():
