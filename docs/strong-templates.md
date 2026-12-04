@@ -21,3 +21,22 @@ The relational variant lets center semantic and physical queries participate dir
 The broader raw neighborhoods and a separate physical adapter use the receptive-field motivation of PTv3 and the spatial feature exchange motivation of ViT-Adapter. Mask2Former's restricted query attention motivates limiting the tokens participating in interaction. This implementation does not use serialized PTv3 attention, ViT intermediate injections or image mask supervision. [PTv3](https://arxiv.org/html/2312.10035v2), [ViT-Adapter](https://arxiv.org/html/2205.08534), [Mask2Former](https://arxiv.org/html/2112.01527).
 
 PatchCore provides a reason to preserve observed normal feature coverage in the score. Its minimax coreset differs from the classwise trained modes here. UniAD analyzes self-copying through neighboring features, and Dinomaly studies reconstruction in pretrained representations. These motivate testing explicit target exclusion and direct detection measurements. M3DM's finding that feature fusion can lose single-modality information motivates retaining and evaluating the original modality residuals. Industrial defect results in these works do not establish outdoor category-outlier performance. [PatchCore](https://arxiv.org/html/2106.08265), [UniAD](https://arxiv.org/html/2206.03687), [Dinomaly](https://arxiv.org/html/2405.14325), [M3DM](https://arxiv.org/html/2303.00601).
+
+## First controlled comparison
+
+The four fits used 4,096 updates of 512 labeled returns each, equivalent to 1.67 passes over the sampled eligible training points. On the independent 8,711-return labeled normal probe, joint, unguided, appearance and geometry obtained 97.74%, 97.60%, 97.23% and 88.73% known-class accuracy, respectively. The omitted modality had zero input sensitivity in each marginal fit. Normal recognition was learnable through either input.
+
+| Full Dev-192 readout | AP (%) | Hits at 1,889 false alarms |
+|---|---:|---:|
+| Joint bounded correction | 0.936 | 2 |
+| Unguided joint correction | 0.915 | 2 |
+| Independent fits, averaged | 0.868 | 0 |
+| Appearance fit | 11.276 | 919 |
+| Geometry fit | 0.066 | 0 |
+| Joint fit, relative confidence | 6.393 | 517 |
+| Joint fit, observed distances without correction | 0.888 | 2 |
+| Joint fit, observed semantic distance only | 11.648 | 937 |
+
+Genuine identity pairing beat a cyclic class shift by 0.445 AP (paired sequence bootstrap 95% interval 0.189 to 0.823). However, exchanging complete physical patches within the predicted class improved AP by 0.338 (0.125 to 0.660). The template-guided advantage over unguided was 0.022 (−0.005 to 0.058). At the strict ceiling the joint model lost 917 of the appearance detections and gained none. These results isolate unconditional physical distance as a poor contribution to ranking in this configuration. They also justify testing geometric *identity information* separately from geometric rarity.
+
+The subsequent relational fits double exposure to 8,192 updates. They compare the center-query metric with and without template tokens, and a neighboring-context mode prior against uniform and shifted priors at identical weights. An additional bounded-correction fit at 8,192 updates controls for duration. A further stage uses a trained relational model to enroll paired normal modes in learned semantic coordinates. It estimates pooled within-class covariance with 10% isotropic shrinkage and retains the original amplitude of the native decoded features through a separate distance. The physical embedding supplies a distribution over paired mode identities. This tests whether geometry can guide the explanation without requiring every rare physical observation to be anomalous. The enrollment, thresholds and training loss use only normal data.

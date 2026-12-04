@@ -7257,7 +7257,7 @@ class RelationalTemplates(StrongTemplates):
         values,ids = distances.min(1)
         return (values-self.tail_location[ids])/self.tail_scale[ids]
 
-    def energies(self,a,g,disrupt=False,details=False):
+    def energies(self,a,g,disrupt=False,details=False,embeddings=False):
         va,vg,ctx,outer = self.observations(a,g)
         za,zg = (va-self.mean_a)@self.zca_a,(vg-self.mean_g)@self.zca_g
         da,dg = self.distance(za,self.keys_a),self.distance(zg,self.keys_g)
@@ -7272,10 +7272,14 @@ class RelationalTemplates(StrongTemplates):
             tokens = torch.cat((tokens,keys[shortlist]),1)
         for block in self.blocks:
             tokens = block(tokens)
+        ha = F.normalize(self.read_a(qa+tokens[:,0]),dim=-1)
+        hg = F.normalize(self.read_g(qg+tokens[:,1]),dim=-1)
+        if embeddings:
+            return ha,hg,da,dg
         ka = F.normalize(self.center_a(self.keys_a)+keys,dim=-1)
         kg = F.normalize(self.center_g(self.keys_g)+keys,dim=-1)
-        angle_a = 1-F.normalize(self.read_a(qa+tokens[:,0]),dim=-1)@ka.T
-        angle_g = 1-F.normalize(self.read_g(qg+tokens[:,1]),dim=-1)@kg.T
+        angle_a = 1-ha@ka.T
+        angle_g = 1-hg@kg.T
         weight = F.softplus(self.anchor_weight)+.01
         ea,eg = angle_a+weight[0]*ra,angle_g+weight[1]*rg
         cost = (ea+(eg.roll(self.components,1) if disrupt else eg))*.5
@@ -7296,6 +7300,73 @@ class RelationalTemplates(StrongTemplates):
         outputs = (result,ea,eg,da,dg)
         return (*outputs,extra) if details else outputs
 
+class LatentSupport(RelationalTemplates):
+    """Absolute semantic support in learned coordinates with a physical identity prior."""
+    def __init__(self,inputs,classes,mode,native_width):
+        super().__init__(inputs,classes,mode,native_width)
+        for suffix in ('a','g'):
+            self.register_buffer('latent_mean_'+suffix,torch.zeros(128))
+            self.register_buffer('latent_zca_'+suffix,torch.eye(128))
+            setattr(self,'latent_keys_'+suffix,nn.Parameter(torch.zeros(classes*self.components,128)))
+        self.latent_native_keys = nn.Parameter(torch.zeros(classes*self.components,native_width))
+        self.register_buffer('latent_radius',torch.ones(3))
+
+    @torch.no_grad()
+    def initialize_latent(self,a,g,y,classes):
+        ids = torch.cat((torch.where(y>=0)[0][::8],torch.stack([torch.where(y==c)[0][0] for c in classes]))).unique()
+        chunks = [super(LatentSupport,self).energies(a[ix],g[ix],embeddings=True)[:2] for ix in ids.split(512)]
+        label = y[ids]
+        coordinates = []
+        for suffix,chunk in zip(('a','g'),zip(*chunks)):
+            values = torch.cat(chunk)
+            mean = values.mean(0)
+            residual = values.double()
+            for c in classes:
+                group = label==c
+                residual[group] -= residual[group].mean(0)
+            eig,vec = torch.linalg.eigh(residual.T@residual/len(values))
+            metric = ((vec*(.9*eig+.1*eig.mean()).clamp_min(1e-8).rsqrt())@vec.T).float()
+            getattr(self,'latent_mean_'+suffix).copy_(mean)
+            getattr(self,'latent_zca_'+suffix).copy_(metric)
+            coordinates.append((values-mean)@metric)
+        # Standardized native amplitudes retain the information lost in unit query vectors.
+        native = (a[ids,:self.native]-self.center[:self.native])/self.scale[:self.native]
+        radii = [[],[],[]]
+        for j,c in enumerate(classes):
+            va,vg = [v[label==c] for v in coordinates]
+            sel = torch.linspace(0,len(va)-1,self.components,device=a.device).long()
+            centers = va[sel]
+            for _ in range(12):
+                assignment = torch.cdist(va,centers).argmin(1)
+                centers = torch.stack([va[assignment==k].mean(0) if (assignment==k).any() else v for k,v in enumerate(centers)])
+            sl = slice(j*self.components,(j+1)*self.components)
+            self.latent_keys_a[sl].copy_(centers)
+            self.latent_keys_g[sl].copy_(torch.stack([vg[assignment==k].mean(0) if (assignment==k).any() else vg[sel[k]] for k in range(self.components)]))
+            obs = native[label==c]
+            self.latent_native_keys[sl].copy_(torch.stack([obs[assignment==k].mean(0) if (assignment==k).any() else obs[sel[k]] for k in range(self.components)]))
+            for k,(v,keys) in enumerate(((va,self.latent_keys_a),(vg,self.latent_keys_g),(obs,self.latent_native_keys))):
+                radii[k].append(self.distance(v,keys[sl]).amin(1))
+        self.latent_radius.copy_(torch.stack([torch.cat(v).quantile(.9) for v in radii]).clamp_min(1e-5))
+
+    def energies(self,a,g,disrupt=False,details=False):
+        ha,hg,da,dg = super().energies(a,g,embeddings=True)
+        va = (ha-self.latent_mean_a)@self.latent_zca_a
+        vg = (hg-self.latent_mean_g)@self.latent_zca_g
+        ra = torch.log1p(self.distance(va,self.latent_keys_a)/self.latent_radius[0])
+        rg = torch.log1p(self.distance(vg,self.latent_keys_g)/self.latent_radius[1])
+        native = (a[:,:self.native]-self.center[:self.native])/self.scale[:self.native]
+        rn = torch.log1p(self.distance(native,self.latent_native_keys)/self.latent_radius[2])
+        ea = (ra+rn)*.5
+        eg = -(-8*rg).log_softmax(1)/8
+        cost = (ea+(eg.roll(self.components,1) if disrupt else eg))*.5
+        result = cost.reshape(len(a),self.classes,self.components).amin(2)
+        outputs = result,ea,eg,da,dg
+        if details:
+            return (*outputs,{'latent-semantic':ea.amin(1),'symmetric-latent':((ea+rg)*.5).amin(1),
+                              'native-amplitude':rn.amin(1),'without-native':((ra+eg)*.5).amin(1)})
+        return outputs
+
+
 def strong_observed_inputs(obs,rows):
     # The native logits and their measured neighborhood means share the stable sensor interface.
     from dataclasses import replace
@@ -7308,6 +7379,8 @@ def strong_observed_inputs(obs,rows):
 
 
 def make_forward(inputs,classes,mode,native_width=None):
+    if mode=='strong-latent':
+        return LatentSupport(inputs,classes,mode,native_width)
     if mode.startswith('strong-relation'):
         return RelationalTemplates(inputs,classes,mode,native_width)
     if mode.startswith('strong-'):
@@ -7378,10 +7451,18 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
     model.scale.copy_(a.std(0).clamp_min(1e-5))
     if parent is not None:
         saved = torch.load(parent/'core.pt',map_location='cpu',weights_only=True)
-        if (saved['mode']!=mode or saved['host']!=host_id or saved['inputs']!=a.shape[1]
+        enroll = mode=='strong-latent' and saved['mode']=='strong-relation'
+        if ((saved['mode']!=mode and not enroll) or saved['host']!=host_id or saved['inputs']!=a.shape[1]
                 or not torch.equal(classes.cpu(),saved['classes'])):
             raise ValueError('Parent model, vocabulary or host differs')
-        model.load_state_dict(saved['state'],strict=True)
+        missing,unexpected = model.load_state_dict(saved['state'],strict=not enroll)
+        if enroll:
+            if unexpected or set(missing)!={k for k in model.state_dict() if k.startswith('latent_')}:
+                raise ValueError('Incomplete relational parent')
+            model.eval().initialize_latent(a,g,y,classes)
+            model.train()
+    elif mode=='strong-latent':
+        raise ValueError('Latent support requires a normal-trained relational initialization')
     elif hasattr(model,"initialize"):
         model.initialize(a,g,y,classes)
     lr = learning_rate if learning_rate is not None else (.0003 if strong else .001)
@@ -7491,6 +7572,8 @@ def evaluate_forward(paths,destination):
     names = [*models,'relative','misaligned','donor']
     if isinstance(models[primary],RelationalTemplates):
         names += ['class-scaled']
+    if models[primary].mode=='strong-latent':
+        names += ['latent-semantic','symmetric-latent','native-amplitude','without-native']
     if models[primary].mode=='strong-relation-prior':
         names += ['uniform-prior','shifted-prior']
     if strong:
@@ -7539,7 +7622,7 @@ def evaluate_forward(paths,destination):
             chunks = []
             prior_chunks = []
             for ix in torch.arange(len(a),device=a.device).split(2048):
-                if core.mode=='strong-relation-prior':
+                if core.mode in ('strong-relation-prior','strong-latent'):
                     d,ea,eg,da,dg,terms = core.energies(a[ix],g[ix],details=True)
                     prior_chunks.append(terms)
                 else:
@@ -7894,7 +7977,7 @@ if __name__ == "__main__":
     forward_fit = tasks.add_parser("forward-fit")
     forward_fit.add_argument("cache",type=Path)
     forward_fit.add_argument("destination",type=Path)
-    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional","public-wide","public-modes-wide","strong-joint","strong-unguided","strong-appearance","strong-geometry","strong-relation","strong-relation-blind","strong-relation-prior"))
+    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional","public-wide","public-modes-wide","strong-joint","strong-unguided","strong-appearance","strong-geometry","strong-relation","strong-relation-blind","strong-relation-prior","strong-latent"))
     forward_fit.add_argument("--steps",type=int,default=2048)
     forward_fit.add_argument("--context",type=Path)
     forward_fit.add_argument("--parent",type=Path)
