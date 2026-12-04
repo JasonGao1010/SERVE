@@ -7220,6 +7220,41 @@ class StrongTemplates(nn.Module):
         return self.energies(a,g,disrupt)[0]
 
 
+
+class RelationalTemplates(StrongTemplates):
+    """Learn class-discriminative residual coordinates while retaining measured support."""
+    def __init__(self,inputs,classes,mode,native_width):
+        super().__init__(inputs,classes,mode,native_width)
+        self.center_a = network(self.adim,256,128)
+        self.center_g = network(15,256,128)
+        self.read_a = nn.LayerNorm(128)
+        self.read_g = nn.LayerNorm(128)
+        # Softplus keeps a positive contribution from each observed-coordinate radius.
+        self.anchor_weight = nn.Parameter(torch.full((2,),-3.))
+
+    def energies(self,a,g,disrupt=False):
+        va,vg,ctx,outer = self.observations(a,g)
+        za,zg = (va-self.mean_a)@self.zca_a,(vg-self.mean_g)@self.zca_g
+        da,dg = self.distance(za,self.keys_a),self.distance(zg,self.keys_g)
+        ra,rg = torch.log1p(da/self.radius[0]),torch.log1p(dg/self.radius[1])
+        shortlist = (ra+rg).topk(3,largest=False).indices
+        keys = self.template(torch.cat((self.keys_a,self.keys_g),1))
+        local = self.point(outer).reshape(len(a),2,8,-1).amax(2)
+        qa,qg = self.center_a(za),self.center_g(zg)
+        tokens = torch.cat((qa[:,None],qg[:,None],self.context_a(ctx),local),1)
+        if self.mode!='strong-relation-blind':
+            tokens = torch.cat((tokens,keys[shortlist]),1)
+        for block in self.blocks:
+            tokens = block(tokens)
+        ka = F.normalize(self.center_a(self.keys_a)+keys,dim=-1)
+        kg = F.normalize(self.center_g(self.keys_g)+keys,dim=-1)
+        angle_a = 1-F.normalize(self.read_a(qa+tokens[:,0]),dim=-1)@ka.T
+        angle_g = 1-F.normalize(self.read_g(qg+tokens[:,1]),dim=-1)@kg.T
+        weight = F.softplus(self.anchor_weight)+.01
+        ea,eg = angle_a+weight[0]*ra,angle_g+weight[1]*rg
+        cost = (ea+(eg.roll(self.components,1) if disrupt else eg))*.5
+        return cost.reshape(len(a),self.classes,self.components).amin(-1),ea,eg,da,dg
+
 def strong_observed_inputs(obs,rows):
     # The native logits and their measured neighborhood means share the stable sensor interface.
     from dataclasses import replace
@@ -7232,6 +7267,8 @@ def strong_observed_inputs(obs,rows):
 
 
 def make_forward(inputs,classes,mode,native_width=None):
+    if mode.startswith('strong-relation'):
+        return RelationalTemplates(inputs,classes,mode,native_width)
     if mode.startswith('strong-'):
         return StrongTemplates(inputs,classes,mode,native_width)
     if mode.startswith('public-'):
@@ -7772,7 +7809,7 @@ if __name__ == "__main__":
     forward_fit = tasks.add_parser("forward-fit")
     forward_fit.add_argument("cache",type=Path)
     forward_fit.add_argument("destination",type=Path)
-    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional","public-wide","public-modes-wide","strong-joint","strong-unguided","strong-appearance","strong-geometry"))
+    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional","public-wide","public-modes-wide","strong-joint","strong-unguided","strong-appearance","strong-geometry","strong-relation","strong-relation-blind"))
     forward_fit.add_argument("--steps",type=int,default=2048)
     forward_fit.add_argument("--context",type=Path)
     forward_fit.add_argument("--classification",type=float,default=1.)
