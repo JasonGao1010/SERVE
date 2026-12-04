@@ -2,7 +2,15 @@
 
 Can a jointly learned enhancement recover unfamiliar obstacles by interpreting complementary semantic appearance and physical geometry against learned normal templates? The practical target is detection at affordable false alarm rates with the deployed semantic output preserved. The frozen host includes its original semantic head. A new host may use lightweight adapters and normal-only adaptation. Architecture reuse requires the same learning principle, core and decision mechanism across structurally different hosts.
 
-## Active campaign · Forward template-guided learning
+## Active campaign · Autonomous public-host research
+
+Fix the author-released nuScenes LitePT-S at snapshot a8e76e92efbb2061639f5c683968bc5d248ee002. Its encoder and semantic head are immutable. Preserve original slot identities, variable-width native features, native logits and raw coordinates across the host boundary. Specify intensity, beam count, ring indices, vertical angles and field of view when available. The learner must work when optional metadata is missing. Single-sensor data can test conditioning within this acquisition but cannot identify transfer between beam counts.
+
+Start with a complete learned raw-point encoder, relative spatial encoding, shared interaction among appearance, physical and normal template tokens, per-template absolute compatibility and pointwise anomaly readout. Return the original native semantic output alongside it. The known training classes and the public host vocabulary have separate meanings. Public-host MSP and energy are matched controls; adapted SERVE/R3/R4 results are historical references. Establish single-view host parity and gradient/normal behavior before development measurements. A new host is outside this campaign.
+
+Budget three complete Dev-192 comparisons and at most 32,768 optimizer updates, one GPU job at a time. This allows an initial matched comparison, a distinct objective or information contrast, and a matched-seed confirmation. The preceding measured angular fits took about 20 seconds per 2,048 updates; a ten-readout fixed-development comparison took 181 seconds. Measure the public implementation independently. Use all eligible returns for every development decision, the fixed 315/35 fit/probe split, and separate sampled 201 calibration. Retain negative outcomes and point identities. Iterate autonomously within this allocation. Stop at the prespecified finite budget, a fundamental data obstacle, or a supported competitive architecture. Cross-host and cross-dataset validation follow only with sufficient evidence.
+
+## Historical adapted-host forward experiments
 
 Starting from fdba7e0, develop the appearance/template/geometry architecture directly. Sections below record the historical progressive program. Its R4 stopping point and rule-inclusion strategy do not govern forward development. Keep the LitePT host frozen. The enhancement accepts point-aligned native features of a supplied width and raw point neighborhoods. Its template identities, objective and deployment score must be learnable from normal observations without a legacy detector. Keep both R3 seeds as detection references and the R4 controls as evidence about teacher transfer.
 
