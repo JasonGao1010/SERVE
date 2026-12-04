@@ -6540,6 +6540,52 @@ def confirm_interface(fitted,destination):
     confirm_ec(R4_RUNS/'anchor-192',R4_RUNS/'normal-192',destination,score,meta,start,'interface',names)
 
 
+
+@torch.inference_mode()
+def interface_cost(fitted,destination):
+    """Compare actual warm inference from the same in-memory native observations."""
+    import time,resource
+    if destination.exists():
+        raise FileExistsError(destination)
+    data=p.Scans(p.screen_population())
+    parent=load_reference_model(R4_RUNS/'r3-matching-206',None,p.ROOT/'model.pt')
+    hosts={k:interface_host(k) for k in ('lite','squeeze')}
+    cores={f'{h}-{m}':load_interface(fitted/f'{h}-{m}-206')[0] for h in hosts for m in ('joint','unguided')}
+    timings=[]
+    for i in (0,96,191):
+        xyzi=data[i]['xyzi']
+        native=None
+        for repeat in range(3):
+            order=['r3',*cores]
+            if repeat%2:
+                order.reverse()
+            for name in order:
+                torch.cuda.synchronize()
+                t=time.perf_counter()
+                if name=='r3':
+                    sample=p.to_device(p.voxelize(xyzi),'cuda')
+                    output=parent.predict(sample)
+                    semantic=output['semantic']
+                    score=output['score']
+                else:
+                    host=name.split('-')[0]
+                    a,g,logits=live_interface_inputs(hosts[host],xyzi)
+                    semantic=logits.argmax(1)
+                    score=interface_scores(cores[name],a,g)[0]
+                torch.cuda.synchronize()
+                duration=time.perf_counter()-t
+                if not torch.isfinite(score).all():
+                    raise ValueError('Nonfinite live benchmark score')
+                if name=='r3':
+                    native=semantic
+                if name.startswith('lite') and not torch.equal(native,semantic):
+                    raise ValueError('Native LitePT classes changed during live timing')
+                if repeat:
+                    timings.append(dict(index=i,returns=len(xyzi),name=name,repeat=repeat,seconds=duration))
+    p.write_json(destination,dict(timings=timings,peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                 peak_cuda_bytes=torch.cuda.max_memory_allocated()))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     tasks = parser.add_subparsers(dest="task", required=True)
@@ -6655,10 +6701,15 @@ if __name__ == "__main__":
     paired=tasks.add_parser("interface-confirm")
     paired.add_argument("fitted",type=Path)
     paired.add_argument("destination",type=Path)
+    timing=tasks.add_parser("interface-cost")
+    timing.add_argument("fitted",type=Path)
+    timing.add_argument("destination",type=Path)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
         if args.task == "interface-cache":
             interface_cache(args.destination)
+        elif args.task == "interface-cost":
+            interface_cost(args.fitted,args.destination)
         elif args.task == "interface-confirm":
             confirm_interface(args.fitted,args.destination)
         elif args.task == "interface-evaluate":
