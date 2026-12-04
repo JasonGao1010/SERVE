@@ -24,6 +24,8 @@ To refit the conditional-reference and local-shape heads from the supplied inter
 
 ## Phase II on AR
 
+R4 is authorized from f7373ed. It compares point-aligned semantic features and an independent raw-neighborhood encoder on LitePT and SqueezeSeg under the fixed Dev-192 protocol.
+
 R1 completed the first Phase II campaign. It trained expressive, rule-inclusive readouts on frozen SERVE evidence with normal-only supervision. The retained marginal-threshold core recovered 51–65 additional unknown returns at 1,889 false alarms in two fits on Dev-192. R2 continued from 07e2a4c and completed 17 normal-only fits. Its retained joint four-reference verifier replaces C, omits L and retains E. It reached 49.7429% and 49.4744% AP in two fits. Their paired AP differences from additive remain uncertain. R3 reused the 574 rich evidence shards and both joint checkpoints. Its retained two-query fits reached 49.9835% and 49.8795% AP on Dev-192. The completed Stages 0–3 constitute Phase I. Their controls and reproduction commands follow. The R1–R6 roadmap and authorization boundary are in [program.md](program.md).
 
 The [R3 template-learning report](docs/template-learning.md) compares fixed and trainable keys, native and permuted descriptor initialization, joint versus isolated updates, and two-query matching. Each ledger row records the fit and evaluation commands. The following example reproduces the seed-206 normal matching comparison in fresh destinations. Use seed 207 and the parent `r2-joint-repeat` for the second fit, then seed 1207 for its continuations.
