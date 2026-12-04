@@ -26,6 +26,17 @@ To refit the conditional-reference and local-shape heads from the supplied inter
 
 R1 completed the first Phase II campaign. It trained expressive, rule-inclusive readouts on frozen SERVE evidence with normal-only supervision. The retained marginal-threshold core recovered 51–65 additional unknown returns at 1,889 false alarms in two fits on Dev-192. R2 is active from revision 07e2a4c. It tests whether semantic and physical observations support individual retrieved normal templates, starting with contextual verification. The completed Stages 0–3 constitute Phase I. Their controls and reproduction commands follow. The R1–R6 roadmap and authorization boundary are in [program.md](program.md).
 
+The [R2 reference-learning report](docs/reference-learning.md) explains the information interface, normal targets and matched controls. The commands below show the expressive four-reference transfer comparison. Reuse the observation cache and choose fresh destinations for new fits.
+
+```bash
+runs=assets/runs
+python train.py reference-cache "$runs/anchor-192" "$runs/normal-192" "$runs/r2-observations"
+for mode in genuine blind semantic; do
+    python train.py reference-fit "$runs/normal-192" "$runs/r2-observations" "$runs/r2-$mode" --mode "$mode" --steps 32768
+done
+python train.py reference-evaluate "$runs/anchor-192" "$runs/normal-192" "$runs/r2-observations" "$runs/r2-transfer-comparison" "$runs/r2-genuine" "$runs/r2-blind" "$runs/r2-semantic"
+```
+
 The [R1 learning report](docs/learning.md) documents the normal holdout, nonlinear objectives, matched controls, strict alarm budgets and costs. The following commands fit the retained marginal-threshold learner in a fresh directory and use the learned readout on a single XYZI scan. Activate the environment and set STU_ROOT first.
 
 ```bash
