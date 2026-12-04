@@ -6316,7 +6316,7 @@ class LiteHost(nn.Module):
     def __init__(self):
         super().__init__()
         path=p.ROOT/'model.pt'
-        if p.digest(path)!=p.paper_config()['model_sha256']:
+        if p.digest(path)!=p.adapted_host_digest():
             raise ValueError('Frozen LitePT weights changed')
         self.semantic=NormalHypothesis('semantic')
         state=torch.load(path,map_location='cpu',weights_only=True)
@@ -6616,7 +6616,7 @@ def forward_data(destination):
         raw = p.read_normal_record(record)
         rows = np.sort(np.random.default_rng([SEED, i]).choice(np.flatnonzero(raw['normal']), 4096, replace=False))
         identity = dict(scan=record['scan_sha256'], labels=record['label_sha256'],
-                        slots=raw['slots'][rows], producer=forward_source(), host=p.paper_config()['model_sha256'])
+                        slots=raw['slots'][rows], producer=forward_source(), host=p.adapted_host_digest())
         if path.exists():
             with np.load(path) as sh:
                 if any(not np.array_equal(sh[k], v) for k,v in identity.items()):
@@ -7073,7 +7073,7 @@ def strong_cache(destination):
         raw = p.read_normal_record(rec)
         rows = np.sort(np.random.default_rng([SEED,i]).choice(np.flatnonzero(raw['normal']),4096,replace=False))
         path = destination/f'fit-{i:04}.npz'
-        identity = dict(scan=rec['scan_sha256'],slots=raw['slots'][rows],source=strong_source(),host=p.paper_config()['model_sha256'])
+        identity = dict(scan=rec['scan_sha256'],slots=raw['slots'][rows],source=strong_source(),host=p.adapted_host_digest())
         if path.exists():
             with np.load(path) as old:
                 if any(not np.array_equal(old[k],v) for k,v in identity.items()):
@@ -7296,7 +7296,7 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
     strong = mode.startswith('strong-')
     native_width = None
     source = public_source() if public else forward_source()
-    host_id = p.PUBLIC_SHA if public else p.paper_config()['model_sha256']
+    host_id = p.PUBLIC_SHA if public else p.adapted_host_digest()
     for i in range(350):
         with np.load(cache/f'fit-{i:04}.npz') as sh:
             if (sh['scan'] != records[i]['scan_sha256'] or sh['labels'] != records[i]['label_sha256']

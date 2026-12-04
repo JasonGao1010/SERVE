@@ -841,6 +841,10 @@ class PointObservations:
             raise ValueError('Invalid point alignment, semantic vocabulary or sensor metadata')
 
 
+def adapted_host_digest():
+    return json.loads((ROOT/'config.json').read_text())['model_sha256']
+
+
 def adapted_observations(provider,xyzi,ids,sensor=None):
     """Expose the deployed frozen host output through the common point interface."""
     feature,logits = provider(xyzi)
