@@ -3748,6 +3748,86 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
                  peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
 
 
+@torch.inference_mode()
+def verifier_diagnostics(anchor, fitted, destination):
+    """Measure target-excluded normal context and conditional verifier contributions."""
+    import subprocess,time,resource
+    start = time.perf_counter()
+    destination.mkdir(parents=True,exist_ok=False)
+    revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+    with (fitted/'result.json').open() as stream:
+        import json
+        parent=json.load(stream)
+    model=load_model(p.ROOT/'model.pt')
+    if parent['checkpoint']!=p.digest(p.ROOT/'model.pt') or parent['producer_source']!=p.producer_source():
+        raise ValueError('Verifier fitted against a different producer')
+    w=np.load(fitted/'weight.npy')
+    cal=p.stu_normal_split()[1]
+    masked=[]
+    for j,i in enumerate(CAL_FRAMES):
+        raw=p.read_normal_record(cal.records[i])
+        xyz=raw['xyzi'][:,:3]
+        parity=np.floor(xyz/.75).astype(np.int64)%2
+        visible=parity@np.array([1,2,4])!=j%8
+        rows=np.flatnonzero(raw['normal']&~visible)
+        template,full,target,classes,bands=verification_rows(model,raw,rows,None)
+        # Remove whole central cells before both frozen views are encoded.
+        sample=p.to_device(p.voxelize(raw['xyzi'][visible]),'cuda')
+        enc=model.encode(sample)
+        context=neighbor_design({'xyzi':torch.from_numpy(raw['xyzi'])},enc,rows,visible)
+        perm=paired_context_permutation(torch.zeros_like(classes),classes,bands).numpy()
+        fixed=template@w[:template.shape[1]]+w[-1]
+        def mse(c):
+            return float(np.square(target-(fixed+c@w[template.shape[1]:-1])).sum()/len(rows))
+        masked.append(dict(frame=int(i),rows=len(rows),full=mse(full),full_shuffled=mse(full[perm]),
+                           masked=mse(context),masked_shuffled=mse(context[perm])))
+    labels=np.load(anchor/'labels.npy',mmap_mode='r')
+    names=('without_E','without_C','without_L')
+    scores={k:np.empty(len(labels),np.float32) for k in names}
+    records=p.screen_population()['records']
+    offsets=[0]
+    for i,record in enumerate(records):
+        path=anchor/f'{i:04}.npz'
+        with np.load(path) as sh,np.load(anchor/'support'/path.name) as sp:
+            if sh['producer_source'].item()!=parent['producer_source'] or sp['anchor_sha256'].item()!=p.digest(path):
+                raise ValueError('Legacy evidence or support mismatch')
+            rows=sp['eligible']
+            offsets.append(offsets[-1]+len(rows))
+            base=sh['A']+sh['G']
+            d=sh['D']
+            channels={c:sh[c] for c in ('E','C','L')}
+            for name,c in zip(names,channels):
+                active=sum(x for key,x in channels.items() if key!=c)
+                scores[name][offsets[-2]:offsets[-1]]=(base+spatial_median(d+active,sp['support']))[rows]
+    reference=np.load(fitted/'additive.npy',mmap_mode='r')
+    groups=np.flatnonzero(np.r_[True,np.diff([r['sequence'] for r in records])!=0,True])
+    slices=[slice(offsets[a],offsets[b]) for a,b in zip(groups[:-1],groups[1:])]
+    rng=np.random.default_rng(206)
+    weights=rng.multinomial(len(slices),np.full(len(slices),1/len(slices)),size=1000)
+    baseline=sequence_ap(reference,labels,slices,weights)
+    results={}
+    pos=labels==1
+    for name,x in scores.items():
+        calc=p.PointOODMetricsCalculator()
+        calc.all_scores,calc.all_labels=[x],[labels]
+        ceilings={}
+        for den in (10000,1000,100):
+            cutoff=fpr_cutoff(x,labels,den)
+            alarm=x>cutoff
+            ref=reference>fpr_cutoff(reference,labels,den)
+            ceilings[str(den)]=dict(tp=int((alarm&pos).sum()),fp=int((alarm&~pos).sum()),
+                                    new=int((alarm&~ref&pos).sum()),lost=int((~alarm&ref&pos).sum()),
+                                    added_fp=int((alarm&~ref&~pos).sum()),removed_fp=int((~alarm&ref&~pos).sum()),
+                                    ties=int(((x==cutoff)&~pos).sum()))
+        results[name]=dict(metrics={k:float(v) for k,v in calc.compute_metrics().items()},
+                           paired_ap=np.quantile(sequence_ap(x,labels,slices,weights)-baseline,[.025,.5,.975]).tolist(),
+                           ceilings=ceilings)
+    p.write_json(destination/'result.json',dict(revision=revision,
+                 source=parent['revision'],checkpoint=parent['checkpoint'],producer_source=parent['producer_source'],
+                 masked_context=masked,ablations=results,wall_seconds=time.perf_counter()-start,
+                 peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
+
+
 def anchor_diagnostics(directory):
     """Evaluate fixed A/G controls and describe verifier overlap on the same official point identities."""
     labels = np.load(directory/'labels.npy', mmap_mode='r')
@@ -3810,6 +3890,9 @@ if __name__ == "__main__":
     tasks.add_parser("normal-cache").add_argument("directory", type=Path)
     tasks.add_parser("development-support").add_argument("directory", type=Path)
     tasks.add_parser("anchor-diagnostics").add_argument("directory", type=Path)
+    diagnostics = tasks.add_parser("verify-diagnostics")
+    for name in ("anchor","fitted","destination"):
+        diagnostics.add_argument(name,type=Path)
     verifier = tasks.add_parser("verify")
     for name in ("anchor","normal","destination"):
         verifier.add_argument(name,type=Path)
@@ -3826,6 +3909,8 @@ if __name__ == "__main__":
     with threadpool_limits(limits=p.THREADS):
         if args.task == "anchor-diagnostics":
             anchor_diagnostics(args.directory)
+        elif args.task == "verify-diagnostics":
+            verifier_diagnostics(args.anchor,args.fitted,args.destination)
         elif args.task == "verify":
             unified_verify(args.anchor,args.normal,args.destination,args.probe)
         elif args.task == "compare":
