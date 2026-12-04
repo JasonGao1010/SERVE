@@ -4941,6 +4941,9 @@ class ReferenceVerifier(nn.Module):
                                        support.mean(1,keepdim=True)),1)).flatten()
 
 
+TEMPLATE_MODES=('fixed','direct','frozen','native','code','matching','supported','token-only')
+
+
 class TemplateVerifier(ReferenceVerifier):
     """Keep R2's deployed keys at initialization, then learn their normal relationships."""
     def __init__(self,parent,mode):
@@ -4954,8 +4957,8 @@ class TemplateVerifier(ReferenceVerifier):
         self.register_buffer('scale',parent.scale)
         keys=parent.template_keys().detach()
         self.register_buffer('initial_keys',keys)
-        if mode=='direct':
-            self.tokens=nn.Parameter(keys.clone())
+        if mode in ('fixed','direct','token-only'):
+            self.tokens=nn.Parameter(keys.clone(),requires_grad=mode!='fixed')
         else:
             bank=parent.bank.detach().clone()
             if mode=='code':
@@ -4966,7 +4969,7 @@ class TemplateVerifier(ReferenceVerifier):
             self.project=nn.Sequential(nn.Linear(bank.shape[1],width),nn.SiLU(),nn.Linear(width,width))
             nn.init.zeros_(self.project[-1].weight)
             nn.init.zeros_(self.project[-1].bias)
-            if mode=='matching':
+            if mode in ('matching','supported'):
                 # Each observation can favor a different candidate. The common
                 # rank logit and unnormalized support branch remain available.
                 self.semantic_query=nn.Linear(len(parent.mean)-13,width)
@@ -4976,18 +4979,34 @@ class TemplateVerifier(ReferenceVerifier):
                     nn.init.zeros_(query.bias)
 
     def template_keys(self):
-        if self.mode=='direct':
+        if hasattr(self,'deployed_keys'):
+            return self.deployed_keys
+        if self.mode in ('fixed','direct','token-only'):
             return self.tokens
         return self.initial_keys+self.project(self.tokens)
 
-    def pooling_weights(self,z,keys,logits):
-        if self.mode!='matching':
-            return super().pooling_weights(z,keys,logits)
+    @torch.no_grad()
+    def materialize_keys(self):
+        # No observation enters this projection. Evaluate it once at deployment.
+        self.register_buffer('deployed_keys',self.template_keys().detach())
+        del self.tokens,self.initial_keys
+        if hasattr(self,'project'):
+            del self.project
+
+    def context_logits(self,z,keys):
         semantic=self.semantic_query(z[:,:-13])
         physical=self.physical_query(z[:,-13:-5])
-        scale=math.sqrt(keys.shape[-1])
-        return sum((logits+(q[:,None]*keys).sum(-1)/scale).softmax(1)
-                   for q in (semantic,physical))*.5
+        return tuple((q[:,None]*keys).sum(-1)/math.sqrt(keys.shape[-1]) for q in (semantic,physical))
+
+    def pooling_weights(self,z,keys,logits):
+        if self.mode not in ('matching','supported'):
+            return super().pooling_weights(z,keys,logits)
+        return sum((logits+q).softmax(1) for q in self.context_logits(z,keys))*.5
+
+    def normal_rank_logits(self,x,ids):
+        # Candidate order is equivariant. Neither query sees distances or rank
+        # coordinates. Rank zero is the frozen metric's nearest normal identity.
+        return sum(self.context_logits((x-self.mean)/self.scale,self.template_keys()[ids]))*.5
 
 
 class ContextualBank(nn.Module):
@@ -5348,7 +5367,7 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
     torch.backends.cuda.matmul.allow_tf32=False
     p.seed_all(seed)
     inherited,cfg=restore_reference(parent)
-    template=mode in ('direct','frozen','native','code','matching')
+    template=mode in TEMPLATE_MODES
     readout,_,_,scales=load_evidence_core(p.ROOT/'assets/runs/r1-marginal-hinge/core.pt')
     if template:
         if cfg['mode']!='joint':
@@ -5360,6 +5379,9 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
         verifier=inherited
         core=JointVerifier(verifier,readout,*scales[2]).cuda()
         verifier.requires_grad_(mode=='joint')
+    if mode=='token-only':
+        core.requires_grad_(False)
+        verifier.tokens.requires_grad_(True)
     train,probe=[],[]
     for i in range(350):
         with np.load(normal/f'fit-{i:04}.npz') as sh,checked_reference(cache,'fit',i,sh) as rich:
@@ -5390,6 +5412,12 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
     def diagnose(step):
         predicted=torch.cat([core(a,b,c) for a,b,c in zip(h.split(4096),k.split(4096),f.split(4096))])
         history.append(dict(step=step,probe_mse=(predicted-t).square().mean().item(),std=predicted.std().item()))
+        if mode in ('supported','matching'):
+            logits=torch.cat([verifier.normal_rank_logits(a,b) for a,b in zip(h.split(4096),k.split(4096))])
+            best=logits==logits.max(1,keepdim=True).values
+            history[-1].update(rank_nll=-logits.log_softmax(1)[:,0].mean().item(),
+                               nearest_fraction=(best[:,0]/best.sum(1)).mean().item(),
+                               distinct_best=(logits.max(1).values>logits.min(1).values).float().mean().item())
     diagnose(0)
     if template:
         with torch.no_grad():
@@ -5402,12 +5430,17 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
     for step in range(1,steps+1):
         idx=torch.randint(len(x),(batch,),device='cuda',generator=gen)
         loss=F.mse_loss(core(x[idx],j[idx],e[idx]),y[idx])
+        if mode=='supported':
+            logits=verifier.normal_rank_logits(x[idx],j[idx])
+            # Order-only supervision from true normal retrieval. 0.002 gives the
+            # initial four-way loss the same scale as the inherited spatial MSE.
+            loss=loss-.002*logits.log_softmax(1)[:,0].mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
         if step in (1,steps//4,steps//2,steps):
             diagnose(step)
-            history[-1].update(train_loss=loss.item(),readout_gradient=readout.output.weight.grad.norm().item())
+            history[-1].update(train_loss=loss.item(),readout_gradient=readout.output.weight.grad.norm().item() if mode!='token-only' else 0.)
             if template:
                 with torch.no_grad():
                     keys=verifier.template_keys()
@@ -5418,7 +5451,7 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
                         token_rms=(verifier.tokens-initial_tokens).square().mean().sqrt().item(),
                         key_rms=(keys-verifier.initial_keys).square().mean().sqrt().item(),
                         token_gradient=verifier.tokens.grad.norm().item() if verifier.tokens.requires_grad else 0.)
-            if mode=='joint' or template:
+            if mode=='joint' or (template and mode!='token-only'):
                 history[-1]['verifier_gradient']=verifier.query[0].weight.grad.norm().item()
             print(mode,history[-1],flush=True)
     if not math.isfinite(history[-1]['probe_mse']):
@@ -5633,6 +5666,8 @@ def load_reference_model(path,scales,checkpoint):
     model.include_shape=False
     del model.fine_support
     model.core,_=restore_reference(path)
+    if isinstance(model.core,JointVerifier) and isinstance(model.core.verifier,TemplateVerifier):
+        model.core.verifier.materialize_keys()
     if not isinstance(model.core,CrossModalVerifier):
         del model.conditional
     if not isinstance(model.core,JointVerifier):
@@ -5741,7 +5776,7 @@ if __name__ == "__main__":
     joint = tasks.add_parser("reference-joint")
     for name in ("normal","cache","parent","destination"):
         joint.add_argument(name,type=Path)
-    joint.add_argument("--mode",choices=("staged","joint","direct","frozen","native","code","matching"),required=True)
+    joint.add_argument("--mode",choices=("staged","joint",*TEMPLATE_MODES),required=True)
     joint.add_argument("--steps",type=int,default=8192)
     joint.add_argument("--batch",type=int,default=1024)
     joint.add_argument("--seed",type=int,default=206)
