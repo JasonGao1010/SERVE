@@ -6090,7 +6090,8 @@ def check_squeeze_native(host,raw,logits,destination):
 
 
 
-INTERFACE_MODES=('joint','fixed','blind','unguided','appearance','geometry','transfer','legacy','replace-a','replace-g')
+INTERFACE_MODES=('joint','fixed','blind','unguided','appearance','geometry','transfer','legacy','replace-a','replace-g',
+                 'extended','absolute','latent')
 
 
 class InterfaceCore(nn.Module):
@@ -6106,6 +6107,43 @@ class InterfaceCore(nn.Module):
         self.points=mlp(6,32,64)
         self.match=mlp(4*64+1,64,2)
         self.readout=mlp(64*2+3,64,1)
+        if mode=='absolute':
+            self.support_weight=nn.Parameter(torch.zeros(()))
+
+    def fit_support(self,a,patch,ids):
+        # Within-identity scatter defines directions of normal variability.
+        # Preserve absolute radii in each modality before combining identities.
+        coordinates=torch.cat((a,self.patch_coordinates(patch)),1)
+        order=ids.argsort(stable=True)
+        ptr=F.pad(ids.bincount(minlength=len(self.keys)).cumsum(0),(1,0))
+        centers=segment_csr(coordinates[order].double(),ptr,reduce='mean')
+        matrices=[]
+        for left,right in ((0,a.shape[1]),(a.shape[1],coordinates.shape[1])):
+            scatter=centers.new_zeros(right-left,right-left)
+            for ix in torch.arange(len(a),device=a.device).split(16384):
+                residual=coordinates[ix,left:right].double()-centers[ids[ix],left:right]
+                scatter+=residual.T@residual
+            covariance=scatter/len(a)
+            std=covariance.diag().sqrt().clamp_min(.0001)
+            corr=covariance/std[:,None]/std
+            eye=torch.eye(len(std),device=a.device,dtype=corr.dtype)
+            transform=torch.linalg.solve_triangular(torch.linalg.cholesky(.95*corr+.05*eye),eye,upper=False).T
+            matrices.append(transform/std[:,None])
+        transform=torch.block_diag(*matrices)
+        self.register_buffer('support_transform',transform.float())
+        self.register_buffer('support_bank',(centers@transform).float())
+
+    @staticmethod
+    def patch_coordinates(patch):
+        neighbors=patch[:,1:]
+        return torch.cat((neighbors[:,:,:3].abs().mean(1),neighbors[:,:,:3].abs().amax(1),
+                          patch[:,0,3:],neighbors[:,:,3].mean(1,keepdim=True)),1)
+
+    def radii(self,a,patch):
+        x=torch.cat((a,self.patch_coordinates(patch)),1)@self.support_transform
+        width=a.shape[1]
+        return (torch.cdist(x[:,:width],self.support_bank[:,:width])/math.sqrt(width),
+                torch.cdist(x[:,width:],self.support_bank[:,width:])/math.sqrt(x.shape[1]-width))
 
     def forward(self,a,patch,donor=None):
         z=(a-self.mean)/self.scale
@@ -6120,6 +6158,9 @@ class InterfaceCore(nn.Module):
             d=torch.zeros_like(d)
         if self.mode in ('appearance','replace-a'):
             g=torch.zeros_like(g)
+        if self.mode in ('absolute','latent'):
+            da,dg=self.radii(a,patch)
+            d=(da+dg)*.5
         logits=(q+g)@self.keys.T/8-d
         ids=logits.topk(4,dim=1).indices
         if donor is not None:
@@ -6137,6 +6178,10 @@ class InterfaceCore(nn.Module):
         value,weight=pair.unbind(2)
         summary=torch.stack(((value*weight.softmax(1)).sum(1),value.mean(1),distances.amin(1)),1)
         score=self.readout(torch.cat((q,g,summary),1)).flatten()
+        if self.mode=='absolute':
+            # A positive absolute-support term survives normalization in the
+            # learned MLP. Both constituent radii name the same plausible ID.
+            score=score+F.softplus(self.support_weight)*distances.amin(1)
         return score,logits,ids
 
 
@@ -6199,6 +6244,8 @@ def fit_interface(cache,host,seed,modes,steps,batch,destination):
             raise FileExistsError(path)
         p.seed_all(seed)
         core=InterfaceCore(mean,scale,centers,keys.clone(),mode).cuda()
+        if mode in ('absolute','latent'):
+            core.fit_support(a,g,ids)
         opt=torch.optim.AdamW(core.parameters(),lr=.0006,weight_decay=.0001)
         gen=torch.Generator(device='cuda').manual_seed(seed)
         start=time.perf_counter()
@@ -6238,6 +6285,9 @@ def load_interface(path):
     cfg=torch.load(path/'core.pt',map_location='cuda',weights_only=True)
     state=cfg['state']
     core=InterfaceCore(*(state[k] for k in ('mean','scale','centers','keys')),cfg['mode']).cuda().eval()
+    for name in ('support_transform','support_bank'):
+        if name in state:
+            core.register_buffer(name,state[name])
     core.load_state_dict(state)
     return core,cfg['host']
 
@@ -6306,6 +6356,8 @@ def evaluate_interface(paths,destination):
     scales=evidence_scales()
     cal=p.stu_normal_split()[1].records
     names=(*cores,'independent','msp','energy','distance','max_compatibility','donor','context_donor',*parents)
+    if 'absolute-206' in cores:
+        names+=('whitened','physical_radius','joint_radius')
     times=[]
     coverage={}
     def predict(role,i,raw,sh):
@@ -6342,6 +6394,12 @@ def evaluate_interface(paths,destination):
         bands=ConditionalReferences.range_band(g[:,0,-1]*50)
         perm=paired_context_permutation(torch.zeros_like(cls),cls,bands)
         for name,core in cores.items():
+            if name=='absolute-206':
+                radii=[core.radii(a[ix],g[ix]) for ix in torch.arange(len(a),device='cuda').split(4096)]
+                outputs['whitened']=torch.cat([da.amin(1) for da,dg in radii])
+                outputs['physical_radius']=torch.cat([dg.amin(1) for da,dg in radii])
+                outputs['joint_radius']=torch.cat([((da+dg)*.5).amin(1) for da,dg in radii])
+                del radii
             scores,ids=interface_scores(core,legacy if core.mode=='legacy' else a,g)
             outputs[name]=scores
             if name==primary:
