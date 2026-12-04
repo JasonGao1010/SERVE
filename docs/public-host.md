@@ -63,3 +63,33 @@ A separate predictor uses the observed native and neighborhood semantic coordina
 The multiple-template model recovered 86 returns at the strict ceiling. The raw radius recovered 93, unguided recovered 78, and misaligning physical reference identities recovered 120. The 0.067 AP gain over unguided has a paired interval of 0.01 to 0.21 points. The gain over the radius alone has an interval spanning zero. Template guidance during fitting changes detection, but correct physical identity is not consistently advantageous under the interventions. The conditional model assigned 14 classes on the normal probe and had 96.23% probe accuracy at 4,096 updates; it recovered zero returns at this strict ceiling.
 
 The final allocation repeats the multiple-template fit at seed 207 and tests broader physical information at seed 206 with the same 4,096 updates. Eight measured returns nearest the query on each of two coarser voxel grids join the twelve local returns. Each grid selects the real return nearest the cell center. The encoder sees sensor-frame height, range and remission alongside offsets. The comparison tests this physical input package as a whole.
+
+## Confirmation, operating costs and decision
+
+| Final comparison | AP (%) | AUROC (%) | FPR95 (%) | Strict hits / instances | 201 q99 transferred alarms / hits |
+|---|---:|---:|---:|---:|---:|
+| modes-wide-206 | 0.906 | 96.610 | 9.217 | 75 / 13 | 207378 / 1342 |
+| modes-206 | 0.915 | 96.565 | 9.291 | 86 / 13 | 179749 / 1207 |
+| modes-207 | 0.745 | 95.882 | 11.272 | 55 / 12 | 205440 / 1063 |
+| metadata-206 | 1.297 | 94.152 | 20.786 | 148 / 25 | 85319 / 1682 |
+| relative | 0.416 | 85.706 | 51.453 | 48 / 29 | 149719 / 1098 |
+| misaligned | 1.009 | 95.633 | 13.944 | 121 / 17 | 155409 / 1261 |
+| donor | 0.867 | 96.278 | 10.966 | 78 / 13 | 208113 / 1310 |
+| native-msp | 0.267 | 83.135 | 40.366 | 34 / 20 | 118658 / 755 |
+| native-energy | 0.565 | 93.917 | 20.849 | 12 / 5 | 304193 / 2094 |
+| context-donor | 0.881 | 96.544 | 9.389 | 71 / 13 | 208482 / 1305 |
+| native-radius | 0.878 | 95.183 | 14.250 | 95 / 15 | 126693 / 936 |
+
+Using the same 4,096 updates, broad geometry changed seed-206 AP from 0.915 to 0.906 (paired interval for broad minus local −0.039 to +0.011), while strict recovery fell from 86 to 75. Normal probe accuracy rose from 95.66% to 96.77%. Local seed 207 reached 0.745 AP and 55 strict hits. The genuine broad fit beat its within-class raw-patch donor by about 0.039 AP (interval +0.018 to +0.082), but did not beat its learned native radius at the strict ceiling. Template identity misalignment again increased strict recovery. The experiments show observable sensitivity to real context with little evidence of a practical improvement from correct cross-modal reference identity. In all repeated comparisons the joint, metadata and local multimode controls reproduced every reported statistic exactly.
+
+On the normal probe all 17 baseline template vectors moved from initialization; the minimum Euclidean change was 0.106. Removing the beam-count field from the fitted metadata model changed the winning template for 271 of 8,960 normal returns and shifted the median score by 0.102 in absolute value. Its 1.297 AP was the best single fit, with 148/8,450 strict hits. Its AP difference from native energy was +0.732 points (paired interval +0.035 to +1.892), measured at one seed and one beam count. The metadata result merits a matched-bias control and seed replication before attributing value to sensor knowledge.
+
+modes-206 used a median 0.354 s for the frozen host and 0.655 s for the enhancement, with 1.006 s median end to end. This covers two warmed calls on each of three held-out normal scans (124,741–127,009 returns). Peak allocated CUDA memory was 0.982 GB in the complete parity process. Scoring the every-17th-return subset differed from its full-scan scores by at most 3.1e-06.
+
+modes-wide-206 used a median 0.353 s for the frozen host and 1.006 s for the enhancement, with 1.351 s median end to end. This covers two warmed calls on each of three held-out normal scans (124,741–127,009 returns). Peak allocated CUDA memory was 0.988 GB in the complete parity process. Scoring the every-17th-return subset differed from its full-scan scores by at most 2.1e-06.
+
+The single-scan CLI with missing sensor metadata preserved all 124,741 observed slot IDs, every native logit and every native predicted category on normal scan 206/9. Its score file used all 131,072 native slots.
+
+**Campaign decision.** The budget closed after eleven independent normal fits, 32,768 parameter updates and three complete Dev-192 comparisons. Keep the public host, complete baseline, checkpoints and all controls. Retain local multimode as an independently trainable research reference; the wider input increased latency without an AP improvement. The fixed host has not established a competitive detector. R3’s 49.9835 / 49.8795 AP came from the historical adapted host with different evidence and training dependencies. That gap cannot identify a causal effect of STU adaptation. The best new fit still detected under 2% of anomaly returns at the strict ceiling.
+
+Defer cross-backbone and cross-dataset validation. For a subsequent same-host budget, distinguish rare-but-normal surfaces from unfamiliar object categories at matched scan-instance alarm costs, examine class-conditional tails on normal probes, and test whether a training target sensitive to reference support improves on a frozen native-radius control across seeds. The current data do not establish a capacity ceiling or a sensor-transfer benefit. All 1,768 reserved frames and the hidden test remained outside evaluation.
