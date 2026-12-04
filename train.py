@@ -5237,7 +5237,10 @@ class JointVerifier(nn.Module):
         self.register_buffer('width',torch.as_tensor(width))
 
     def forward(self,x,ids,evidence):
-        c=(self.verifier(x,ids)-self.offset)/self.width
+        return self.integrate(self.verifier(x,ids),evidence)
+
+    def integrate(self,surprise,evidence):
+        c=(surprise-self.offset)/self.width
         # R1's fourth (shape) branch is absent, including its learned shift.
         z=torch.cat((evidence,c[:,None],torch.zeros_like(c[:,None])),1)
         shifts=self.readout.output(self.readout.features(z)).diagonal(dim1=1,dim2=2)
@@ -5350,8 +5353,7 @@ def evaluate_references(anchor,normal,cache,destination,paths):
         cores[name] = core.eval()
         fits[name] = dict(**json.loads((path/'fit.json').read_text()),checkpoint=p.digest(path/'core.pt'))
     main = next(iter(cores))
-    if isinstance(cores[main],JointVerifier):
-        raise ValueError('List the stage-one verifier first for its matched interventions')
+    joint_primary=isinstance(cores[main],JointVerifier)
     cross = isinstance(cores[main],CrossModalVerifier)
     if any(isinstance(c,CrossModalVerifier)!=cross for c in cores.values()):
         raise ValueError('Compare cross-modal E replacements in a separate group')
@@ -5384,6 +5386,17 @@ def evaluate_references(anchor,normal,cache,destination,paths):
             if isinstance(core,JointVerifier):
                 e=torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
                 outputs[name]=torch.cat([core(a,b,d) for a,b,d in zip(x.split(4096),j.split(4096),e.split(4096))]).cpu().numpy()
+                if name==main:
+                    for label in ('recipient','donor','template_donor'):
+                        values=[]
+                        for ix in torch.arange(len(x),device='cuda').split(4096):
+                            a,b=x[ix],j[ix]
+                            if label=='donor':
+                                a[:,:-5]=x[perm[ix],:-5]
+                            elif label=='template_donor':
+                                b=j[perm[ix]]
+                            values.append(core.verifier(a,b))
+                        outputs[label]=torch.cat(values).cpu().numpy()
                 continue
             outputs[name] = torch.cat([core(a,b) for a,b in zip(x.split(4096),j.split(4096))]).cpu().numpy()
             if name==main:
@@ -5411,7 +5424,12 @@ def evaluate_references(anchor,normal,cache,destination,paths):
     parent=tables.pop('parent')
     positions=np.r_[0,np.flatnonzero(np.diff(parent))+1]
     maps={}
+    recipient=tables.pop('recipient',None)
     for name,values in tables.items():
+        if joint_primary and name in ('donor','template_donor'):
+            changed=np.r_[0,np.flatnonzero(np.diff(recipient))+1]
+            maps[name]=(values[changed],recipient[changed])
+            continue
         knots=values[positions]
         # searchsorted(right) must include the last tied knot at inference.
         maps[name]=(knots,parent[positions])
@@ -5428,6 +5446,17 @@ def evaluate_references(anchor,normal,cache,destination,paths):
         base=sh['E'].astype(np.float64)
         local={}
         for name,raw_score in outputs.items():
+            if joint_primary and name=='recipient':
+                continue
+            if joint_primary and name in ('donor','template_donor'):
+                # Normal-rank match raw C before the nonlinear readout, leaving
+                # the recipient's D, E and their readout branches untouched.
+                table,levels=maps[name]
+                v=levels[(table.searchsorted(raw_score,side='right')-1).clip(min=0)]
+                e=torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
+                z=torch.as_tensor(v,device='cuda')
+                local[name]=torch.cat([cores[main].integrate(a,b) for a,b in zip(z.split(4096),e.split(4096))]).cpu().numpy().astype(np.float64)
+                continue
             if isinstance(cores.get(name),JointVerifier):
                 local[name]=raw_score.astype(np.float64)
                 continue
