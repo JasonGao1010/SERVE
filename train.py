@@ -6304,7 +6304,14 @@ def interface_host(name):
     torch.backends.cuda.matmul.allow_tf32=False
     torch.backends.cudnn.allow_tf32=False
     if name=='lite':
-        return load_model(p.ROOT/'model.pt').appearance.eval().requires_grad_(False)
+        path=p.ROOT/'model.pt'
+        if p.digest(path)!=p.paper_config()['model_sha256']:
+            raise ValueError('Frozen LitePT weights changed')
+        host=NormalHypothesis('semantic')
+        state=torch.load(path,map_location='cpu',weights_only=True)
+        host.load_state_dict({k.removeprefix('appearance.'):v for k,v in state.items() if k.startswith('appearance.')})
+        host.configure_backbone(frozen=True,eval_mode=True)
+        return host.cuda().eval().requires_grad_(False)
     return SqueezeHost()
 
 
