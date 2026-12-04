@@ -4813,6 +4813,81 @@ def r1_campaign(anchor,normal,destination,mode,seed,steps,width,batch,probe,comp
                pointwise=('point','point_parent') if spatial else ())
 
 
+@torch.inference_mode()
+def reference_observations(model, raw, rows, shard):
+    """Keep the individual normal relationships before excess calibration or pooling."""
+    sample = p.to_device(p.voxelize(raw['xyzi']), 'cuda')
+    encoded = model.encode(sample)
+    idx = torch.as_tensor(rows, device='cuda')
+    app, geom = [encoded[k][idx] for k in ('appearance', 'geometry')]
+    joint = model.joint_features(app, geom)
+    memory = model.joint_memory
+    # Use the archival CPU transform and its bank-order tie convention.
+    query = ((joint.double().cpu()-memory.center.cpu())/memory.scale.cpu()) @ memory.transform.cpu()
+    ids = (torch.from_numpy(shard['reference_ids']).long() if 'reference_ids' in shard
+           else torch.cat([memory(x, references=True)[1].cpu() for x in joint.split(8192)]))
+    bank = memory.bank.cpu()
+    distances = torch.cat([(q[:, None]-bank[j]).norm(dim=2) for q,j in zip(query.split(4096),ids.split(4096))])
+    semantic = encoded['semantic_full'].argmin(1)[idx].cpu().numpy()
+    if 'semantic' in shard and not np.array_equal(semantic, shard['semantic']):
+        raise ValueError('Host predictions changed')
+    context = neighbor_design(sample, encoded, rows).astype(np.float32)
+    center = torch.cat([F.normalize(x, dim=1) for x in (app,geom)],1)
+    if not np.allclose(model.neighbor_residual(context,center).cpu(),shard['feature_error'],rtol=2e-6,atol=1e-7):
+        raise ValueError('Center or semantic context changed')
+    xyz = raw['xyzi'][:,:3]
+    # Moments of raw height and remission exclude the entire query cell.
+    # They do not inherit the semantic encoder receptive field.
+    physical = raw['xyzi'][:,2:4]
+    moments = np.column_stack((physical,physical**2))
+    local = [surrounding_context(xyz,moments,width,rows)[0] for width in (.75,2.25)]
+    ranges = sample['xyzi'][idx,:3].norm(dim=1)
+    surprise = torch.cat([model.conditional.surprise(c,r,j) for c,r,j in zip(
+        torch.as_tensor(context,device='cuda').split(8192),ranges.split(8192),ids.cuda().split(8192))])
+    if not np.allclose(surprise.cpu(),shard['reference_surprise'],rtol=2e-6,atol=2e-6):
+        raise ValueError('Conditional identity replay changed')
+    return dict(context=context, physical=np.column_stack(local), center=center.cpu().numpy(),
+                ranges=ranges.cpu().numpy(), ids=ids.numpy().astype(np.uint16),
+                distances=distances.numpy(), semantic=semantic.astype(np.uint8))
+
+
+def reference_cache(anchor, normal, destination):
+    import hashlib, inspect, subprocess, time
+    start = time.monotonic()
+    manifest = p.screen_population()
+    fit,cal = p.stu_normal_split()
+    dev = p.Scans(manifest)
+    source = p.producer_source()
+    checkpoint = p.digest(p.ROOT/'model.pt')
+    producer = hashlib.sha256(''.join(inspect.getsource(f) for f in (
+        reference_observations,assignment_rows,AdditiveModel.encode_view)).encode()).hexdigest()
+    revision = subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+    model = load_scoring_model(p.ROOT/'model.pt','ec')
+    destination.mkdir(exist_ok=True,parents=True)
+    for role,records,indices in [('fit',fit.records,range(350)),('calibration',cal.records,CAL_FRAMES),
+                                 ('dev',dev.records,range(len(dev.records)))]:
+        for i in indices:
+            record = records[i]
+            path = destination/f'{role}-{i:04}.npz'
+            parent = anchor/f'{i:04}.npz' if role=='dev' else normal/path.name
+            identity = dict(checkpoint=checkpoint,source=source,producer=producer,prepare=p.digest(p.__file__),
+                            parent=p.digest(parent),scan=record['scan_sha256'],population=role,index=i)
+            if path.exists():
+                with np.load(path) as saved:
+                    if any(saved[k].item()!=v for k,v in identity.items()):
+                        raise ValueError(f'Stale rich observations at {path}')
+                continue
+            if i%10==0 or role=='calibration':
+                p.disk_check(1_300_000_000,destination)
+            raw = dev[i] if role=='dev' else p.read_normal_record(record)
+            with np.load(parent) as sh:
+                rows = assignment_rows(role,i,record,raw,sh,checkpoint,source)
+                arrays = reference_observations(model,raw,rows,sh)
+                publish_shard(path,dict(**identity,revision=revision,slots=sh['slots'],**arrays))
+            if i%20==0:
+                print(role,i,'seconds',round(time.monotonic()-start,1),'bytes',path.stat().st_size,flush=True)
+
+
 def anchor_diagnostics(directory):
     """Evaluate fixed A/G controls and describe verifier overlap on the same official point identities."""
     labels = np.load(directory/'labels.npy', mmap_mode='r')
@@ -4894,6 +4969,9 @@ if __name__ == "__main__":
     assignment = tasks.add_parser("assignment")
     for name in ("anchor","normal","destination"):
         assignment.add_argument(name,type=Path)
+    cache = tasks.add_parser("reference-cache")
+    for name in ("anchor","normal","destination"):
+        cache.add_argument(name,type=Path)
     r1 = tasks.add_parser("r1")
     for name in ("anchor","normal","destination"):
         r1.add_argument(name,type=Path)
@@ -4930,6 +5008,8 @@ if __name__ == "__main__":
             assignment_campaign(args.anchor,args.normal,args.destination)
         elif args.task == "confirm-ec":
             confirm_ec(args.anchor,args.normal,args.destination)
+        elif args.task == "reference-cache":
+            reference_cache(args.anchor,args.normal,args.destination)
         elif args.task == "r1":
             if min(args.steps,args.width,args.batch)<=0:
                 parser.error("R1 requires positive steps, width and batch")
