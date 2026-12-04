@@ -3708,6 +3708,31 @@ def unified_verify(anchor, normal, destination, probe=False):
                                development_seconds=dev_seconds),start)
 
 
+def resampled_strict_recall(scores,labels,slices,weights):
+    """Exact 0.01% ceiling in every sequence bootstrap draw, including cutoff ties."""
+    normals=[scores[g][labels[g]==0] for g in slices]
+    positives=[np.sort(scores[g][labels[g]==1]) for g in slices]
+    sizes=np.asarray([len(v) for v in normals])
+    budgets=(weights@sizes).astype(np.int64)//10000
+    # A represented sequence can contribute at most the whole draw's budget.
+    # Retaining that many top returns plus the pivot covers every feasible cutoff.
+    tails=[]
+    for values in normals:
+        take=min(len(values),int(budgets.max())+1)
+        tails.append(np.sort(np.partition(values,len(values)-take)[-take:]))
+    thresholds=np.unique(np.concatenate(tails))
+    counts=np.stack([len(v)-np.searchsorted(v,thresholds,side='right') for v in tails])
+    lo=np.zeros(len(weights),dtype=np.int64)
+    hi=np.full_like(lo,len(thresholds)-1)
+    while np.any(lo<hi):
+        mid=(lo+hi)//2
+        alarms=(counts[:,mid].T*weights).sum(1)
+        hi=np.where(alarms<=budgets,mid,hi)
+        lo=np.where(alarms>budgets,mid+1,lo)
+    detected=np.stack([len(v)-np.searchsorted(v,thresholds[lo],side='right') for v in positives])
+    return 100*(detected.T*weights).sum(1)/(weights@np.asarray([len(v) for v in positives]))
+
+
 def verification_report(destination,anchor,scores,labels,offsets,records,cal_scores,masks,instances,meta,start):
     import resource,time
     metric_start = time.perf_counter()
@@ -3750,6 +3775,18 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
             transfer_cutoffs=[np.quantile(b,.99,method='higher') for b in blocks]
             stats[k]['calibration']=dict(points=sum(map(len,blocks)),opposite_fpr=[
                 float((blocks[1-j]>v).mean()) for j,v in enumerate(transfer_cutoffs)])
+    if meta.get('mode') in SPATIAL_MODES:
+        draws=np.vstack([np.ones(len(slices),dtype=int),weights])
+        recall={}
+        for name in ('additive','learned',*meta.get('strict_comparators',())):
+            value=scores[name]
+            recall[name]=resampled_strict_recall(value,labels,slices,draws)
+            if abs(recall[name][0]-stats[name]['ceilings']['10000']['recall_pct'])>1e-9:
+                raise ValueError('Strict recall differs from the official population replay')
+            stats[name]['score_quantiles']={label:np.quantile(value[mask],[.5,.9,.99,.999,.9999]).tolist()
+                                            for label,mask in [('inlier',~pos),('unknown',pos)]}
+        meta['paired_strict_recall']={n+'-additive':np.quantile((v-recall['additive'])[1:],[.025,.5,.975]).tolist()
+                                      for n,v in recall.items() if n!='additive'}
     intervals={k+'-'+b:np.quantile((boot[k]-boot[b])[1:],[.025,.5,.975]).tolist()
                for k in boot for b in (*comparators,'guided','untied') if k!=b and b in boot}
     p.write_json(destination/'result.json',dict(**meta,statistics=stats,paired_ap=intervals,
@@ -4749,6 +4786,7 @@ def r1_campaign(anchor,normal,destination,mode,seed,steps,width,batch,probe,comp
     needs_quality=mode in QUALITY_MODES or any(v[2] in QUALITY_MODES for v in others.values())
     cal_recs=p.stu_normal_split()[1].records if needs_quality else None
     meta['compared_cores']=[str(path) for path in compare_cores]
+    meta['strict_comparators']=list(others)
     @torch.no_grad()
     def contributions(role,i,raw,sh):
         t0=time.perf_counter()
