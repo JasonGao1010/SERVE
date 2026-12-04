@@ -4897,8 +4897,8 @@ def reference_cache(anchor, normal, destination):
                 print(role,i,'seconds',round(time.monotonic()-start,1),'bytes',path.stat().st_size,flush=True)
 
 
-def normalized_reference_context(x,mean,scale,mode):
-    context=(x[:,:-4]-mean[:-4])/scale[:-4]
+def masked_reference_context(normalized,mode):
+    context=normalized[:,:-4]
     if mode in ('semantic','bank-semantic'):
         context=context.clone()
         context[:,-9:-1]=0
@@ -4920,13 +4920,13 @@ class ReferenceVerifier(nn.Module):
         self.readout = nn.Sequential(nn.Linear(width+2,width),nn.SiLU(),nn.Linear(width,1))
 
     def forward(self,x,ids):
-        z = (x[:,-4:]-self.mean[-4:])/self.scale[-4:]
-        q = self.query(normalized_reference_context(x,self.mean,self.scale,self.mode))
+        z = (x-self.mean)/self.scale
+        q = self.query(masked_reference_context(z,self.mode))
         # In the blind fit each rank receives a fixed descriptor for every query.
         if self.mode=='blind':
             ids = torch.arange(ids.shape[1],device=ids.device).expand_as(ids)
         keys = self.key(self.bank)[ids]
-        distance = self.distance(z[:,:,None])
+        distance = self.distance(z[:,-4:,None])
         query = q[:,None,:].expand_as(keys)
         pair = self.match(torch.cat((query*keys,keys-query,distance),dim=-1))
         support = pair[:,:,0]
@@ -4958,7 +4958,7 @@ class ContextualBank(nn.Module):
     def distribution(self,x):
         c,r = x[:,:-13],x[:,-5]
         logits,prior = self.conditional.logits(c,r)
-        z = normalized_reference_context(x,self.mean,self.scale,self.mode)
+        z = masked_reference_context((x-self.mean)/self.scale,self.mode)
         correction = self.query(z) @ self.key(self.bank).T / math.sqrt(self.key[-1].out_features)
         return (logits+correction).log_softmax(1),prior
 
@@ -4984,7 +4984,7 @@ class DescriptorDistribution(nn.Module):
 
     def distribution(self,x):
         prior=self.prior[ConditionalReferences.range_band(x[:,-5])]
-        q=self.query(normalized_reference_context(x,self.mean,self.scale,self.mode))
+        q=self.query(masked_reference_context((x-self.mean)/self.scale,self.mode))
         logits=prior+q@self.key(self.bank).T/math.sqrt(q.shape[1])
         return logits.log_softmax(1),prior
 
@@ -5058,7 +5058,7 @@ def fit_reference(normal,cache,destination,mode,steps,width,batch,seed):
     def diagnostics(step):
         with torch.no_grad():
             pred = torch.cat([model(a,b) for a,b in zip(h.split(4096),k.split(4096))])
-            latent = model.query(normalized_reference_context(h[:4096],model.mean,model.scale,model.mode))
+            latent = model.query(masked_reference_context((h[:4096]-model.mean)/model.scale,model.mode))
             spectrum = torch.linalg.svdvals(latent-latent.mean(0)).square()
             probs = spectrum/spectrum.sum().clamp_min(1e-12)
             identity_loss = (sum(-model.distribution(a)[0].gather(1,b).mean().item()*len(a)
