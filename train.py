@@ -5357,7 +5357,7 @@ def restore_reference(path):
     return core,cfg
 
 
-def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
+def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed,lr_scale=1.):
     import json,time,subprocess
     if destination.exists():
         raise FileExistsError(destination)
@@ -5369,7 +5369,12 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
     inherited,cfg=restore_reference(parent)
     template=mode in TEMPLATE_MODES
     readout,_,_,scales=load_evidence_core(p.ROOT/'assets/runs/r1-marginal-hinge/core.pt')
-    if template:
+    continuation=(cfg['mode']=='template' and cfg['verifier_mode']=='matching' and mode in ('supported','matching'))
+    if continuation:
+        core=inherited
+        verifier,readout=core.verifier,core.readout
+        verifier.mode=mode
+    elif template:
         if cfg['mode']!='joint':
             raise ValueError('Template training requires a joint R2 parent')
         verifier=TemplateVerifier(inherited.verifier,mode).cuda()
@@ -5405,6 +5410,8 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
             groups.append(dict(params=[verifier.tokens],lr=.0003))
     if mode=='joint':
         groups.append(dict(params=verifier.parameters(),lr=.0001))
+    for group in groups:
+        group['lr']*=lr_scale
     opt=torch.optim.AdamW(groups,weight_decay=.0001)
     gen=torch.Generator(device='cuda').manual_seed(seed)
     history=[]
@@ -5419,11 +5426,12 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
                                nearest_fraction=(best[:,0]/best.sum(1)).mean().item(),
                                distinct_best=(logits.max(1).values>logits.min(1).values).float().mean().item())
     diagnose(0)
-    if template:
+    if template and not continuation:
         with torch.no_grad():
             for a,b,c in zip(h.split(4096),k.split(4096),f.split(4096)):
                 if not torch.equal(core(a,b,c),inherited(a,b,c)):
                     raise ValueError('Initial template scores differ from R2')
+    if template:
         initial_tokens=verifier.tokens.detach().clone()
         counts=torch.bincount(j.flatten(),minlength=len(initial_tokens))
     before=time.perf_counter()
@@ -5459,7 +5467,7 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
     destination.mkdir(parents=True,exist_ok=False)
     torch.save(dict(state=core.state_dict(),parent=parent.name,verifier_mode=mode if template else cfg['mode'],mode='template' if template else mode,producer=cfg['producer']),destination/'core.pt')
     p.write_json(destination/'fit.json',dict(revision=revision,
-        mode=mode,parent=parent.name,parent_checkpoint=p.digest(parent/'core.pt'),seed=seed,steps=steps,batch=batch,
+        mode=mode,lr_scale=lr_scale,parent=parent.name,parent_checkpoint=p.digest(parent/'core.pt'),seed=seed,steps=steps,batch=batch,
         train=len(x),probe=len(h),samples=steps*batch,passes=steps*batch/len(x),parameters=sum(v.numel() for v in core.parameters()),
         trainable=sum(v.numel() for v in core.parameters() if v.requires_grad),trace=history,
         prepare_seconds=before-start,train_seconds=time.perf_counter()-before,producer=cfg['producer'],
@@ -5780,6 +5788,7 @@ if __name__ == "__main__":
     joint.add_argument("--steps",type=int,default=8192)
     joint.add_argument("--batch",type=int,default=1024)
     joint.add_argument("--seed",type=int,default=206)
+    joint.add_argument("--lr-scale",type=float,default=1.)
     evaluation = tasks.add_parser("reference-evaluate")
     for name in ("anchor","normal","cache","destination"):
         evaluation.add_argument(name,type=Path)
@@ -5834,7 +5843,7 @@ if __name__ == "__main__":
         elif args.task == "cross-fit":
             fit_cross_modal(args.normal,args.cache,args.destination,args.mode,args.steps,args.width,args.batch,args.seed)
         elif args.task == "reference-joint":
-            fit_joint_reference(args.normal,args.cache,args.parent,args.destination,args.mode,args.steps,args.batch,args.seed)
+            fit_joint_reference(args.normal,args.cache,args.parent,args.destination,args.mode,args.steps,args.batch,args.seed,args.lr_scale)
         elif args.task == "reference-evaluate":
             evaluate_references(args.anchor,args.normal,args.cache,args.destination,args.fits)
         elif args.task == "reference-fit":
