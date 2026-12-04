@@ -7628,14 +7628,24 @@ def public_cost(path,destination):
 def probe_forward(cache, paths, destination, context=None):
     """Measure fitted class coverage and representation variation on held-out normal scans."""
     torch.set_num_threads(2)
+    strong = torch.load(paths[0]/'core.pt',map_location='cpu',weights_only=True)['mode'].startswith('strong-')
+    host_id = p.adapted_host_digest() if strong else p.PUBLIC_SHA
+    source = forward_source() if strong else public_source()
     groups = []
     for i in range(9,350,10):
         with np.load(cache/f'fit-{i:04}.npz') as sh:
-            if sh['host']!=p.PUBLIC_SHA or sh['producer']!=public_source():
-                raise ValueError('Probe is for the public host only')
+            if sh['host']!=host_id or sh['producer']!=source:
+                raise ValueError('Probe host or observation producer changed')
             a,g,y = (sh[k][::16] for k in ('a','g','y'))
+            if strong:
+                with np.load(context/f'fit-{i:04}.npz') as sem:
+                    if sem['source']!=strong_source() or sem['scan']!=sh['scan'] or not np.array_equal(sem['slots'],sh['slots']):
+                        raise ValueError('Semantic probe sample changed')
+                    a = np.concatenate((a,sem['semantic'][::16]),1)
+                    g = np.pad(g,((0,0),(0,0),(0,4)))
             if context:
-                with np.load(context/f'fit-{i:04}.npz') as extra:
+                physical_cache = R4_RUNS/'public-wide-inputs' if strong else context
+                with np.load(physical_cache/f'fit-{i:04}.npz') as extra:
                     if (extra['scan']!=sh['scan'] or extra['source']!=wide_source()
                             or not np.array_equal(extra['slots'],sh['slots'])):
                         raise ValueError('Broad probe sample changed')
@@ -7645,12 +7655,12 @@ def probe_forward(cache, paths, destination, context=None):
     results = {}
     for path in paths:
         state = torch.load(path/'core.pt',map_location='cpu',weights_only=True)
-        if state['host']!=p.PUBLIC_SHA:
+        if state['host']!=host_id:
             raise ValueError('Probe checkpoint host differs')
         model = make_forward(state['inputs'],len(state['classes']),state['mode'],state.get('native_width')).eval()
         model.load_state_dict(state['state'])
         cls = state['classes']
-        physical = g if model.mode.endswith('-wide') else g[:,:12,:8]
+        physical = g if strong or model.mode.endswith('-wide') else g[:,:12,:8]
         valid = torch.isin(y,cls)
         with torch.no_grad():
             d = torch.cat([model(a[ix],physical[ix]) for ix in torch.where(valid)[0].split(256)])
