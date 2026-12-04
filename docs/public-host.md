@@ -39,3 +39,27 @@ The host-independent baseline had nonzero gradients on 512 real normal points fo
 Every row scores 18,904,679 eligible returns, including 8,450 anomalies. The strict ceiling permits 1,889 false alarms across 273 annotated scan-instances. The joint baseline improved on the independent combination by 0.234 AP (95% paired sequence interval 0.15 to 0.33). It scored below unguided by 0.238 AP (interval −0.77 to −0.05). Rolling the physical class pairing improved AP, and exchanging raw patches within the predicted class had little effect. These findings prevent attributing the joint-over-independent difference to useful genuine template guidance. A constant beam-count input increased AP at this seed, but this one-sensor experiment cannot distinguish conditioning on acquisition from a changed bias or optimization trajectory.
 
 The joint probe selected 13 of 17 fitted classes and had effective rank 5.39 in the centered class-distance vector. Geometry-only selected 11, appearance-only 14. On this probe the median joint minimum distance was 0.267 without compactness and 0.00352 with compactness. Absolute support can become sharply concentrated while known-class accuracy remains high. The compact public fit had higher AP than its matched baseline, whereas compactness hurt the adapted-host fit. Their host weights and interaction blocks differ, so the sign change cannot be assigned to host adaptation alone.
+
+## Multiple templates and observed-coordinate prediction
+
+Each of 17 normal categories receives eight learned reference vectors initialized by within-class clustering. The input to clustering is unit-normalized native appearance whitened by a 2%-shrunken pooled within-class covariance. A normal distance to the fitted vectors remains in the anomaly score throughout optimization. Six nearby vectors participate in shared attention with the center semantic descriptor, two contextual descriptors and physical token. Final compatibility sums the native squared distance and two learned angular mismatches. The unguided control retains the same native radius and class compatibility readout but removes reference tokens from shared attention. The raw radius control reads the learned reference positions alone. Both discriminative fits used 4,096 updates, about 1.67 passes.
+
+A separate predictor uses the observed native and neighborhood semantic coordinates and six measured near-shell physical statistics. Outer-shell observations condition semantic location; center and neighborhood semantics and outer-shell observations condition near-shell geometry. The class-labeled Student-t fit uses relative discrimination and absolute conditional negative log likelihood. Its loss includes the class dispersion term. Scores from the different families have different units.
+
+| Score | AP (%) | AUROC (%) | FPR95 (%) | Strict hits / instances |
+|---|---:|---:|---:|---:|
+| modes-206 | 0.915 | 96.565 | 9.291 | 86 / 13 |
+| mode-unguided-206 | 0.848 | 96.225 | 11.107 | 78 / 13 |
+| conditional-206 | 0.389 | 87.362 | 60.396 | 0 / 0 |
+| joint-206 | 0.345 | 90.417 | 33.279 | 1 / 1 |
+| relative | 0.242 | 82.967 | 57.827 | 24 / 17 |
+| misaligned | 1.027 | 95.993 | 12.397 | 120 / 18 |
+| donor | 0.877 | 96.437 | 9.951 | 79 / 13 |
+| native-msp | 0.267 | 83.135 | 40.366 | 34 / 20 |
+| native-energy | 0.565 | 93.917 | 20.849 | 12 / 5 |
+| context-donor | 0.899 | 96.525 | 9.427 | 85 / 13 |
+| native-radius | 0.864 | 95.103 | 14.648 | 93 / 15 |
+
+The multiple-template model recovered 86 returns at the strict ceiling. The raw radius recovered 93, unguided recovered 78, and misaligning physical reference identities recovered 120. The 0.067 AP gain over unguided has a paired interval of 0.01 to 0.21 points. The gain over the radius alone has an interval spanning zero. Template guidance during fitting changes detection, but correct physical identity is not consistently advantageous under the interventions. The conditional model assigned 14 classes on the normal probe and had 96.23% probe accuracy at 4,096 updates; it recovered zero returns at this strict ceiling.
+
+The final allocation repeats the multiple-template fit at seed 207 and tests broader physical information at seed 206 with the same 4,096 updates. Eight measured returns nearest the query on each of two coarser voxel grids join the twelve local returns. Each grid selects the real return nearest the cell center. The encoder sees sensor-frame height, range and remission alongside offsets. The comparison tests this physical input package as a whole.
