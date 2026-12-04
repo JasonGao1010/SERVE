@@ -7088,7 +7088,152 @@ def strong_cache(destination):
             print('Learned host inputs',i,flush=True)
     p.write_json(destination/'cost.json',dict(seconds=time.perf_counter()-start))
 
-def make_forward(inputs,classes,mode):
+
+class StrongTemplates(nn.Module):
+    """Absolute normal support in two observed spaces, with target-excluding context."""
+    def __init__(self, inputs, classes, mode, native_width):
+        super().__init__()
+        self.mode, self.native, self.classes = mode, native_width, classes
+        self.logits = (inputs-native_width)//3
+        self.adim = native_width+self.logits
+        self.components = 16
+        n = classes*self.components
+        w = 128
+        self.keys_a = nn.Parameter(torch.zeros(n,self.adim))
+        self.keys_g = nn.Parameter(torch.zeros(n,15))
+        self.register_buffer('cue',torch.zeros(n,self.logits))
+        self.register_buffer('cue_g',torch.zeros(n,8))
+        self.register_buffer('center',torch.zeros(inputs))
+        self.register_buffer('scale',torch.ones(inputs))
+        for key,dim in [('a',self.adim),('g',15)]:
+            self.register_buffer('mean_'+key,torch.zeros(dim))
+            self.register_buffer('zca_'+key,torch.eye(dim))
+        self.register_buffer('radius',torch.ones(2))
+        self.context_a = network(self.logits,w,w)
+        self.point = network(4,w,w)
+        self.template = network(self.adim+15,w,w)
+        self.blocks = nn.ModuleList(nn.TransformerEncoderLayer(w,4,2*w,dropout=0.,activation='gelu',
+                                   batch_first=True,norm_first=True) for _ in range(3))
+        self.shift_a = nn.Linear(w,self.adim)
+        self.shift_g = nn.Linear(w,15)
+        for head in (self.shift_a,self.shift_g):
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+
+    def observations(self,a,g):
+        # Signed height, horizontal displacement and remission in two fine shells.
+        near = g[:,:12]
+        physical = torch.stack((near[:,:,:2].sinh().norm(dim=-1).asinh(),near[:,:,2],near[:,:,3]),-1)
+        stats = [v for shell in physical.split(6,1) for v in (shell.mean(1),shell.std(1,unbiased=False))]
+        target_g = torch.cat((*stats,g[:,0,8:11]),1)
+        target_a = torch.cat((F.normalize(a[:,:self.native])*math.sqrt(self.native),a[:,self.native:self.adim]),1)
+        context = ((a[:,self.adim:]-self.center[self.adim:])/self.scale[self.adim:]).reshape(len(a),2,self.logits)
+        outer = g[:,12:,:4]
+        return target_a,target_g,context,outer
+
+    @torch.no_grad()
+    def initialize(self,a,g,y,classes):
+        # Systematic normal fit queries, plus at least one observation per rare class.
+        ix = torch.cat((torch.where(y>=0)[0][::8],torch.stack([torch.where(y==c)[0][0] for c in classes]))).unique()
+        va,vg,ctx,outer = self.observations(a[ix],g[ix])
+        label = y[ix]
+        for key,values in [('a',va),('g',vg)]:
+            mean = values.mean(0)
+            std = values.std(0).clamp_min(1e-4)
+            z = ((values-mean)/std).double()
+            cov = z.new_zeros(z.shape[1],z.shape[1])
+            for c in classes:
+                group = z[label==c]
+                centered = group-group.mean(0)
+                cov += centered.T@centered
+            eig,vec = torch.linalg.eigh(cov/len(z))
+            mat = (vec*(.97*eig+.03*eig.mean()).clamp_min(1e-5).rsqrt())@vec.T
+            getattr(self,'mean_'+key).copy_(mean)
+            getattr(self,'zca_'+key).copy_(mat/std[:,None])
+        za,zg = (va-self.mean_a)@self.zca_a,(vg-self.mean_g)@self.zca_g
+        ra,rg = [],[]
+        physical_cue = outer.reshape(len(ix),2,8,4).mean(2).flatten(1)
+        for j,c in enumerate(classes):
+            take = label==c
+            a_c,g_c = za[take],zg[take]
+            both = torch.cat((a_c/math.sqrt(self.adim),g_c/math.sqrt(15)),1)
+            if self.mode=='strong-appearance':
+                both = a_c
+            if self.mode=='strong-geometry':
+                both = g_c
+            sel = torch.linspace(0,len(both)-1,self.components,device=a.device).long()
+            centers = both[sel]
+            for _ in range(12):
+                assignment = torch.cdist(both,centers).argmin(1)
+                centers = torch.stack([both[assignment==k].mean(0) if (assignment==k).any() else v for k,v in enumerate(centers)])
+            for k in range(self.components):
+                points = torch.where(assignment==k)[0]
+                if not len(points):
+                    points = sel[k:k+1]
+                t = j*self.components+k
+                self.keys_a[t].copy_(a_c[points].mean(0))
+                self.keys_g[t].copy_(g_c[points].mean(0))
+                self.cue[t].copy_(ctx[take][points].mean((0,1)))
+                self.cue_g[t].copy_(physical_cue[take][points].mean(0))
+            sl = slice(j*self.components,(j+1)*self.components)
+            ra.append(self.distance(a_c,self.keys_a[sl]).amin(1))
+            rg.append(self.distance(g_c,self.keys_g[sl]).amin(1))
+        self.radius.copy_(torch.stack([torch.cat(v).quantile(.9) for v in (ra,rg)]).clamp_min(.001))
+
+    @staticmethod
+    def distance(x,keys):
+        return torch.cdist(x,keys).square()/x.shape[1]
+
+    def energies(self,a,g,disrupt=False):
+        va,vg,ctx,outer = self.observations(a,g)
+        za,zg = (va-self.mean_a)@self.zca_a,(vg-self.mean_g)@self.zca_g
+        da,dg = self.distance(za,self.keys_a),self.distance(zg,self.keys_g)
+        sa = self.distance(ctx.mean(1),self.cue)
+        sg = self.distance(outer.reshape(len(a),2,8,4).mean(2).flatten(1),self.cue_g)
+        appearance = self.mode!='strong-geometry'
+        geometry = self.mode!='strong-appearance'
+        selected = (sa*appearance+sg*geometry).topk(3,largest=False).indices
+        tokens = []
+        if appearance:
+            tokens.append(self.context_a(ctx))
+        if geometry:
+            points = self.point(outer).reshape(len(a),2,8,-1).amax(2)
+            tokens.append(points)
+        context = torch.cat(tokens,1)
+        if self.mode!='strong-unguided':
+            keys = torch.cat((self.keys_a*appearance,self.keys_g*geometry),1)
+            context = torch.cat((context,self.template(keys)[selected]),1)
+        for block in self.blocks:
+            context = block(context)
+        # Both queries omit center features, center coordinates and the two near shells.
+        # Whitening fixes the observed coordinates. The learned shift cannot shrink the metric.
+        ca = self.distance(za-self.shift_a(context[:,0]).tanh(),self.keys_a)
+        cg = self.distance(zg-self.shift_g(context[:,(2 if appearance else 0) if geometry else 0]).tanh(),self.keys_g)
+        ea = torch.log1p((da+ca)*.5/self.radius[0])
+        eg = torch.log1p((dg+cg)*.5/self.radius[1])
+        if disrupt:
+            eg = eg.roll(self.components,1)
+        energy = (ea*appearance+eg*geometry)/(int(appearance)+int(geometry))
+        return energy.reshape(len(a),self.classes,self.components).amin(-1),ea,eg,da,dg
+
+    def forward(self,a,g,disrupt=False):
+        return self.energies(a,g,disrupt)[0]
+
+
+def strong_observed_inputs(obs,rows):
+    # The native logits and their measured neighborhood means share the stable sensor interface.
+    from dataclasses import replace
+    semantic,g = public_batch(replace(obs,features=obs.logits),rows)
+    a = np.concatenate((obs.features[rows].cpu().numpy(),semantic),1)
+    intensity = np.zeros(len(obs.ids),np.float32) if obs.intensity is None else obs.intensity
+    xyzi = np.column_stack((obs.xyz,intensity))
+    g = wide_inputs(g,*wide_patch(xyzi,rows))
+    return torch.from_numpy(a).cuda(),torch.from_numpy(g).cuda()
+
+
+def make_forward(inputs,classes,mode,native_width=None):
+    if mode.startswith('strong-'):
+        return StrongTemplates(inputs,classes,mode,native_width)
     if mode.startswith('public-'):
         if mode in ('public-modes','public-mode-unguided','public-mode-center','public-modes-wide'):
             return ContextTemplates(inputs,classes,mode)
@@ -7111,6 +7256,8 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
     groups = [[], []]
     records = p.stu_normal_split()[0].records
     public = mode.startswith('public-')
+    strong = mode.startswith('strong-')
+    native_width = None
     source = public_source() if public else forward_source()
     host_id = p.PUBLIC_SHA if public else p.paper_config()['model_sha256']
     for i in range(350):
@@ -7119,6 +7266,13 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
                     or sh['producer'] != source or sh['host'] != host_id):
                 raise ValueError('Forward input producer or normal population changed')
             a = sh['a']
+            if strong:
+                with np.load(context/f'fit-{i:04}.npz') as extra:
+                    if (not np.array_equal(sh['slots'],extra['slots']) or sh['host']!=extra['host']
+                            or sh['scan']!=extra['scan'] or extra['source']!=strong_source()):
+                        raise ValueError('Native feature and context identities differ')
+                    native_width = a.shape[1]
+                    a = np.concatenate((a,extra['semantic']),1)
             if mode in ('context-modes','center-modes','unguided-modes'):
                 import inspect,hashlib
                 with np.load(context/f'fit-{i:04}.npz') as extra:
@@ -7127,8 +7281,11 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
                         raise ValueError('Context cache and normal queries differ')
                     a = np.concatenate((a,extra['context']),axis=1)
             g = sh['g']
-            if mode.endswith('-wide'):
-                with np.load(context/f'fit-{i:04}.npz') as extra:
+            if mode.endswith('-wide') or strong:
+                physical_cache = R4_RUNS/'public-wide-inputs' if strong else context
+                if strong:
+                    g = np.pad(g,((0,0),(0,0),(0,4)))
+                with np.load(physical_cache/f'fit-{i:04}.npz') as extra:
                     if (not np.array_equal(extra['slots'],sh['slots']) or extra['scan']!=sh['scan']
                             or extra['source']!=wide_source()):
                         raise ValueError('Broad and local geometry do not match')
@@ -7138,12 +7295,12 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
     del groups
     a,g,y = train
     classes = y[y>=0].unique()
-    model = make_forward(a.shape[1], len(classes), mode).cuda()
+    model = make_forward(a.shape[1], len(classes), mode,native_width).cuda()
     model.center.copy_(a.mean(0))
     model.scale.copy_(a.std(0).clamp_min(1e-5))
     if hasattr(model,"initialize"):
         model.initialize(a,g,y,classes)
-    opt = torch.optim.AdamW(model.parameters(), lr=.001)
+    opt = torch.optim.AdamW(model.parameters(), lr=.0003 if strong else .001)
     def labeled(data):
         labels = data[-1]
         return torch.where(torch.isin(labels, classes))[0]
@@ -7172,9 +7329,11 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
             raise ValueError('Nonfinite forward fit')
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        if strong:
+            torch.nn.utils.clip_grad_norm_(model.parameters(),5.)
         opt.step()
     destination.mkdir(parents=True, exist_ok=False)
-    torch.save(dict(state=model.state_dict(),classes=classes.cpu(),inputs=a.shape[1],mode=mode,host=host_id),destination/'core.pt')
+    torch.save(dict(state=model.state_dict(),classes=classes.cpu(),inputs=a.shape[1],mode=mode,host=host_id,native_width=native_width),destination/'core.pt')
     meta = dict(seed=seed,steps=steps,batch=512,compact=compact,classification=classification,seconds=time.perf_counter()-start,
                 fit_labeled=len(fit_ids),probe_n=len(probe_ids),classes=classes.tolist(),history=history,
                 revision=revision,host=host_id,prepare_seconds=prepared-start,passes=steps*512/len(fit_ids),
@@ -7187,7 +7346,7 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
 
 def restore_forward(path):
     state = torch.load(path/'core.pt',weights_only=True,map_location='cpu')
-    model = make_forward(state['inputs'],len(state['classes']),state['mode'])
+    model = make_forward(state['inputs'],len(state['classes']),state['mode'],state.get('native_width'))
     model.load_state_dict(state['state'])
     return model.cuda().eval()
 
@@ -7201,6 +7360,8 @@ def forward_score(model,a,g,disrupt=False):
 
 
 def forward_observation_batch(host,xyzi,rows,model):
+    if isinstance(model,StrongTemplates):
+        return strong_observed_inputs(p.adapted_observations(host,xyzi,np.arange(len(xyzi))),rows)
     if isinstance(model,ContextTemplates):
         a,g = forward_inputs(host,xyzi,np.arange(len(xyzi)))
         context = context_features(xyzi,a,rows)
@@ -7427,7 +7588,7 @@ def probe_forward(cache, paths, destination, context=None):
         state = torch.load(path/'core.pt',map_location='cpu',weights_only=True)
         if state['host']!=p.PUBLIC_SHA:
             raise ValueError('Probe checkpoint host differs')
-        model = make_forward(state['inputs'],len(state['classes']),state['mode']).eval()
+        model = make_forward(state['inputs'],len(state['classes']),state['mode'],state.get('native_width')).eval()
         model.load_state_dict(state['state'])
         cls = state['classes']
         physical = g if model.mode.endswith('-wide') else g[:,:12,:8]
@@ -7589,7 +7750,7 @@ if __name__ == "__main__":
     forward_fit = tasks.add_parser("forward-fit")
     forward_fit.add_argument("cache",type=Path)
     forward_fit.add_argument("destination",type=Path)
-    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional","public-wide","public-modes-wide"))
+    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional","public-wide","public-modes-wide","strong-joint","strong-unguided","strong-appearance","strong-geometry"))
     forward_fit.add_argument("--steps",type=int,default=2048)
     forward_fit.add_argument("--context",type=Path)
     forward_fit.add_argument("--classification",type=float,default=1.)
