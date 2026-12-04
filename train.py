@@ -3733,10 +3733,12 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
                           instances=int(len(np.unique(instances[alarm&pos&(instances!=0)]))),
                           boundary_alarms=int((alarm&~pos&masks['boundary']).sum()),
                           cohorts={n:int((alarm&pos&m).sum()) for n,m in masks.items() if n!='boundary'})
-            for base in ('original','additive'):
+            for base in ('original','additive',*(('ec','hard','soft') if 'soft' in scores else ())):
                 ref = scores[base]
                 other = ref>fpr_cutoff(ref,labels,denominator)
-                counts[base]=dict(new=int((alarm&~other&pos).sum()),lost=int((~alarm&other&pos).sum()),
+                hit = np.unique(instances[alarm&pos&(instances!=0)])
+                other_hit = np.unique(instances[other&pos&(instances!=0)])
+                counts[base]=dict(new_instances=int(np.setdiff1d(hit,other_hit).size),lost_instances=int(np.setdiff1d(other_hit,hit).size),new=int((alarm&~other&pos).sum()),lost=int((~alarm&other&pos).sum()),
                                   new_alarms=int((alarm&~other&~pos).sum()),lost_alarms=int((~alarm&other&~pos).sum()))
             stats[k]['ceilings'][str(denominator)]=counts
         if k in cal_scores:
@@ -3745,7 +3747,7 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
             stats[k]['calibration']=dict(points=sum(map(len,blocks)),opposite_fpr=[
                 float((blocks[1-j]>v).mean()) for j,v in enumerate(cutoffs)])
     intervals={k+'-'+b:np.quantile((boot[k]-boot[b])[1:],[.025,.5,.975]).tolist()
-               for k in boot for b in ('original','additive','guided') if k!=b and b in boot}
+               for k in boot for b in ('original','additive','guided','ec','hard','soft') if k!=b and b in boot}
     p.write_json(destination/'result.json',dict(**meta,statistics=stats,paired_ap=intervals,
                  instances=int(len(np.unique(instances[pos&(instances!=0)]))),boundary_normals=int((~pos&masks['boundary']).sum()),
                  cohorts={k:int((m&pos).sum()) for k,m in masks.items() if k!='boundary'},
@@ -3936,34 +3938,206 @@ def load_scoring_model(checkpoint, verification):
     return model
 
 
+@torch.no_grad()
+def assignment_observations(model, raw, rows, shard, spacing, check):
+    sample = p.to_device(p.voxelize(raw['xyzi']), 'cuda')
+    encoded = model.encode(sample)
+    idx = torch.as_tensor(rows, device='cuda')
+    joint = model.joint_features(encoded['appearance'][idx], encoded['geometry'][idx])
+    memory = model.joint_memory
+    query = ((joint.double()-memory.center)/memory.scale) @ memory.transform
+    context = torch.as_tensor(neighbor_design(sample, encoded, rows), device='cuda', dtype=torch.float32)
+    ranges = torch.linalg.vector_norm(sample['xyzi'][idx,:3], dim=1)
+    classes = encoded['semantic_full'][idx].argmin(1)
+    if 'semantic' in shard and not np.array_equal(classes.cpu().numpy(), shard['semantic']):
+        raise ValueError('Host predictions changed')
+    weights = torch.empty((len(rows), memory.capacity), device='cuda', dtype=torch.float64)
+    ids = torch.empty((len(rows), 4), device='cuda', dtype=torch.long)
+    for start in range(0, len(rows), 4096):
+        sl = slice(start,start+4096)
+        # FP64 squared Euclidean distances in the frozen whitened coordinates.
+        distance = torch.cdist(query[sl], memory.bank).square()
+        nearest, order = distance.topk(4, largest=False)
+        ids[sl] = order
+        membership = (1-(distance-nearest[:,:1])/spacing).clamp_min_(0)
+        weights[sl] = membership/membership.sum(1,keepdim=True)
+    if check:
+        direct, expected = memory(joint[:4096],references=True)
+        if not torch.equal(ids[:4096],expected) or not torch.allclose(
+                (query[:4096]-memory.bank[expected[:,0]]).norm(dim=1),direct,rtol=1e-12,atol=1e-12):
+            raise ValueError('Frozen metric or identities changed')
+    if 'reference_ids' in shard and not np.array_equal(ids.cpu().numpy(),shard['reference_ids']):
+        raise ValueError('Retrieved identities differ from anchor')
+    return context, ranges, classes, ids, weights
+
+
+def fit_assignment(context, ranges, ids, membership, train, probe, seed):
+    p.seed_all(seed)
+    head = ConditionalReferences(512).cuda()
+    optimizer = torch.optim.AdamW(head.parameters(),lr=.002)
+    bands = head.range_band(ranges)
+    for band in range(4):
+        counts = torch.ones(512,device='cuda',dtype=torch.float64)
+        for idx in train[bands[train]==band].split(4096):
+            if membership is None:
+                counts += torch.bincount(ids[idx].flatten(),minlength=512)
+            else:
+                counts += 4*membership[idx].sum(0)  # same total pseudo-count scale
+        head.log_prior[band] = (counts/counts.sum()).log()
+    def loss(idx):
+        logits,_ = head.logits(context[idx],ranges[idx])
+        log_prob = logits.log_softmax(1)
+        if membership is None:
+            return -log_prob.gather(1,ids[idx]).mean()
+        return -(membership[idx]*log_prob).sum(1).mean()
+    generator = torch.Generator(device='cuda').manual_seed(seed)
+    best, stale, history = float('inf'), 0, []
+    for epoch in range(32):
+        order = train[torch.randperm(len(train),device='cuda',generator=generator)]
+        for idx in order.split(1024):
+            optimizer.zero_grad(set_to_none=True)
+            loss(idx).backward()
+            optimizer.step()
+        with torch.no_grad():
+            value = sum(loss(idx).item()*len(idx) for idx in probe.split(4096))/len(probe)
+        history.append(value)
+        if not math.isfinite(value):
+            raise ValueError('Invalid held-out normal loss')
+        if value < best-.001:
+            best, stale = value, 0
+            state = {k:v.detach().clone() for k,v in head.state_dict().items()}
+        else:
+            stale += 1
+            if stale==4:
+                break
+    head.load_state_dict(state)
+    return head.eval(), history
+
+
+def assignment_campaign(anchor,normal,destination):
+    import subprocess,time
+    start = time.perf_counter()
+    fit,cal = p.stu_normal_split()
+    manifest = p.screen_population()
+    dev = p.Scans(manifest)
+    checkpoint = p.digest(p.ROOT/'model.pt')
+    source = p.producer_source()
+    model = load_scoring_model(p.ROOT/'model.pt','ec')
+    bank = model.joint_memory.bank
+    spacing = torch.cdist(bank,bank).square().fill_diagonal_(float('inf')).amin(1).quantile(.5)
+    destination.mkdir(parents=True,exist_ok=False)
+    p.disk_check(800_000_000,destination)
+    meta = dict(manifest=manifest['sha256'],spacing=float(spacing),seed=SEED,producer=source)
+    def observations(role,i,raw,shard):
+        record = {'fit':fit,'calibration':cal,'dev':dev}[role].records[i]
+        rows = np.arange(len(raw['slots']))
+        if role=='fit':
+            valid = np.flatnonzero(raw['normal'])
+            rows = np.sort(np.random.default_rng([SEED,i]).choice(valid,4096,replace=False))
+        if (not np.array_equal(raw['slots'][rows],shard['slots']) or shard['scan_sha256'].item()!=record['scan_sha256']
+                or shard['producer_source'].item()!=source or shard['checkpoint'].item()!=checkpoint):
+            raise ValueError('Evidence provenance or rows changed')
+        return assignment_observations(model,raw,rows,shard,spacing,i==0)
+    size = 350*4096
+    weights = torch.empty((size,512),device='cuda',dtype=torch.float64)
+    contexts, ranges, ids, classes = [], [], [], []
+    for i in range(350):
+        with np.load(normal/f'fit-{i:04}.npz') as sh:
+            c,r,cls,j,w = observations('fit',i,p.read_normal_record(fit.records[i]),sh)
+        weights[i*4096:(i+1)*4096] = w
+        contexts.append(c)
+        ranges.append(r)
+        ids.append(j)
+        classes.append(cls)
+        if i%50==0:
+            print('fit scan',i,round(time.perf_counter()-start,2),flush=True)
+    context,ranges,ids,classes = map(torch.cat,(contexts,ranges,ids,classes))
+    meta['encode_fit_seconds'] = time.perf_counter()-start
+    distribution = weights.sum(0)/size
+    entropy = sum(float(torch.special.entr(x).sum()) for x in weights.split(4096))/size
+    meta['utilization'] = dict(mean_positive=sum(int((x>0).sum()) for x in weights.split(4096))/size,
+        entropy_nats=entropy,soft_mass=distribution.tolist(),hard_counts=torch.bincount(ids.flatten(),minlength=512).tolist(),
+        class_queries=torch.bincount(classes,minlength=19).tolist())
+    frames = torch.arange(350,device='cuda').repeat_interleave(4096)
+    probe = torch.isin(frames,torch.arange(4,350,8,device='cuda'))
+    heads = {}
+    for name,membership in [('hard',None),('soft',weights)]:
+        before = time.perf_counter()
+        heads[name],history = fit_assignment(context,ranges,ids,membership,torch.where(~probe)[0],torch.where(probe)[0],SEED)
+        meta[name]=dict(probe_loss=history,seconds=time.perf_counter()-before)
+        torch.save(heads[name].state_dict(),destination/(name+'.pt'))
+        print(name,meta[name],flush=True)
+    del weights, membership
+    @torch.no_grad()
+    def surprises(role,i,raw,shard):
+        c,r,cls,j,w = observations(role,i,raw,shard)
+        perm = paired_context_permutation(torch.zeros_like(cls),cls,ConditionalReferences.range_band(r))
+        output = {k:[] for k in ('hard','soft','shuffled')}
+        for idx in torch.arange(len(c),device='cuda').split(4096):
+            output['hard'].append(heads['hard'].surprise(c[idx],r[idx],j[idx]).cpu().numpy())
+            logits,prior = heads['soft'].logits(c[idx],r[idx])
+            for key,rows in [('soft',idx),('shuffled',perm[idx])]:
+                # Dot products retain the identity of each reference in the event.
+                weight = w[rows]
+                a = (weight*prior.double().exp()).sum(1)
+                b = (weight*logits.double().softmax(1)).sum(1)
+                output[key].append((a.log()-b.log()).cpu().numpy())
+        return {k:np.concatenate(v) for k,v in output.items()}
+    before = time.perf_counter()
+    tables = {k:[] for k in ('hard','soft','shuffled','parent')}
+    for i in CAL_FRAMES:
+        with np.load(normal/f'calibration-{i:04}.npz') as sh:
+            raw = p.read_normal_record(cal.records[i])
+            parts = surprises('calibration',i,raw,sh)
+            for k,v in dict(parent=sh['C'],**parts).items():
+                tables[k].append(v[sh['eligible']])
+            publish_shard(destination/f'cal-{i}.npz',parts)
+    tables = {k:np.sort(np.concatenate(v)) for k,v in tables.items()}
+    np.savez(destination/'tables.npz',**tables)
+    meta['calibration_seconds'] = time.perf_counter()-before
+    def contributions(role,i,raw,sh):
+        if role=='dev':
+            parts = surprises(role,i,raw,sh)
+        else:
+            path = destination/f'cal-{i}.npz'
+            with np.load(path) as saved:
+                parts = dict(saved)
+            path.unlink()
+        return {k:tables['parent'][np.maximum(0,tables[k].searchsorted(v,side='right')-1)] for k,v in parts.items()}
+    confirm_ec(anchor,normal,destination,contributions,meta,start)
+
+
 @torch.inference_mode()
-def confirm_ec(anchor,normal,destination):
+def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None):
     """Score the E+C ablation with fixed evidence; check live inference against its replay."""
     import subprocess,time
-    start=time.perf_counter()
+    start=time.perf_counter() if start is None else start
     revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
-    destination.mkdir(parents=True,exist_ok=False)
+    destination.mkdir(parents=True,exist_ok=contributions is not None)
     manifest=p.screen_population()
     dataset=p.Scans(manifest)
     labels=np.load(anchor/'labels.npy',mmap_mode='r')
-    models={k:load_scoring_model(p.ROOT/'model.pt',k) for k in ('ec','additive')}
-    scores={k:np.empty(len(labels),np.float32) for k in models}
-    def evaluate(sh,near):
+    models={k:load_scoring_model(p.ROOT/'model.pt',k) for k in ('ec','additive') if contributions is None}
+    scores={k:np.empty(len(labels),np.float32) for k in ('ec','additive',*(('hard','soft','shuffled') if contributions else ()))}
+    def evaluate(sh,near,role,i,raw=None):
         base=sh['A']+sh['G']
-        return {k:(base+spatial_median(sh['D']+v,near)).astype(np.float32) for k,v in
-                [('ec',sh['E'].astype(np.float64)+sh['C']),('additive',additive_verifier(sh))]}
-    calibration={k:[] for k in models}
+        local = dict(ec=sh['E'].astype(np.float64)+sh['C'],additive=additive_verifier(sh))
+        if contributions:
+            local.update({k:sh['E'].astype(np.float64)+v for k,v in contributions(role,i,raw,sh).items()})
+        return {k:(base+spatial_median(sh['D']+v,near)).astype(np.float32) for k,v in local.items()}
+    calibration={k:[] for k in scores}
     for i in CAL_FRAMES:
         with np.load(normal/f'calibration-{i:04}.npz') as sh:
             if sh['producer_source'].item()!=p.producer_source():
                 raise ValueError('Calibration producer changed')
-            for k,x in evaluate(sh,sh['support']).items():
+            for k,x in evaluate(sh,sh['support'],'calibration',i).items():
                 calibration[k].append(x[sh['eligible']])
     offsets=[0]
     masks={k:np.empty(len(labels),bool) for k in ('multiple','confident','boundary')}
     ag={k:np.empty(len(labels)) for k in ('A','G')}
     instances=np.empty(len(labels),np.int64)
     verified=[]
+    score_start=time.perf_counter()
     for i,record in enumerate(dataset.records):
         path=anchor/f'{i:04}.npz'
         raw=dataset[i]
@@ -3976,7 +4150,7 @@ def confirm_ec(anchor,normal,destination):
             sl=slice(offsets[-2],offsets[-1])
             if not np.array_equal(raw['targets'][rows],labels[sl]):
                 raise ValueError('Eligible rows changed')
-            full=evaluate(sh,sp['support'])
+            full=evaluate(sh,sp['support'],'dev',i,raw)
             for k,x in full.items():
                 scores[k][sl]=x[rows]
             cls=sh['semantic']
@@ -3988,7 +4162,7 @@ def confirm_ec(anchor,normal,destination):
                 ag[k][sl]=sh[k][rows]
             ids=raw['instance'][rows].astype(np.int64)
             instances[sl]=np.where(ids>0,(i+1)*65536+ids,0)
-            if i in (0,len(dataset)//2,len(dataset)-1):
+            if models and i in (0,len(dataset)//2,len(dataset)-1):
                 sample=p.to_device(p.voxelize(raw['xyzi']),'cuda')
                 for repeat in range(3):
                     for k in (tuple(models) if repeat%2 else reversed(models)):
@@ -4002,13 +4176,15 @@ def confirm_ec(anchor,normal,destination):
                             raise ValueError(f'Live {k} differs from frozen replay on scan {i}')
                         if repeat:
                             verified.append(dict(scan=i,points=len(cls),model=k,seconds=elapsed))
+    if meta is not None:
+        meta['dev_seconds']=time.perf_counter()-score_start
     if offsets[-1]!=len(labels):
         raise ValueError('Incomplete Dev-192')
     a,g=[v>fpr_cutoff(v,labels) for v in ag.values()]
     masks.update(appearance=a&~g,geometry=g&~a,both=a&g,neither=~a&~g)
     verification_report(destination,anchor,scores,labels,offsets,dataset.records,calibration,masks,instances,
-                        dict(revision=revision,checkpoint=p.paper_config()['model_sha256'],
-                             producer_source=p.producer_source(),live=verified),start)
+                        dict(**(meta or {}),checkpoint=p.paper_config()['model_sha256'],
+                             producer_source=p.producer_source(),live=verified,revision=revision),start)
 
 
 def anchor_diagnostics(directory):
@@ -4080,6 +4256,9 @@ if __name__ == "__main__":
     confirm = tasks.add_parser("confirm-ec")
     for name in ("anchor","normal","destination"):
         confirm.add_argument(name,type=Path)
+    assignment = tasks.add_parser("assignment")
+    for name in ("anchor","normal","destination"):
+        assignment.add_argument(name,type=Path)
     verifier = tasks.add_parser("verify")
     for name in ("anchor","normal","destination"):
         verifier.add_argument(name,type=Path)
@@ -4098,6 +4277,8 @@ if __name__ == "__main__":
             anchor_diagnostics(args.directory)
         elif args.task == "verify-diagnostics":
             verifier_diagnostics(args.anchor,args.fitted,args.destination)
+        elif args.task == "assignment":
+            assignment_campaign(args.anchor,args.normal,args.destination)
         elif args.task == "confirm-ec":
             confirm_ec(args.anchor,args.normal,args.destination)
         elif args.task == "verify":
