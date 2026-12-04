@@ -7232,9 +7232,30 @@ class RelationalTemplates(StrongTemplates):
         self.read_g = nn.LayerNorm(128)
         # Softplus keeps a positive contribution from each observed-coordinate radius.
         self.anchor_weight = nn.Parameter(torch.full((2,),-3.))
+        self.register_buffer('tail_location',torch.zeros(classes))
+        self.register_buffer('tail_scale',torch.ones(classes))
 
         if mode=='strong-relation-prior':
             self.prior_query = network(256,256,128)
+
+    @torch.no_grad()
+    def fit_normal_scale(self,a,g):
+        # Cross-class comparability diagnostic on real fit normals only. The
+        # monotone transform leaves within-winning-class score ordering intact.
+        distances = torch.cat([self(a[ix],g[ix]) for ix in torch.arange(0,len(a),8,device=a.device).split(512)])
+        values,ids = distances.min(1)
+        levels = values.new_tensor([.5,.95])
+        pooled = values.quantile(levels)
+        for c in range(self.classes):
+            group = values[ids==c]
+            weight = len(group)/(len(group)+64)
+            q = torch.lerp(pooled,group.quantile(levels),weight) if len(group) else pooled
+            self.tail_location[c] = q[0]
+            self.tail_scale[c] = (q[1]-q[0]).clamp_min(1e-5)
+
+    def normal_scaled(self,distances):
+        values,ids = distances.min(1)
+        return (values-self.tail_location[ids])/self.tail_scale[ids]
 
     def energies(self,a,g,disrupt=False,details=False):
         va,vg,ctx,outer = self.observations(a,g)
@@ -7304,7 +7325,7 @@ def make_forward(inputs,classes,mode,native_width=None):
     return ForwardTemplates(inputs,classes,mode)
 
 
-def fit_forward(cache, destination, mode, seed, steps, compact, classification, context=None):
+def fit_forward(cache, destination, mode, seed, steps, compact, classification, context=None, parent=None, learning_rate=None):
     import time, json, subprocess, resource
     start = time.perf_counter()
     revision = subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
@@ -7355,9 +7376,16 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
     model = make_forward(a.shape[1], len(classes), mode,native_width).cuda()
     model.center.copy_(a.mean(0))
     model.scale.copy_(a.std(0).clamp_min(1e-5))
-    if hasattr(model,"initialize"):
+    if parent is not None:
+        saved = torch.load(parent/'core.pt',map_location='cpu',weights_only=True)
+        if (saved['mode']!=mode or saved['host']!=host_id or saved['inputs']!=a.shape[1]
+                or not torch.equal(classes.cpu(),saved['classes'])):
+            raise ValueError('Parent model, vocabulary or host differs')
+        model.load_state_dict(saved['state'],strict=True)
+    elif hasattr(model,"initialize"):
         model.initialize(a,g,y,classes)
-    opt = torch.optim.AdamW(model.parameters(), lr=.0003 if strong else .001)
+    lr = learning_rate if learning_rate is not None else (.0003 if strong else .001)
+    opt = torch.optim.AdamW(model.parameters(),lr=lr)
     def labeled(data):
         labels = data[-1]
         return torch.where(torch.isin(labels, classes))[0]
@@ -7371,7 +7399,7 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
     history = []
     torch.cuda.synchronize()
     prepared = time.perf_counter()
-    generator = torch.Generator(device='cuda').manual_seed(seed)
+    generator = torch.Generator(device='cuda').manual_seed(seed+(1000003 if parent else 0))
     for step in range(steps+1):
         if step in (0, steps//4, steps//2, steps):
             with torch.no_grad():
@@ -7389,11 +7417,13 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
         if strong:
             torch.nn.utils.clip_grad_norm_(model.parameters(),5.)
         opt.step()
+    if isinstance(model,RelationalTemplates):
+        model.eval().fit_normal_scale(a,g)
     destination.mkdir(parents=True, exist_ok=False)
     torch.save(dict(state=model.state_dict(),classes=classes.cpu(),inputs=a.shape[1],mode=mode,host=host_id,native_width=native_width),destination/'core.pt')
     meta = dict(seed=seed,steps=steps,batch=512,compact=compact,classification=classification,seconds=time.perf_counter()-start,
                 fit_labeled=len(fit_ids),probe_n=len(probe_ids),classes=classes.tolist(),history=history,
-                revision=revision,host=host_id,prepare_seconds=prepared-start,passes=steps*512/len(fit_ids),
+                revision=revision,host=host_id,parent=str(parent) if parent else None,learning_rate=lr,prepare_seconds=prepared-start,passes=steps*512/len(fit_ids),
                 rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                 parameters=sum(v.numel() for v in model.parameters()),cuda_bytes=torch.cuda.max_memory_allocated())
     (destination/'fit.json').write_text(json.dumps(meta,indent=2)+'\n')
@@ -7454,6 +7484,8 @@ def evaluate_forward(paths,destination):
         raise ValueError('Cannot mix frozen hosts in a matched comparison')
     host = p.PublicLitePT() if public else interface_host('lite')
     names = [*models,'relative','misaligned','donor']
+    if isinstance(models[primary],RelationalTemplates):
+        names += ['class-scaled']
     if models[primary].mode=='strong-relation-prior':
         names += ['uniform-prior','shifted-prior']
     if strong:
@@ -7512,6 +7544,8 @@ def evaluate_forward(paths,destination):
                                (ea.amin(1)+eg.amin(1))*.5,(ea+eg.roll(core.components,1)).amin(1)*.5))
             d,*diagnostics = [torch.cat(v) for v in zip(*chunks)]
             extra.update(zip(('raw-joint','raw-semantic','raw-physical','separate','misaligned'),diagnostics))
+            if isinstance(core,RelationalTemplates):
+                extra['class-scaled'] = core.normal_scaled(d)
             if prior_chunks:
                 extra.update({k:torch.cat([v[k] for v in prior_chunks]) for k in prior_chunks[0]})
         else:
@@ -7860,6 +7894,8 @@ if __name__ == "__main__":
     forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional","public-wide","public-modes-wide","strong-joint","strong-unguided","strong-appearance","strong-geometry","strong-relation","strong-relation-blind","strong-relation-prior"))
     forward_fit.add_argument("--steps",type=int,default=2048)
     forward_fit.add_argument("--context",type=Path)
+    forward_fit.add_argument("--parent",type=Path)
+    forward_fit.add_argument("--lr",type=float)
     forward_fit.add_argument("--classification",type=float,default=1.)
     forward_fit.add_argument("--compact",type=float,default=1.)
     forward_fit.add_argument("--seed",type=int,default=206)
@@ -7896,7 +7932,7 @@ if __name__ == "__main__":
         elif args.task == "forward-evaluate":
             evaluate_forward(args.fits,args.destination)
         elif args.task == "forward-fit":
-            fit_forward(args.cache,args.destination,args.mode,args.seed,args.steps,args.compact,args.classification,args.context)
+            fit_forward(args.cache,args.destination,args.mode,args.seed,args.steps,args.compact,args.classification,args.context,args.parent,args.lr)
         elif args.task == "interface-cache":
             interface_cache(args.destination)
         elif args.task == "interface-cost":
