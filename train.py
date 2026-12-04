@@ -4517,7 +4517,7 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
     masks.update(appearance=a&~g,geometry=g&~a,both=a&g,neither=~a&~g)
     if component=='interface':
         # Define modality cohorts with their own independently fitted alarms,
-        # at the same empirical inlier budget as the historical A/G cohorts.
+        # at the strict 0.01% ceiling. Historical A/G cohorts use 1%.
         a,g=[scores[k]>fpr_cutoff(scores[k],labels,10000) for k in ('appearance-206','geometry-206')]
         masks.update(host_appearance_only=a&~g,host_geometry_only=g&~a,host_both=a&g,host_neither=~a&~g)
     verification_report(destination,anchor,scores,labels,offsets,dataset.records,calibration,masks,instances,
