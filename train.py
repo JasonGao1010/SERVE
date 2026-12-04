@@ -5282,6 +5282,7 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
     if destination.exists():
         raise FileExistsError(destination)
     start=time.perf_counter()
+    revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
     torch.set_num_threads(p.THREADS)
     torch.backends.cuda.matmul.allow_tf32=False
     p.seed_all(seed)
@@ -5333,7 +5334,7 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
         raise ValueError('Nonfinite joint fit')
     destination.mkdir(parents=True,exist_ok=False)
     torch.save(dict(state=core.state_dict(),parent=parent.name,verifier_mode=cfg['mode'],mode=mode,producer=cfg['producer']),destination/'core.pt')
-    p.write_json(destination/'fit.json',dict(revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
+    p.write_json(destination/'fit.json',dict(revision=revision,
         mode=mode,parent=parent.name,parent_checkpoint=p.digest(parent/'core.pt'),seed=seed,steps=steps,batch=batch,
         train=len(x),probe=len(h),samples=steps*batch,passes=steps*batch/len(x),parameters=sum(v.numel() for v in core.parameters()),
         trainable=sum(v.numel() for v in core.parameters() if v.requires_grad),trace=history,
@@ -5392,9 +5393,12 @@ def evaluate_references(anchor,normal,cache,destination,paths):
                 continue
             if isinstance(core,JointVerifier):
                 e=torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
-                outputs[name]=torch.cat([core(a,b,d) for a,b,d in zip(x.split(4096),j.split(4096),e.split(4096))]).cpu().numpy()
+                raw_c=torch.cat([core.verifier(a,b) for a,b in zip(x.split(4096),j.split(4096))])
+                outputs[name]=torch.cat([core.integrate(a,b) for a,b in zip(raw_c.split(4096),e.split(4096))]).cpu().numpy()
                 if name==main:
-                    for label in ('recipient','donor','template_donor'):
+                    if role=='calibration':
+                        outputs['recipient']=raw_c.cpu().numpy()
+                    for label in ('donor','template_donor'):
                         values=[]
                         for ix in torch.arange(len(x),device='cuda').split(4096):
                             a,b=x[ix],j[ix]
