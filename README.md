@@ -138,9 +138,21 @@ python train.py interface-confirm "$runs/my-fits" "$runs/my-confirm"
 python train.py interface-cost "$runs/my-fits" "$runs/my-confirm/cost.json"
 ```
 
+## Adapted frozen-host A/T/G research
+
+The primary research host is the STU-adapted LitePT embedded in `model.pt`. The enhancement takes original-slot decoded features and native semantic outputs through the point interface. It learns its own physical representation and normal templates. Reuse the validated normal input caches. The host-neutral broad raw neighborhoods occupy the historically named `assets/runs/public-wide-inputs` directory. Each fit or development comparison needs a fresh destination. See the [strong-template report](docs/strong-templates.md) and the exact parent, seed, optimization and comparison commands in [results.tsv](results.tsv).
+
+```bash
+r=assets/runs
+python train.py forward-fit "$r/forward-inputs" "$r/my-relational" strong-relation --context "$r/strong-inputs" --steps 8192 --compact .05
+python train.py forward-fit "$r/forward-inputs" "$r/my-enrolled" strong-latent --context "$r/strong-inputs" --parent "$r/my-relational" --steps 0 --compact .05
+python train.py forward-fit "$r/forward-inputs" "$r/my-latent" strong-latent --context "$r/strong-inputs" --parent "$r/my-enrolled" --steps 8192 --lr .0001 --compact .05
+python train.py predict "$STU_ROOT/train/206/velodyne/000009.bin" "$r/my-frame.scores" --forward-core "$r/my-latent" --native-output "$r/my-frame.npz"
+```
+
 ## Public frozen-host A/T/G campaign
 
-The autonomous campaign uses the public nuScenes LitePT-S backbone and its released 16-class head. The normal STU labels used to learn the enhancement have a separate vocabulary. See the [host and learning report](docs/public-host.md) and [research contract](program.md). Set `LITEPT_PUBLIC_WEIGHTS` to the downloaded `model_best.pth` when it is outside the recorded Hugging Face snapshot cache. The reader verifies its release digest.
+The completed public-host campaign used the public nuScenes LitePT-S backbone and its released 16-class head. The normal STU labels used to learn the enhancement have a separate vocabulary. See the [host and learning report](docs/public-host.md) and [research contract](program.md). Set `LITEPT_PUBLIC_WEIGHTS` to the downloaded `model_best.pth` when it is outside the recorded Hugging Face snapshot cache. The reader verifies its release digest.
 
 With the Python environment and `STU_ROOT` set as above, the following commands reproduce the complete angular baseline on fresh output paths. All fitting, native controls, calibration and evaluation of the public model operate independently of archived SERVE weights and scores.
 
