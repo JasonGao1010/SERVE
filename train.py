@@ -3519,6 +3519,235 @@ def compare_readouts(anchor, normal, destination, inputs, orientation, seed, fam
     print({k:s['metrics'] for k,s in stats.items()}, flush=True)
 
 
+@torch.inference_mode()
+def verification_rows(model, raw, rows, evidence, *, development=False, verify=False):
+    """Recompute frozen observations, retaining only the requested original slots."""
+    sample = p.to_device(p.voxelize(raw['xyzi']), 'cuda')
+    encoded = model.encode(sample)
+    row_ids = torch.as_tensor(rows, device='cuda')
+    target = torch.cat([F.normalize(encoded[key], dim=1)[row_ids]
+                        for key in ('appearance', 'geometry')], dim=1)
+    context = neighbor_design(sample, encoded, rows)
+    classes = encoded['semantic_full'].argmin(1)[row_ids].cpu()
+    distance = torch.linalg.vector_norm(sample['xyzi'][row_ids, :3], dim=1)
+    bands = ConditionalReferences.range_band(distance).cpu()
+    if development:
+        ids = evidence['reference_ids'][rows]
+        if not np.array_equal(classes.numpy(), evidence['semantic'][rows]):
+            raise ValueError('Host semantic predictions changed')
+    if not development or verify:
+        joint = model.joint_features(encoded['appearance'][row_ids], encoded['geometry'][row_ids])
+        retrieved = np.concatenate([model.joint_memory(x, references=True)[1].cpu().numpy()
+                                    for x in joint.split(8192)])
+        if development and not np.array_equal(retrieved, ids):
+            raise ValueError('Retrieved template identities changed')
+        ids = retrieved
+    if verify:
+        error = model.neighbor_residual(context, target).cpu().numpy()
+        if not np.allclose(error, evidence['feature_error'], rtol=2e-6, atol=1e-7):
+            raise ValueError('Frozen target or neighborhood differs from the archive')
+    # Bank coordinates already include the frozen center, scale and metric.
+    # A linear map of the mean equals the mean of mapped references.
+    template = model.joint_memory.bank.cpu().numpy()[ids].mean(1)
+    return template, context, target.cpu().numpy(), classes, bands
+
+
+def unified_verify(anchor, normal, destination, probe=False):
+    """One normal-only multivariate ridge predictor; all interventions share its weights."""
+    import subprocess, time
+    start = time.perf_counter()
+    revision = subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+    fit_data, cal_data = p.stu_normal_split()
+    manifest = p.screen_population()
+    dev_data = p.Scans(manifest)
+    model = load_model(p.ROOT/'model.pt')
+    checkpoint = p.digest(p.ROOT/'model.pt')
+    source = p.producer_source()
+    def inputs(role, i, verify=False):
+        dev = role == 'dev'
+        raw = dev_data[i] if dev else p.read_normal_record((fit_data if role=='fit' else cal_data).records[i])
+        record = (dev_data if dev else fit_data if role=='fit' else cal_data).records[i]
+        path = anchor/f'{i:04}.npz' if dev else normal/f'{role}-{i:04}.npz'
+        with np.load(path) as sh:
+            slots = sh['slots']
+            rows = np.searchsorted(raw['slots'],slots)
+            if (sh['scan_sha256'].item()!=record['scan_sha256'] or sh['checkpoint'].item()!=checkpoint
+                    or sh['producer_source'].item()!=source or not np.array_equal(raw['slots'][rows],slots)):
+                raise ValueError('Source scan, checkpoint, producer or slots changed')
+            if role=='fit':
+                eligible = np.flatnonzero(raw['normal'])
+                expected = np.sort(np.random.default_rng([p.SEED,i]).choice(eligible,min(len(eligible),4096),replace=False))
+                if not np.array_equal(expected, rows):
+                    raise ValueError('Normal fitting queries changed')
+            elif not np.array_equal(rows,np.arange(len(rows))) or len(rows)!=len(raw['slots']):
+                raise ValueError('Expected all observed slots')
+            return verification_rows(model,raw,rows,sh,development=dev,verify=verify)
+
+    if probe:
+        for role in ('fit','dev'):
+            before = time.perf_counter()
+            values = inputs(role,0,True)
+            print(role,len(values[0]),'seconds',time.perf_counter()-before,
+                  'peak CUDA allocated',torch.cuda.max_memory_allocated(),flush=True)
+        return
+    destination.mkdir(parents=True,exist_ok=False)
+    p.disk_check(1_000_000_000,destination)
+    # Sufficient statistics avoid storing the high-dimensional fitting set.
+    gram = cross = None
+    for i in range(350):
+        template,context,target,_,_ = inputs('fit',i)
+        design = np.column_stack((template,context,np.ones(len(target))))
+        if gram is None:
+            gram = np.zeros((design.shape[1],design.shape[1]))
+            cross = np.zeros((design.shape[1],target.shape[1]))
+        gram += design.T@design
+        cross += design.T@target.astype(np.float64)
+        if i%50==0:
+            print('fit',i,round(time.perf_counter()-start,1),flush=True)
+    # Ridge in centered unit-variance coordinates, with unpenalized intercept.
+    n = gram[-1,-1]
+    variance = np.maximum(gram.diagonal()[:-1] - gram[:-1,-1]**2/n,1e-10)
+    gram.flat[::len(gram)+1] += np.r_[.001*variance,0.]
+    weight = np.linalg.solve(gram,cross)
+    np.save(destination/'weight.npy',weight)
+    width = model.joint_memory.bank.shape[1]
+    only_template = np.r_[np.arange(width),len(gram)-1]
+    center_weight = np.linalg.solve(gram[np.ix_(only_template,only_template)],cross[only_template])
+    np.save(destination/'template-only.npy',center_weight)
+    fit_seconds = time.perf_counter()-start
+    names = ('guided','shuffle_context','shuffle_template','template_only')
+    def errors(role,i):
+        template,context,target,classes,bands = inputs(role,i)
+        perm = paired_context_permutation(torch.zeros_like(classes),classes,bands).numpy()
+        t = template @ weight[:template.shape[1]]
+        c = context @ weight[template.shape[1]:-1] + weight[-1]
+        # Both unit-norm observation blocks contribute their squared error.
+        return {name:np.square(target-prediction).sum(1) for name,prediction in
+                zip(names,(t+c,t+c[perm],t[perm]+c,template@center_weight[:-1]+center_weight[-1]))}
+    parent_cal = []
+    samples = {k:[] for k in names}
+    for i in CAL_FRAMES:
+        parts = errors('calibration',i)
+        publish_shard(destination/f'cal-{i}.npz',parts)
+        with np.load(normal/f'calibration-{i:04}.npz') as sh:
+            rows = sh['eligible']
+            parent_cal.append(sum(sh[k][rows] for k in ('E','C','L')))
+            for k in names:
+                samples[k].append(parts[k][rows])
+    # Match positive tails and zero mass on normal data. Repeated input
+    # residuals use the same upper empirical rank, including at inference.
+    target_distribution = np.sort(np.concatenate(parent_cal))
+    sorted_errors = {k:np.sort(np.concatenate(samples[k])) for k in names}
+    np.savez(destination/'calibration.npz',parent=target_distribution,**sorted_errors)
+    def calibrated(k,x):
+        rank = np.searchsorted(sorted_errors[k],x,side='right')-1
+        return target_distribution[rank.clip(0,len(target_distribution)-1)]
+    def score(sh,near,rows,parts):
+        common = sh['A']+sh['G']
+        d = sh['D']
+        local = dict(additive=sh['E']+sh['C']+sh['L'],**{k:calibrated(k,x) for k,x in parts.items()})
+        return {k:(common+spatial_median(d+x,near)).astype(np.float32)[rows] for k,x in local.items()}
+    cal_scores = {k:[] for k in ('additive',*names)}
+    for i in CAL_FRAMES:
+        temporary = destination/f'cal-{i}.npz'
+        with np.load(temporary) as parts,np.load(normal/f'calibration-{i:04}.npz') as sh:
+            for k,x in score(sh,sh['support'],sh['eligible'],parts).items():
+                cal_scores[k].append(x)
+        temporary.unlink()
+    calibration_seconds = time.perf_counter()-start-fit_seconds
+    labels = np.load(anchor/'labels.npy',mmap_mode='r')
+    scores = {k:np.lib.format.open_memmap(destination/f'{k}.npy',mode='w+',dtype='f4',shape=labels.shape)
+              for k in cal_scores}
+    offsets = [0]
+    scan_instance = np.zeros(len(labels),np.int64)
+    positive = labels==1
+    masks = {k:np.zeros(len(labels),bool) for k in ('appearance','geometry','confident','multiple','boundary')}
+    ag = {k:np.empty(len(labels)) for k in ('A','G')}
+    for i,record in enumerate(dev_data.records):
+        parts = errors('dev',i)
+        path = anchor/f'{i:04}.npz'
+        with np.load(path) as sh,np.load(anchor/'support'/path.name) as sp:
+            if sp['anchor_sha256'].item()!=p.digest(path):
+                raise ValueError('Spatial support producer changed')
+            rows = sp['eligible']
+            sl = slice(offsets[-1],offsets[-1]+len(rows))
+            offsets.append(sl.stop)
+            raw = dev_data[i]
+            if not np.array_equal(raw['targets'][rows],labels[sl]):
+                raise ValueError('Point labels or ordering changed')
+            for k,x in score(sh,sp['support'],rows,parts).items():
+                scores[k][sl] = x
+            for k in ag:
+                ag[k][sl] = sh[k][rows]
+            masks['confident'][sl] = sh['confidence'][rows]>=.9
+            masks['multiple'][sl] = sum((sh[k][rows]>0).astype(int) for k in ('E','C','L'))>=2
+            inst = raw['instance'][rows]
+            scan_instance[sl] = np.where(inst>0,(i+1)*65536+inst.astype(np.int64),0)
+            # A boundary has another host-predicted class within the eight
+            # closest neighbors and one meter, including across semantic classes.
+            near,dist = other_neighbors(raw['xyzi'][:,:3],8)
+            cls = sh['semantic']
+            masks['boundary'][sl] = ((cls[near]!=cls[:,None])&(dist<=1.)).any(1)[rows]
+        if i%32==0:
+            p.disk_check(100_000_000,destination)
+            print('dev',i,round(time.perf_counter()-start,1),flush=True)
+    if offsets[-1]!=len(labels):
+        raise ValueError('Incomplete development population')
+    dev_seconds = time.perf_counter()-start-fit_seconds-calibration_seconds
+    a,g = [x>fpr_cutoff(x,labels) for x in ag.values()]
+    masks.update(appearance=a&~g,geometry=g&~a,both=a&g,neither=~a&~g)
+    return verification_report(destination,anchor,scores,labels,offsets,dev_data.records,cal_scores,
+                               masks,scan_instance,dict(revision=revision,checkpoint=checkpoint,
+                               producer_source=source,producer_revision=p.PRODUCER_REVISION,queries=int(n),
+                               weights=weight.size,fit_seconds=fit_seconds,calibration_seconds=calibration_seconds,
+                               development_seconds=dev_seconds),start)
+
+
+def verification_report(destination,anchor,scores,labels,offsets,records,cal_scores,masks,instances,meta,start):
+    import resource,time
+    pos = labels==1
+    scores = dict(original=np.load(anchor/'scores.npy',mmap_mode='r'),**scores)
+    changes = np.flatnonzero(np.r_[True,np.diff([r['sequence'] for r in records])!=0,True])
+    slices = [slice(offsets[a],offsets[b]) for a,b in zip(changes[:-1],changes[1:])]
+    weights = np.random.default_rng(206).multinomial(len(slices),np.full(len(slices),1/len(slices)),size=1000)
+    boot = {}
+    stats = {}
+    for k,x in scores.items():
+        calc = p.PointOODMetricsCalculator()
+        calc.all_scores,calc.all_labels = [x],[labels]
+        metrics = {n:float(v) for n,v in calc.compute_metrics().items()}
+        boot[k] = sequence_ap(x,labels,slices,np.vstack([np.ones(len(slices)),weights]))
+        if abs(boot[k][0]-metrics['AP'])>1e-9:
+            raise ValueError('Paired AP differs from official metric')
+        stats[k] = dict(metrics=metrics,ceilings={})
+        for denominator in (10000,1000,100):
+            cutoff = fpr_cutoff(x,labels,denominator)
+            alarm = x>cutoff
+            counts = dict(threshold=float(cutoff),ties=int(((x==cutoff)&~pos).sum()),
+                          detected=int((alarm&pos).sum()),alarms=int((alarm&~pos).sum()),
+                          instances=int(len(np.unique(instances[alarm&pos&(instances!=0)]))),
+                          boundary_alarms=int((alarm&~pos&masks['boundary']).sum()),
+                          cohorts={n:int((alarm&pos&m).sum()) for n,m in masks.items() if n!='boundary'})
+            for base in ('original','additive'):
+                ref = scores[base]
+                other = ref>fpr_cutoff(ref,labels,denominator)
+                counts[base]=dict(new=int((alarm&~other&pos).sum()),lost=int((~alarm&other&pos).sum()),
+                                  new_alarms=int((alarm&~other&~pos).sum()),lost_alarms=int((~alarm&other&~pos).sum()))
+            stats[k]['ceilings'][str(denominator)]=counts
+        if k in cal_scores:
+            blocks=[np.concatenate(cal_scores[k][j::2]) for j in (0,1)]
+            cutoffs=[np.quantile(b,.99,method='higher') for b in blocks]
+            stats[k]['calibration']=dict(points=sum(map(len,blocks)),opposite_fpr=[
+                float((blocks[1-j]>v).mean()) for j,v in enumerate(cutoffs)])
+    intervals={k+'-'+b:np.quantile((boot[k]-boot[b])[1:],[.025,.5,.975]).tolist()
+               for k in boot for b in ('original','additive','guided') if k!=b}
+    p.write_json(destination/'result.json',dict(**meta,statistics=stats,paired_ap=intervals,
+                 instances=int(len(np.unique(instances[pos&(instances!=0)]))),boundary_normals=int((~pos&masks['boundary']).sum()),
+                 cohorts={k:int((m&pos).sum()) for k,m in masks.items() if k!='boundary'},
+                 wall_seconds=time.perf_counter()-start,peak_cuda_bytes=torch.cuda.max_memory_allocated(),
+                 peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
+
+
 def anchor_diagnostics(directory):
     """Evaluate fixed A/G controls and describe verifier overlap on the same official point identities."""
     labels = np.load(directory/'labels.npy', mmap_mode='r')
@@ -3581,6 +3810,10 @@ if __name__ == "__main__":
     tasks.add_parser("normal-cache").add_argument("directory", type=Path)
     tasks.add_parser("development-support").add_argument("directory", type=Path)
     tasks.add_parser("anchor-diagnostics").add_argument("directory", type=Path)
+    verifier = tasks.add_parser("verify")
+    for name in ("anchor","normal","destination"):
+        verifier.add_argument(name,type=Path)
+    verifier.add_argument("--probe",action="store_true")
     compare = tasks.add_parser("compare")
     compare.add_argument("anchor", type=Path)
     compare.add_argument("normal", type=Path)
@@ -3593,6 +3826,8 @@ if __name__ == "__main__":
     with threadpool_limits(limits=p.THREADS):
         if args.task == "anchor-diagnostics":
             anchor_diagnostics(args.directory)
+        elif args.task == "verify":
+            unified_verify(args.anchor,args.normal,args.destination,args.probe)
         elif args.task == "compare":
             compare_readouts(args.anchor,args.normal,args.destination,args.inputs,args.orientation,args.half_seed,args.family)
         elif args.task == "normal-cache":
