@@ -2677,8 +2677,8 @@ class Model(SERVE):
             sample['xyzi'][selected,3:4],sample['offset'][selected]),1)
         return encoded
 
-    def encode(self, sample, positions=None):
-        encoded = self.encode_view(sample,positions)
+    @staticmethod
+    def complementary_view(sample):
         # A half-turn around the sensor preserves range, height and point identity.
         # Revoxelize the rotated returns with the same native preprocessing.
         rotated = sample['xyzi'].detach().cpu().numpy().copy()
@@ -2692,7 +2692,11 @@ class Model(SERVE):
         ordered = rotated[view['order'].numpy()].astype(np.float64)
         means = np.add.reduceat(ordered, pointer[:-1], axis=0) / np.diff(pointer)[:, None]
         view['voxel_xyzi'] = torch.from_numpy(means.astype(np.float32))
-        view = to_device(view, sample['xyzi'].device)
+        return to_device(view, sample['xyzi'].device)
+
+    def encode(self, sample, positions=None):
+        encoded = self.encode_view(sample,positions)
+        view = self.complementary_view(sample)
         alternate = self.encode_view(view,positions)
         encoded['alternate_shallow'] = alternate['shallow']
         encoded['alternate_appearance'] = alternate['appearance']
@@ -5898,6 +5902,161 @@ def anchor_diagnostics(directory):
         k:np.bincount(overlap[mask],minlength=4).tolist() for k,mask in [('normal',~positive),('anomaly',positive)]}))
 
 
+
+R4_RUNS = p.ROOT / 'assets/runs'
+SQUEEZE_REVISION = '99b827f0228ff0e997473ac8e2cecbaa4af7d7c7'
+
+
+class SqueezeHost(nn.Module):
+    """Use the checkpoint's native projection, decoder, classifier and pixel inverse."""
+    def __init__(self):
+        import subprocess, sys, tarfile, yaml
+        super().__init__()
+        source = R4_RUNS/'lidar-bonnetal'
+        if (subprocess.check_output(['git','-C',source,'rev-parse','HEAD'],text=True).strip()!=SQUEEZE_REVISION
+                or subprocess.check_output(['git','-C',source,'diff','HEAD','--','train'])):
+            raise ValueError('SqueezeSeg source differs from the verified author release')
+        sys.path.insert(0,str(source/'train'))
+        from common.laserscan import LaserScan
+        from backbones.squeezeseg import Backbone
+        from tasks.semantic.decoders.squeezeseg import Decoder
+        archive = R4_RUNS/'readiness/squeezeseg.tar.gz'
+        if p.digest(archive)!='c07213a246ccf1dedd3cc0b3b76b365a7f14c982c5d165e3e1b9a7eddf5379ea':
+            raise ValueError('SqueezeSeg archive changed')
+        import io
+        with tarfile.open(archive) as tar:
+            def member(name):
+                return tar.extractfile('squeezeseg/'+name).read()
+            cfg=yaml.safe_load(member('arch_cfg.yaml'))
+            self.labels=yaml.safe_load(member('data_cfg.yaml'))
+            if any(self.labels['learning_map'][k]!=v+1 for k,v in p.STU_NORMAL_SEMANTICS.items()):
+                raise ValueError('Incompatible fine semantic vocabulary')
+            if any(o['use'] for o in cfg['post'].values()):
+                raise ValueError('Unsupported native postprocessing')
+            self.sensor=cfg['dataset']['sensor']
+            self.encoder=Backbone(cfg['backbone'])
+            h,w=(self.sensor['img_prop'][k] for k in ('height','width'))
+            self.scan=LaserScan(True,h,w,self.sensor['fov_up'],self.sensor['fov_down'])
+            _,skips=self.encoder.eval()(torch.zeros(1,5,h,w))
+            self.decoder=Decoder(cfg['decoder'],skips,cfg['backbone']['OS'],self.encoder.get_last_depth())
+            self.head=nn.Sequential(nn.Dropout2d(cfg['head']['dropout']),nn.Conv2d(self.decoder.get_last_depth(),20,3,padding=1))
+            for m,name in ((self.encoder,'backbone'),(self.decoder,'segmentation_decoder'),(self.head,'segmentation_head')):
+                m.load_state_dict(torch.load(io.BytesIO(member(name)),map_location='cpu',weights_only=True),strict=True)
+        self.requires_grad_(False).eval().cuda()
+
+    def project(self,xyzi):
+        s=self.scan
+        s.set_points(xyzi[:,:3],xyzi[:,3])
+        frame=torch.from_numpy(np.concatenate((s.proj_range[None],s.proj_xyz.transpose(2,0,1),s.proj_remission[None])))
+        mean,std=(torch.tensor(self.sensor[k])[:,None,None] for k in ('img_means','img_stds'))
+        return ((frame-mean)/std*torch.from_numpy(s.proj_mask)).unsqueeze(0).cuda()
+
+    def forward(self,xyzi):
+        x=self.project(xyzi)
+        z,skips=self.encoder(x)
+        features=self.decoder(z,skips)
+        logits=self.head(features)
+        y,x=(torch.from_numpy(v).long().cuda() for v in (self.scan.proj_y,self.scan.proj_x))
+        return features[0,:,y,x].T.contiguous(),logits[0,:,y,x].T.contiguous()
+
+
+def lite_interface(host,xyzi):
+    sample=p.to_device(p.voxelize(xyzi),'cuda')
+    # Native-view decoded features precede the host-specific detail embedding.
+    feature=host.backbone_features(sample)
+    energy=host.feature_energy(host.appearance_features(sample,feature))
+    alternate=Model.complementary_view(sample)
+    second=host.feature_energy(host.features(alternate))
+    use=SERVE.semantic_ambiguity(second)<SERVE.semantic_ambiguity(energy)
+    return feature, -torch.where(use[:,None],second,energy)
+
+
+def raw_patch(xyzi,rows):
+    # Four actual neighbors and the query share one point MLP. Each token
+    # carries relative XYZ, native remission, height and range of the query.
+    near,_=other_neighbors(xyzi[:,:3],4)
+    ids=np.column_stack((rows,near[rows]))
+    points=xyzi[ids].copy()
+    points[:,:,:3]-=xyzi[rows,None,:3]
+    center=xyzi[rows,:3]
+    loc=np.column_stack((center[:,2],np.linalg.norm(center,axis=1)/50))
+    return np.concatenate((points,np.broadcast_to(loc[:,None],(*ids.shape,2))),axis=2)
+
+
+@torch.inference_mode()
+def interface_cache(destination):
+    import inspect,hashlib,time
+    before=time.perf_counter()
+    fit=p.stu_normal_split()[0].records
+    lite=load_model(p.ROOT/'model.pt').appearance
+    squeeze=SqueezeHost()
+    source=hashlib.sha256(''.join(inspect.getsource(v) for v in
+        (lite_interface,Model.complementary_view,raw_patch,other_neighbors,SqueezeHost,interface_cache)).encode()).hexdigest()
+    checkpoint=p.digest(p.ROOT/'model.pt')
+    if checkpoint!=p.paper_config()['model_sha256']:
+        raise ValueError('LitePT weights changed')
+    parents=[restore_reference(R4_RUNS/f'r3-matching-{seed}')[0].eval() for seed in (206,207)]
+    parent_hash=[p.digest(R4_RUNS/f'r3-matching-{seed}/core.pt') for seed in (206,207)]
+    scales=evidence_scales()
+    destination.mkdir(exist_ok=True,parents=True)
+    for i,rec in enumerate(fit[:350]):
+        if i%25==0:
+            p.disk_check((350-i)*4_500_000+20_000_000,destination)
+        path=destination/f'fit-{i:04}.npz'
+        normal=R4_RUNS/'normal-192'/path.name
+        richpath=R4_RUNS/'r2-observations'/path.name
+        identity=dict(scan=rec['scan_sha256'],normal=p.digest(normal),rich=p.digest(richpath),
+                      source=source,parents=parent_hash,checkpoint=checkpoint)
+        if path.exists():
+            with np.load(path) as sh:
+                if any(not np.array_equal(sh[k],v) for k,v in identity.items()):
+                    raise ValueError(f'Stale interface evidence at {path}')
+            continue
+        raw=p.read_normal_record(rec)
+        with np.load(normal) as sh, checked_reference(R4_RUNS/'r2-observations','fit',i,sh) as rich:
+            rows=assignment_rows('fit',i,rec,raw,sh,checkpoint,p.producer_source())
+            a,logit=lite_interface(lite,raw['xyzi'])
+            b,second=squeeze(raw['xyzi'])
+            if not np.array_equal(logit.argmax(1)[rows].cpu(),rich['semantic']):
+                raise ValueError('Native LitePT output changed')
+            if i==0:
+                check_squeeze_native(squeeze,raw,second,destination)
+            x=torch.from_numpy(reference_inputs(rich)).cuda()
+            ids=torch.from_numpy(rich['ids'].astype(np.int64)).cuda()
+            z=torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
+            y=torch.stack([c(x,ids,z)+z[:,:2].sum(1) for c in parents],1)
+            publish_shard(path,dict(**identity,slots=sh['slots'],lite=a[rows].cpu().numpy(),
+                squeeze=b[rows].cpu().numpy(),patch=raw_patch(raw['xyzi'],rows),target=y.cpu().numpy(),ids=rich['ids'][:,0]))
+        if i%25==0:
+            print('interface normal',i,round(time.perf_counter()-before,2),flush=True)
+
+
+def check_squeeze_native(host,raw,logits,destination):
+    from tasks.semantic.dataset.kitti.parser import SemanticKitti
+    import tempfile
+    xyzi=raw['xyzi']
+    with tempfile.TemporaryDirectory() as temp:
+        scans=Path(temp)/'sequences/00/velodyne'
+        scans.mkdir(parents=True)
+        xyzi.tofile(scans/'000000.bin')
+        official=SemanticKitti(temp,[0],host.labels['labels'],host.labels['color_map'],
+            host.labels['learning_map'],host.labels['learning_map_inv'],host.sensor,gt=False)[0]
+        image=official[0][None].cuda()
+        z,skips=host.encoder(image)
+        native=host.head(host.decoder(z,skips)).softmax(1)[0].argmax(0)
+        x,y=(official[j][:len(xyzi)].cuda() for j in (6,7))
+        if not (torch.equal(image,host.project(xyzi)) and torch.equal(native[y,x],logits.argmax(1))):
+            raise ValueError('SqueezeSeg native projection or unprojection changed')
+        pixels=torch.unique(y*image.shape[-1]+x).numel()
+        pitch=np.rad2deg(np.arcsin(xyzi[:,2]/np.linalg.norm(xyzi[:,:3],axis=1)))
+        pred=logits.argmax(1).cpu().numpy()
+        labeled=raw['allowed'].sum(1)==1
+        p.write_json(destination/'squeeze-probe.json',dict(scan='206/000000',returns=len(xyzi),pixels=pixels,
+            clipped=int(((pitch>3)|(pitch< -25)).sum()),ignore_predictions=int((pred==0).sum()),
+            fine_labeled=int(labeled.sum()),fine_correct=int((pred[labeled]==1+raw['allowed'][labeled].argmax(1)).sum()),
+            remission_quantiles=np.quantile(xyzi[:,3],[0,.5,.99,1]).tolist(),source=SQUEEZE_REVISION))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     tasks = parser.add_subparsers(dest="task", required=True)
@@ -5997,9 +6156,12 @@ if __name__ == "__main__":
     compare.add_argument("--orientation", choices=("two-sided","upper"), default="two-sided")
     compare.add_argument("--family", choices=("gaussian", "distill", "rank", "cap"), default="gaussian")
     compare.add_argument("--half-seed", type=int)
+    tasks.add_parser("interface-cache").add_argument("destination",type=Path)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "anchor-diagnostics":
+        if args.task == "interface-cache":
+            interface_cache(args.destination)
+        elif args.task == "anchor-diagnostics":
             anchor_diagnostics(args.directory)
         elif args.task == "verify-diagnostics":
             verifier_diagnostics(args.anchor,args.fitted,args.destination)
