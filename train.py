@@ -7391,11 +7391,14 @@ def evaluate_forward(paths,destination):
     destination.mkdir(parents=True,exist_ok=False)
     models = {path.name:restore_forward(path) for path in paths}
     primary = next(iter(models))
+    strong = isinstance(models[primary],StrongTemplates)
     public = models[primary].mode.startswith('public-')
     if any(m.mode.startswith('public-')!=public for m in models.values()):
         raise ValueError('Cannot mix frozen hosts in a matched comparison')
     host = p.PublicLitePT() if public else interface_host('lite')
     names = [*models,'relative','misaligned','donor']
+    if strong:
+        names += ['raw-joint','raw-semantic','raw-physical','separate','native-msp','native-energy']
     if public:
         names += ['native-msp','native-energy']
         if isinstance(models[primary],PublicJoint):
@@ -7422,7 +7425,10 @@ def evaluate_forward(paths,destination):
     seconds = []
     def measure(raw,rows):
         t = time.perf_counter()
-        if public:
+        if strong:
+            observed = p.adapted_observations(host,raw['xyzi'],raw['slots'])
+            a,g = strong_observed_inputs(observed,rows)
+        elif public:
             observed = public_observe(host,raw)
             a,g = public_batch(observed,rows)
             if any(m.mode.endswith('-wide') for m in models.values()):
@@ -7430,11 +7436,24 @@ def evaluate_forward(paths,destination):
             a,g = torch.from_numpy(a).cuda(),torch.from_numpy(g).cuda()
         else:
             a,g = forward_observation_batch(host,raw['xyzi'],rows,models[primary])
-        d = forward_score(models[primary],a,g)
+        extra = {}
+        if strong:
+            core = models[primary]
+            chunks = []
+            for ix in torch.arange(len(a),device=a.device).split(2048):
+                d,ea,eg,da,dg = core.energies(a[ix],g[ix])
+                ra,rg = torch.log1p(da/core.radius[0]),torch.log1p(dg/core.radius[1])
+                chunks.append((d,(ra+rg).amin(1)*.5,ra.amin(1),rg.amin(1),
+                               (ea.amin(1)+eg.amin(1))*.5,(ea+eg.roll(core.components,1)).amin(1)*.5))
+            d,*diagnostics = [torch.cat(v) for v in zip(*chunks)]
+            extra.update(zip(('raw-joint','raw-semantic','raw-physical','separate','misaligned'),diagnostics))
+        else:
+            d = forward_score(models[primary],a,g)
         torch.cuda.synchronize()
         seconds.append(time.perf_counter()-t)
         out = {primary:d.amin(1),'relative':1-(-16*d).softmax(1).amax(1)}
-        if public:
+        out.update(extra)
+        if public or strong:
             logits = observed.logits[rows]
             out.update({'native-msp':1-logits.softmax(1).amax(1),'native-energy':-logits.logsumexp(1)})
             if 'feature-distance' in names:
@@ -7458,7 +7477,8 @@ def evaluate_forward(paths,destination):
             out['native-radius'] = torch.cat([torch.cdist(chunk,core.keys).square().amin(1)/core.native
                                              for chunk in native.split(2048)])
         out['donor'] = forward_score(models[primary],a,g[perm]).amin(1)
-        out['misaligned'] = forward_score(models[primary],a,g,True).amin(1)
+        if not strong:
+            out['misaligned'] = forward_score(models[primary],a,g,True).amin(1)
         if 'independent' in names:
             out['independent'] = (out['appearance-206']+out['geometry-206'])/2
         return {k:v.cpu().numpy() for k,v in out.items()}
@@ -7492,6 +7512,8 @@ def evaluate_forward(paths,destination):
             if not np.array_equal(weights,old['weights']):
                 raise ValueError('Paired sequence draws changed')
             parents = {(k if k.startswith('r3') else 'r4-'+k):old['ap_'+k] for k in ('r3-206','r3-207','joint-206','joint-207')}
+            if strong:
+                parents.update({k:old['ap_'+k] for k in ('original','additive')})
     draws = np.vstack((np.ones(len(slices)),weights))
     stats,boot,hits = {},{},{}
     pos = truth==1
@@ -7845,7 +7867,15 @@ if __name__ == "__main__":
                     if observed.any():
                         rows = np.arange(observed.sum())
                         model = restore_forward(args.forward_core)
-                        if model.mode.startswith('public-'):
+                        if isinstance(model,StrongTemplates):
+                            obs = p.adapted_observations(interface_host('lite'),points[observed],np.flatnonzero(observed),
+                                                         p.SensorSpec(beam_count=args.beam_count))
+                            a,g = strong_observed_inputs(obs,rows)
+                            scores[observed] = forward_score(model,a,g).amin(1).cpu().numpy()
+                            if args.native_output:
+                                publish_shard(args.native_output,dict(ids=obs.ids,score=scores[observed],
+                                    logits=obs.logits.cpu().numpy(),semantic=obs.logits.argmax(1).cpu().numpy(),slot_count=len(observed)))
+                        elif model.mode.startswith('public-'):
                             raw = dict(xyzi=points[observed],slots=np.flatnonzero(observed))
                             sensor = p.SensorSpec(beam_count=args.beam_count)
                             host_inputs = p.PublicLitePT()(raw['xyzi'][:,:3],raw['slots'],raw['xyzi'][:,3],sensor)
