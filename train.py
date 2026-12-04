@@ -4951,7 +4951,7 @@ class ReferenceVerifier(nn.Module):
                                        support.mean(1,keepdim=True)),1)).flatten()
 
 
-TEMPLATE_MODES=('fixed','direct','frozen','native','code','matching','supported','token-only')
+TEMPLATE_MODES=('fixed','direct','frozen','native','code','matching','supported','token-only','reset-native','reset-code')
 
 
 class TemplateVerifier(ReferenceVerifier):
@@ -4966,12 +4966,14 @@ class TemplateVerifier(ReferenceVerifier):
         self.register_buffer('mean',parent.mean)
         self.register_buffer('scale',parent.scale)
         keys=parent.template_keys().detach()
+        if mode.startswith('reset-'):
+            keys=keys.mean(0,keepdim=True).expand_as(keys).clone()
         self.register_buffer('initial_keys',keys)
         if mode in ('fixed','direct','token-only'):
             self.tokens=nn.Parameter(keys.clone(),requires_grad=mode!='fixed')
         else:
             bank=parent.bank.detach().clone()
-            if mode=='code':
+            if mode in ('code','reset-code'):
                 order=torch.randperm(len(bank),generator=torch.Generator().manual_seed(907))
                 bank=bank[order]
             self.tokens=nn.Parameter(bank,requires_grad=mode!='frozen')
@@ -5413,6 +5415,14 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed,lr
     x,j,e,y=tensors(train)
     h,k,f,t=tensors(probe)
     del train,probe
+    reset=mode.startswith('reset-')
+    if reset:
+        # Compute the normal teacher once before updating the shared verifier layers.
+        with torch.no_grad():
+            def teacher_surprise(samples,identities):
+                return torch.cat([inherited.verifier(a,b) for a,b in zip(samples.split(4096),identities.split(4096))])
+            teacher_train=teacher_surprise(x,j)
+            teacher_probe=teacher_surprise(h,k)
     groups=[dict(params=readout.parameters(),lr=.0003)]
     if template:
         groups.append(dict(params=[v for n,v in verifier.named_parameters() if n!='tokens'],lr=.0001))
@@ -5429,6 +5439,12 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed,lr
     def diagnose(step):
         predicted=torch.cat([core(a,b,c) for a,b,c in zip(h.split(4096),k.split(4096),f.split(4096))])
         history.append(dict(step=step,probe_mse=(predicted-t).square().mean().item(),std=predicted.std().item()))
+        if reset:
+            pred=torch.cat([verifier(a,b) for a,b in zip(h.split(4096),k.split(4096))])
+            history[-1]['teacher_probe_mae']=((pred-teacher_probe)/core.width).abs().mean().item()
+            if step==0:
+                import hashlib
+                history[-1]['initial_output_sha256']=hashlib.sha256(predicted.cpu().numpy().tobytes()).hexdigest()
         if mode in ('supported','matching'):
             logits=torch.cat([verifier.normal_rank_logits(a,b) for a,b in zip(h.split(4096),k.split(4096))])
             best=logits==logits.max(1,keepdim=True).values
@@ -5436,7 +5452,11 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed,lr
                                nearest_fraction=(best[:,0]/best.sum(1)).mean().item(),
                                distinct_best=(logits.max(1).values>logits.min(1).values).float().mean().item())
     diagnose(0)
-    if template and not continuation:
+    if reset:
+        keys=verifier.template_keys().detach()
+        if not torch.equal(keys,keys[:1].expand_as(keys)):
+            raise ValueError('Identity reset retained individual keys')
+    if template and not continuation and not reset:
         with torch.no_grad():
             for a,b,c in zip(h.split(4096),k.split(4096),f.split(4096)):
                 if not torch.equal(core(a,b,c),inherited(a,b,c)):
@@ -5447,7 +5467,14 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed,lr
     before=time.perf_counter()
     for step in range(1,steps+1):
         idx=torch.randint(len(x),(batch,),device='cuda',generator=gen)
-        loss=F.mse_loss(core(x[idx],j[idx],e[idx]),y[idx])
+        if reset:
+            surprise=verifier(x[idx],j[idx])
+            loss=F.mse_loss(core.integrate(surprise,e[idx]),y[idx])
+            transfer_weight=.01*max(0.,1-step/(.75*steps))
+            loss=loss+transfer_weight*F.smooth_l1_loss((surprise-teacher_train[idx])/core.width,
+                                                       torch.zeros_like(surprise))
+        else:
+            loss=F.mse_loss(core(x[idx],j[idx],e[idx]),y[idx])
         if mode=='supported':
             logits=verifier.normal_rank_logits(x[idx],j[idx])
             # Order-only supervision from true normal retrieval. 0.002 gives the
