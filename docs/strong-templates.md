@@ -45,3 +45,21 @@ The subsequent relational fits double exposure to 8,192 updates. They compare th
 The native semantic IDs in the input cache independently matched the archived R2 host predictions at all 1,433,600 sampled slots over 350 normal scans. The frozen host keeps its existing semantic head and view selection. The enhancement itself has one point-aligned input per observed return.
 
 On the 8,711 labeled probe returns, bounded joint selected 185 of 272 paired modes and appearance selected 189. Relational, unguided relational and context-prior fits used 162, 166 and 146 modes respectively. The context-prior count uses the largest posterior term inside the winning marginalized class. These counts rule out a single globally winning template on the probe. Some fitted classes won few or no queries, so they do not establish reliable rare-class coverage. Full counts are in `assets/runs/strong/component-probe.json`.
+
+## Center queries, contextual priors and additional training
+
+| Full Dev-192 readout | AP (%) | AUROC (%) | FPR95 (%) | Hits / instances at 1,889 alarms |
+|---|---:|---:|---:|---:|
+| Bounded correction, 8,192 updates | 1.072 | 95.43 | 17.85 | 2 / 1 |
+| Learned relational compatibility | 1.810 | 95.66 | 19.25 | 94 / 20 |
+| Matched relational, no template tokens | 2.062 | 95.85 | 19.31 | 58 / 26 |
+| Learned relational with contextual prior | 2.714 | 95.41 | 21.15 | 196 / 39 |
+| Same weights, uniform prior | 2.225 | 95.31 | 19.77 | 119 / 44 |
+| Same weights, class-shifted prior | 1.069 | 81.92 | 76.40 | 35 / 15 |
+| Same weights, class-shifted physical compatibility | 3.781 | 96.32 | 15.15 | 205 / 42 |
+| Same weights, within-class physical donor | 1.925 | 92.99 | 24.97 | 220 / 45 |
+| Same weights, observed semantic radius only | 11.787 | 97.29 | 13.47 | 956 / 69 |
+
+Doubling bounded-correction exposure preserved its two strict hits. At matched exposure the relational model gained 0.737 AP over bounded correction (95% paired sequence interval 0.288 to 1.763). Guided minus unguided relational was −0.253 (−0.547 to 0.015). The learned prior exceeded a class-shifted prior by 1.645 (0.39 to 3.28), but its advantage over a uniform prior was uncertain at 0.489 (−0.78 to 1.99). Strict AP and hit count need separate interpretation. Physical donors reduced AP but gained 24 net strict hits. Global classwise rescaling from normal-fit quantiles yielded 0.570 AP. The unguided and guided relational fits respectively spent 1,554 and 1,472 of their 1,889 false alarms on native class index 5, while the contextual prior spent 536 there. Changing this concentration alone did not close the detection gap.
+
+These measurements motivate a second ablation in the final comparison. Keep the trained geometry-dependent mode preference and use standardized native amplitude as the absolute semantic target, then compare it with the joint learned semantic metric. Repeat the staged joint learner from a second independently initialized first-stage model when the measured allocation permits.
