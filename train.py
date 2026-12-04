@@ -3750,7 +3750,7 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
         comparators=list(dict.fromkeys([*comparators,'joint-206','r3-206','r3-207','distance','independent','blind-206','msp']))
     cutoffs = {k:{n:fpr_cutoff(scores[k],labels,n) for n in (10000,1000,100)} for k in scores}
     for k,x in scores.items():
-        if meta.get('donor_pairs'):
+        if meta.get('donor_pairs') or meta.get('mode')=='interface':
             print(f'Computing paired metrics for {k}',flush=True)
         calc = p.PointOODMetricsCalculator()
         calc.all_scores,calc.all_labels = [x],[labels]
@@ -3818,7 +3818,8 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
                 differences[f'{left}-{right}-{kind}']=entry
         meta['relationship_differences']=differences
     intervals={k+'-'+b:np.quantile((boot[k]-boot[b])[1:],[.025,.5,.975]).tolist()
-               for k in boot for b in (*comparators,'guided','untied') if k!=b and b in boot}
+               for k in boot for b in (boot if meta.get('mode')=='interface' else (*comparators,'guided','untied'))
+               if k!=b and b in boot}
     p.write_json(destination/'result.json',dict(**meta,statistics=stats,paired_ap=intervals,
                  instances=int(len(np.unique(instances[pos&(instances!=0)]))),boundary_normals=int((~pos&masks['boundary']).sum()),
                  cohorts={k:int((m&pos).sum()) for k,m in masks.items() if k!='boundary'},
@@ -6363,6 +6364,8 @@ def evaluate_interface(paths,destination):
     def predict(role,i,raw,sh):
         if role=='calibration':
             raw=p.read_normal_record(cal[i])
+        elif i%32==0:
+            print('Streaming interface scan',i,flush=True)
         if not np.array_equal(raw['slots'],sh['slots']):
             raise ValueError('Interface observation mapping changed')
         xyzi=raw['xyzi']

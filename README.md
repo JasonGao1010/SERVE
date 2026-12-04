@@ -117,6 +117,8 @@ python train.py interface-cache "$runs/r4-interface"
 for host in lite squeeze; do
     python train.py interface-fit "$runs/r4-interface" "$runs/my-fits" "$host" joint fixed blind unguided appearance geometry transfer
     python train.py interface-fit "$runs/r4-interface" "$runs/my-fits" "$host" joint --seed 207
+    python train.py interface-fit "$runs/r4-interface" "$runs/my-fits" "$host" extended latent absolute --steps 8192
+    python train.py interface-fit "$runs/r4-interface" "$runs/my-fits" "$host" absolute --steps 8192 --seed 207
 done
 python train.py interface-fit "$runs/r4-interface" "$runs/my-fits" lite replace-a replace-g
 python train.py interface-fit "$runs/r4-interface" "$runs/my-fits" lite legacy
