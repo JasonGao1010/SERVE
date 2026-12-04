@@ -5740,11 +5740,24 @@ def check_template_models(anchor,normal,cache,destination,paths):
     torch.set_num_threads(p.THREADS)
     torch.backends.cuda.matmul.allow_tf32=False
     held=[]
-    for i in range(9,350,10):
+    nearest=np.zeros(512,np.int64)
+    memberships=np.zeros_like(nearest)
+    for i in range(350):
         with np.load(normal/f'fit-{i:04}.npz') as sh,checked_reference(cache,'fit',i,sh) as rich:
-            held.append((reference_inputs(rich),rich['ids']))
-    h,k=[torch.as_tensor(np.concatenate(v),device='cuda') for v in zip(*held)]
-    k=k.long()
+            ids=rich['ids']
+            if i%10!=9:
+                nearest+=np.bincount(ids[:,0],minlength=len(nearest))
+                memberships+=np.bincount(ids.flatten(),minlength=len(nearest))
+                continue
+            x=torch.as_tensor(reference_inputs(rich),device='cuda')
+            cls=torch.as_tensor(rich['semantic'].astype(np.int64),device='cuda')
+            donor=paired_context_permutation(torch.zeros_like(cls),cls,ConditionalReferences.range_band(x[:,-5]))
+            held.append((x,torch.as_tensor(ids.astype(np.int64),device='cuda'),x[donor]))
+    h,k,donor=[torch.cat(v) for v in zip(*held)]
+    def top_one(logits):
+        tied=logits==logits.max(1,keepdim=True).values
+        return (tied[:,0]/tied.sum(1)).mean().item()
+    propensity=torch.as_tensor(nearest/memberships.clip(min=1),device='cuda')
     dataset=p.Scans(p.screen_population())
     report={}
     for path in paths:
@@ -5766,6 +5779,13 @@ def check_template_models(anchor,normal,cache,destination,paths):
                     mean_entropy=(-torch.special.xlogy(w,w)).sum(1).mean().item(),
                     effective_ids=(-torch.special.xlogy(mass,mass)).sum().exp().item(),
                     frames=[])
+        if hasattr(core.verifier,'semantic_query'):
+            record['normal_nearest']={'identity_frequency':top_one(propensity[k])}
+            for label,inputs in [('recipient',h),('context_donor',donor)]:
+                # These logits consume only semantic and physical neighborhoods.
+                logits=torch.cat([core.verifier.normal_rank_logits(a,b) for a,b in zip(inputs.split(4096),k.split(4096))])
+                record['normal_nearest'][label]=dict(fraction=top_one(logits),
+                    nll=-logits.log_softmax(1)[:,0].mean().item())
         model=load_reference_model(path,None,p.ROOT/'model.pt')
         record['live_core_parameters']=sum(v.numel() for v in model.core.parameters())
         record['live_core_buffers']=sum(v.numel() for v in model.core.buffers())
