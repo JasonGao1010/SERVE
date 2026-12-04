@@ -6731,7 +6731,7 @@ class ConditionalTemplates(nn.Module):
     def forward(self,a,g,disrupt=False):
         a = (a-self.center)/self.scale
         geom = self.measured_geometry(g)
-        outer = self.point(g[:,6:]).amax(1)
+        outer = self.point(g[:,6:,:4]).amax(1)
         appearance = self.appearance(a)
         hidden_a = self.condition(outer[:,None])
         hidden_g = self.condition(torch.stack((outer,appearance),1))
@@ -6854,13 +6854,13 @@ class ContextTemplates(nn.Module):
         selected = raw.topk(6,largest=False).indices
         desc = self.descriptor(self.keys)
         tokens = self.descriptor(native)
-        if self.mode=='center-modes':
+        if self.mode in ('center-modes','public-mode-center'):
             tokens = tokens[:,:1]
         point = self.physical(g[:,:,:4])
         geometry = self.geometry(torch.cat((point[:,:6].amax(1),point[:,6:].amax(1)),1))
         # All selected template, semantic and physical tokens share the attention block.
         observations = torch.cat((tokens,geometry[:,None]),1)
-        joined = observations if self.mode=="unguided-modes" else torch.cat((observations,desc[selected]),1)
+        joined = observations if self.mode in ("unguided-modes","public-mode-unguided") else torch.cat((observations,desc[selected]),1)
         state = joined+self.attention(joined,joined,joined,need_weights=False)[0]
         state = state+self.update(state)
         da = (F.normalize(self.semantic_key(state[:,0]),dim=-1)@F.normalize(desc,dim=-1).T)
@@ -6985,8 +6985,10 @@ class PublicJoint(nn.Module):
 
 def make_forward(inputs,classes,mode):
     if mode.startswith('public-'):
-        if mode=='public-modes':
+        if mode in ('public-modes','public-mode-unguided','public-mode-center'):
             return ContextTemplates(inputs,classes,mode)
+        if mode=='public-conditional':
+            return ConditionalTemplates(inputs,classes,mode)
         return PublicJoint(inputs,classes,mode)
     if mode in ('context-modes','center-modes','unguided-modes'):
         return ContextTemplates(inputs,classes,mode)
@@ -7370,7 +7372,7 @@ if __name__ == "__main__":
     forward_fit = tasks.add_parser("forward-fit")
     forward_fit.add_argument("cache",type=Path)
     forward_fit.add_argument("destination",type=Path)
-    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes"))
+    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional"))
     forward_fit.add_argument("--steps",type=int,default=2048)
     forward_fit.add_argument("--context",type=Path)
     forward_fit.add_argument("--classification",type=float,default=1.)
