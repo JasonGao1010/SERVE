@@ -3747,7 +3747,8 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
     if meta.get('mode')=='reference':
         comparators=list(dict.fromkeys([*comparators,meta['primary'],'r1',*meta['fits']]))
     if meta.get('mode')=='interface':
-        comparators=list(dict.fromkeys([*comparators,'joint-206','r3-206','r3-207','distance','independent','blind-206','msp']))
+        comparators=list(dict.fromkeys([*comparators,*meta.get('operating_comparators',
+            ('joint-206','r3-206','r3-207','distance','independent','blind-206','msp'))]))
     cutoffs = {k:{n:fpr_cutoff(scores[k],labels,n) for n in (10000,1000,100)} for k in scores}
     for k,x in scores.items():
         if meta.get('donor_pairs') or meta.get('mode')=='interface':
@@ -4431,7 +4432,7 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
         if component=='interface':
             results={k:(base+spatial_median(v,near)).astype(np.float32) for k,v in local.items()}
             values=contributions(role,i,raw,sh)
-            parent_local=spatial_median(values['r3-206'],near)
+            parent_local=spatial_median(values['r3-206'],near) if any(k.startswith('replace-') for k in values) else None
             for k,v in values.items():
                 if k.startswith('replace-'):
                     channel='A' if k.startswith('replace-a-') else 'G'
@@ -4520,7 +4521,7 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
         raise ValueError('Incomplete Dev-192')
     a,g=[v>fpr_cutoff(v,labels) for v in ag.values()]
     masks.update(appearance=a&~g,geometry=g&~a,both=a&g,neither=~a&~g)
-    if component=='interface':
+    if component=='interface' and 'appearance-206' in scores:
         # Define modality cohorts with their own independently fitted alarms,
         # at the strict 0.01% ceiling. Historical A/G cohorts use 1%.
         a,g=[scores[k]>fpr_cutoff(scores[k],labels,10000) for k in ('appearance-206','geometry-206')]
@@ -6466,6 +6467,55 @@ def evaluate_interface(paths,destination):
     confirm_ec(R4_RUNS/'anchor-192',R4_RUNS/'normal-192',destination,predict,meta,start,'interface',names)
 
 
+
+@torch.inference_mode()
+def confirm_interface(fitted,destination):
+    """Repeat the guidance contrast and isolate native-semantic spatial pooling."""
+    import json,time,subprocess
+    start=time.perf_counter()
+    destination.mkdir(parents=True,exist_ok=False)
+    hosts={k:interface_host(k) for k in ('lite','squeeze')}
+    cores={}
+    fits={}
+    for host in hosts:
+        for mode in ('joint','unguided'):
+            for seed in (206,207):
+                name=f'{host}-{mode}-{seed}'
+                cores[name]=load_interface(fitted/name)[0]
+                fits[name]=json.loads((fitted/name/'fit.json').read_text())
+    names=list(cores)+['spatial-'+k for k in cores]+[h+'-'+k for h in hosts for k in ('donor-207','context-207')]
+    cal=p.stu_normal_split()[1].records
+    def score(role,i,raw,sh):
+        if role=='calibration':
+            raw=p.read_normal_record(cal[i])
+        if not np.array_equal(raw['slots'],sh['slots']):
+            raise ValueError('Confirmation return mapping changed')
+        xyzi=raw['xyzi']
+        patch=torch.from_numpy(raw_patch(xyzi,np.arange(len(xyzi)))).cuda()
+        bands=ConditionalReferences.range_band(patch[:,0,-1]*50)
+        results={}
+        for host,network in hosts.items():
+            a,logits=network(xyzi)
+            cls=logits.argmax(1)
+            near=spatial_support(xyzi,cls.cpu().numpy())
+            perm=paired_context_permutation(torch.zeros_like(cls),cls,bands)
+            for name,core in cores.items():
+                if not name.startswith(host+'-'):
+                    continue
+                v,ids=interface_scores(core,a,patch)
+                results[name]=v.cpu().numpy()
+                results['spatial-'+name]=spatial_median(results[name],near)
+                if name==host+'-joint-207':
+                    results[host+'-donor-207']=interface_scores(core,a,patch,ids[perm])[0].cpu().numpy()
+                    results[host+'-context-207']=interface_scores(core,a,patch[perm])[0].cpu().numpy()
+        if role=='dev' and i%48==0:
+            print('Paired confirmation scan',i,flush=True)
+        return results
+    meta=dict(mode='interface',fits=fits,primary='lite-joint-207',strict_comparators=names,
+              operating_comparators=list(cores),launch_revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip())
+    confirm_ec(R4_RUNS/'anchor-192',R4_RUNS/'normal-192',destination,score,meta,start,'interface',names)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     tasks = parser.add_subparsers(dest="task", required=True)
@@ -6578,10 +6628,15 @@ if __name__ == "__main__":
     run.add_argument("destination",type=Path)
     run.add_argument("fits",nargs="+",type=Path)
     score.add_argument("--interface-core",type=Path)
+    paired=tasks.add_parser("interface-confirm")
+    paired.add_argument("fitted",type=Path)
+    paired.add_argument("destination",type=Path)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
         if args.task == "interface-cache":
             interface_cache(args.destination)
+        elif args.task == "interface-confirm":
+            confirm_interface(args.fitted,args.destination)
         elif args.task == "interface-evaluate":
             evaluate_interface(args.fits,args.destination)
         elif args.task == "interface-fit":
