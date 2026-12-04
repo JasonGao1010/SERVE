@@ -2,6 +2,12 @@
 
 Can a jointly learned enhancement recover unfamiliar obstacles by interpreting complementary semantic appearance and physical geometry against learned normal templates? The practical target is detection at affordable false alarm rates with the deployed semantic output preserved. The frozen host includes its original semantic head. A new host may use lightweight adapters and normal-only adaptation. Architecture reuse requires the same learning principle, core and decision mechanism across structurally different hosts.
 
+## Active campaign · Forward template-guided learning
+
+Starting from fdba7e0, develop the appearance/template/geometry architecture directly. Sections below record the historical progressive program. Its R4 stopping point and rule-inclusion strategy do not govern forward development. Keep the LitePT host frozen. The enhancement accepts point-aligned native features of a supplied width and raw point neighborhoods. Its template identities, objective and deployment score must be learnable from normal observations without a legacy detector. Keep both R3 seeds as detection references and the R4 controls as evidence about teacher transfer.
+
+First test whether class-anchored template distances learned from permitted fine labels describe absolute normal support. Use separate semantic and physical residuals so a joint mismatch can survive fusion. Compare marginal fits, their independent combination, joint token interaction, a matched unguided encoder, template identity disruption, neighborhood disruption, relative confidence and absolute distance. Separate a discriminative objective from one that also penalizes within-class distance. Check whether shrinking normal distances collapses the representation or alters rare-class support. Use a wider learned multiscale raw point encoder than R4. Preserve all normal fit/probe identities and evaluate every eligible Dev-192 return. Confirm promising differences across seeds and operating budgets. Investigate failures through a distinct objective or representation before interpreting them as architectural limits. The campaign ends before host changes, host fine-tuning or reserved evaluation.
+
 ## Phase I · Scientific discovery
 
 Stages 0–3 concluded at revision `7ca54ad`. Preserve their code paths, checkpoints, evidence caches, ledger entries and original reports. The [readiness](docs/readiness.md), [readout](docs/campaign.md), [verification](docs/verification.md) and [template](docs/templates.md) reports document what each experiment actually tested.
