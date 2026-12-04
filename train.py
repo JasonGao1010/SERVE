@@ -7458,14 +7458,19 @@ def forward_observation_batch(host,xyzi,rows,model):
     return torch.from_numpy(a).cuda(),torch.from_numpy(g).cuda()
 
 
-@torch.inference_mode()
-def public_prediction(model,observations):
-    rows = np.arange(len(observations.ids))
+def observation_tensors(model,observations,rows):
+    if isinstance(model,StrongTemplates):
+        return strong_observed_inputs(observations,rows)
     a,g = public_batch(observations,rows)
     if model.mode.endswith('-wide'):
-        intensity = np.zeros(len(rows),np.float32) if observations.intensity is None else observations.intensity
+        intensity = np.zeros(len(observations.ids),np.float32) if observations.intensity is None else observations.intensity
         g = wide_inputs(g,*wide_patch(np.column_stack((observations.xyz,intensity)),rows))
-    a,g = torch.from_numpy(a).cuda(),torch.from_numpy(g).cuda()
+    return torch.from_numpy(a).cuda(),torch.from_numpy(g).cuda()
+
+
+@torch.inference_mode()
+def public_prediction(model,observations):
+    a,g = observation_tensors(model,observations,np.arange(len(observations.ids)))
     return dict(ids=observations.ids,score=forward_score(model,a,g).amin(1).cpu().numpy(),
                 semantic=observations.logits.argmax(1).cpu().numpy(),logits=observations.logits.cpu().numpy())
 
@@ -7662,10 +7667,11 @@ def evaluate_forward(paths,destination):
 
 @torch.inference_mode()
 def public_cost(path,destination):
-    """Measure the released single-view host and the deployed enhancement on normal scans."""
+    """Measure the frozen host and deployed enhancement on matched normal scans."""
     import time, resource
-    host = p.PublicLitePT()
     model = restore_forward(path)
+    strong = isinstance(model,StrongTemplates)
+    host = interface_host('lite') if strong else p.PublicLitePT()
     timings = []
     records = p.stu_normal_split()[0].records
     for i in (9,179,349):
@@ -7674,17 +7680,14 @@ def public_cost(path,destination):
         for _ in range(3):
             torch.cuda.synchronize()
             start = time.perf_counter()
-            observations = public_observe(host,raw)
+            observations = p.adapted_observations(host,raw['xyzi'],raw['slots']) if strong else public_observe(host,raw)
             torch.cuda.synchronize()
             host_end = time.perf_counter()
             pred = public_prediction(model,observations)
             torch.cuda.synchronize()
             measured.append([host_end-start,time.perf_counter()-host_end])
         rows = np.arange(0,len(raw['slots']),17)
-        a,g = public_batch(observations,rows)
-        if model.mode.endswith('-wide'):
-            g = wide_inputs(g,*wide_patch(raw['xyzi'],rows))
-        a,g = torch.from_numpy(a).cuda(),torch.from_numpy(g).cuda()
+        a,g = observation_tensors(model,observations,rows)
         score = forward_score(model,a,g).amin(1).cpu().numpy()
         delta = float(np.abs(score-pred['score'][rows]).max())
         if (not np.array_equal(pred['ids'],raw['slots'])
@@ -7899,7 +7902,7 @@ if __name__ == "__main__":
     forward_fit.add_argument("--classification",type=float,default=1.)
     forward_fit.add_argument("--compact",type=float,default=1.)
     forward_fit.add_argument("--seed",type=int,default=206)
-    cost = tasks.add_parser("public-cost")
+    cost = tasks.add_parser("forward-cost",aliases=["public-cost"])
     cost.add_argument("fit",type=Path)
     cost.add_argument("destination",type=Path)
     diag = tasks.add_parser("forward-probe")
@@ -7923,7 +7926,7 @@ if __name__ == "__main__":
             public_cache(args.destination)
         elif args.task == "forward-cache":
             forward_data(args.destination)
-        elif args.task == "public-cost":
+        elif args.task in ("public-cost","forward-cost"):
             public_cost(args.fit,args.destination)
         elif args.task == "forward-probe":
             probe_forward(args.cache,args.fits,args.destination,args.context)
@@ -7991,11 +7994,10 @@ if __name__ == "__main__":
                         if isinstance(model,StrongTemplates):
                             obs = p.adapted_observations(interface_host('lite'),points[observed],np.flatnonzero(observed),
                                                          p.SensorSpec(beam_count=args.beam_count))
-                            a,g = strong_observed_inputs(obs,rows)
-                            scores[observed] = forward_score(model,a,g).amin(1).cpu().numpy()
+                            pred = public_prediction(model,obs)
+                            scores[observed] = pred['score']
                             if args.native_output:
-                                publish_shard(args.native_output,dict(ids=obs.ids,score=scores[observed],
-                                    logits=obs.logits.cpu().numpy(),semantic=obs.logits.argmax(1).cpu().numpy(),slot_count=len(observed)))
+                                publish_shard(args.native_output,dict(**pred,slot_count=len(observed)))
                         elif model.mode.startswith('public-'):
                             raw = dict(xyzi=points[observed],slots=np.flatnonzero(observed))
                             sensor = p.SensorSpec(beam_count=args.beam_count)
