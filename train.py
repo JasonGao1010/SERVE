@@ -6860,7 +6860,7 @@ class ContextTemplates(nn.Module):
         geometry = self.geometry(torch.cat((point[:,:6].amax(1),point[:,6:].amax(1)),1))
         # All selected template, semantic and physical tokens share the attention block.
         observations = torch.cat((tokens,geometry[:,None]),1)
-        joined = torch.cat((observations,desc[selected]),1)
+        joined = observations if self.mode=="unguided-modes" else torch.cat((observations,desc[selected]),1)
         state = joined+self.attention(joined,joined,joined,need_weights=False)[0]
         state = state+self.update(state)
         da = (F.normalize(self.semantic_key(state[:,0]),dim=-1)@F.normalize(desc,dim=-1).T)
@@ -6873,7 +6873,7 @@ class ContextTemplates(nn.Module):
 
 
 def make_forward(inputs,classes,mode):
-    if mode in ('context-modes','center-modes'):
+    if mode in ('context-modes','center-modes','unguided-modes'):
         return ContextTemplates(inputs,classes,mode)
     if mode=='conditional':
         return ConditionalTemplates(inputs,classes,mode)
@@ -6893,7 +6893,7 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
                     or sh['producer'] != forward_source() or sh['host'] != p.paper_config()['model_sha256']):
                 raise ValueError('Forward input producer or normal population changed')
             a = sh['a']
-            if mode in ('context-modes','center-modes'):
+            if mode in ('context-modes','center-modes','unguided-modes'):
                 import inspect,hashlib
                 with np.load(context/f'fit-{i:04}.npz') as extra:
                     if (not np.array_equal(sh['slots'],extra['slots']) or sh['host']!=extra['host']
@@ -6980,6 +6980,9 @@ def evaluate_forward(paths,destination):
     models = {path.name:restore_forward(path) for path in paths}
     primary = next(iter(models))
     names = [*models,'relative','misaligned','donor']
+    multimode = isinstance(models[primary], ContextTemplates)
+    if multimode:
+        names += ['context-donor','native-radius']
     if 'appearance-206' in models and 'geometry-206' in models:
         names.append('independent')
     manifest = p.screen_population()
@@ -7009,6 +7012,13 @@ def evaluate_forward(paths,destination):
         for group in order.split(torch.bincount(ids).tolist()):
             if len(group)>1:
                 perm[group] = group.roll(len(group)//2)
+        if multimode:
+            core = models[primary]
+            corrupted = torch.cat((a[:,:core.native],a[perm,core.native:]),1)
+            out['context-donor'] = forward_score(core,corrupted,g).amin(1)
+            native = F.normalize(a[:,:core.native])@core.whiten
+            out['native-radius'] = torch.cat([torch.cdist(chunk,core.keys).square().amin(1)/core.native
+                                             for chunk in native.split(2048)])
         out['donor'] = forward_score(models[primary],a,g[perm]).amin(1)
         out['misaligned'] = forward_score(models[primary],a,g,True).amin(1)
         if 'independent' in names:
@@ -7037,7 +7047,7 @@ def evaluate_forward(paths,destination):
     slices = [slice(offsets[l],offsets[r]) for l,r in zip(breaks,breaks[1:])]
     with np.load(R4_RUNS/'r4-lite'/'sequence-draws.npz') as old:
         weights = old['weights']
-        parents = {k:old['ap_'+k] for k in ('r3-206','r3-207','joint-206','joint-207')}
+        parents = {(k if k.startswith('r3') else 'r4-'+k):old['ap_'+k] for k in ('r3-206','r3-207','joint-206','joint-207')}
     draws = np.vstack((np.ones(len(slices)),weights))
     stats,boot,hits = {},{},{}
     pos = truth==1
@@ -7067,6 +7077,7 @@ def evaluate_forward(paths,destination):
         contrasts[name] = dict(delta=float(diff[0]),interval=np.quantile(diff[1:],[.025,.975]).tolist())
         if name in hits:
             contrasts[name].update(gained=int((hits[primary]&~hits[name]).sum()),lost=int((~hits[primary]&hits[name]).sum()))
+    publish_shard(destination/'sequence-draws.npz',dict(weights=weights,**boot))
     p.write_json(destination/'result.json',dict(statistics=stats,primary=primary,contrasts=contrasts,
                  manifest=manifest['sha256'],median_primary_seconds=float(np.median(seconds[len(CAL_FRAMES):])),
                  seconds=time.perf_counter()-start,peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
@@ -7196,7 +7207,7 @@ if __name__ == "__main__":
     forward_fit = tasks.add_parser("forward-fit")
     forward_fit.add_argument("cache",type=Path)
     forward_fit.add_argument("destination",type=Path)
-    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes"))
+    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes"))
     forward_fit.add_argument("--steps",type=int,default=2048)
     forward_fit.add_argument("--context",type=Path)
     forward_fit.add_argument("--classification",type=float,default=1.)
