@@ -6586,6 +6586,155 @@ def interface_cost(fitted,destination):
                  peak_cuda_bytes=torch.cuda.max_memory_allocated()))
 
 
+
+def forward_inputs(host, xyzi, rows):
+    """Use the native single-view feature and two shells of real returns in metric XYZ."""
+    with torch.inference_mode():
+        sample = p.to_device(p.voxelize(xyzi), 'cuda')
+        appearance = host.semantic.backbone_features(sample)[rows].cpu().numpy()
+    # Query only requested centers. Remove self even with coincident returns.
+    distance, ids = cKDTree(xyzi[:, :3]).query(xyzi[rows, :3], k=33, workers=4)
+    order = np.argsort(np.where(ids == rows[:, None], np.inf, distance), axis=1, kind='stable')
+    ranks = [0, 1, 2, 3, 5, 7, 11, 15, 19, 23, 27, 31]
+    near = np.take_along_axis(ids, order[:, ranks], axis=1)
+    points = xyzi[near].copy()
+    points[:, :, :3] -= xyzi[rows, None, :3]
+    # Retain metric displacement at short and long spacing without a range cutoff.
+    points[:, :, :3] = np.arcsinh(points[:, :, :3])
+    return appearance, points
+
+
+def forward_data(destination):
+    import json
+    destination.mkdir(parents=True, exist_ok=True)
+    host = interface_host('lite')
+    records = p.stu_normal_split()[0].records[:350]
+    for i, record in enumerate(records):
+        if i % 50 == 0:
+            p.disk_check((350-i)*2_200_000, destination)
+        path = destination / f'fit-{i:04}.npz'
+        raw = p.read_normal_record(record)
+        rows = np.sort(np.random.default_rng([SEED, i]).choice(np.flatnonzero(raw['normal']), 4096, replace=False))
+        identity = dict(scan=record['scan_sha256'], labels=record['label_sha256'],
+                        slots=raw['slots'][rows], producer=forward_source(), host=p.paper_config()['model_sha256'])
+        if path.exists():
+            with np.load(path) as sh:
+                if any(not np.array_equal(sh[k], v) for k,v in identity.items()):
+                    raise ValueError(f'Stale forward data at {path}')
+            continue
+        a, g = forward_inputs(host, raw['xyzi'], rows)
+        if i == 0:
+            with np.load(R4_RUNS/'r4-interface'/path.name) as old:
+                if not np.array_equal(old['slots'], identity['slots']) or not np.array_equal(old['lite'], a):
+                    raise ValueError('Frozen feature or slot parity failed')
+        allowed = raw['allowed'][rows]
+        if allowed.sum(1).max() > 1:
+            raise ValueError('Class template fitting requires singleton known labels')
+        labels = np.where(allowed.any(1), allowed.argmax(1), -1)
+        publish_shard(path, dict(**identity, a=a, g=g, y=labels))
+        if i % 50 == 0:
+            print('Forward normal inputs', i, flush=True)
+
+
+def forward_source():
+    import hashlib, inspect
+    return hashlib.sha256((inspect.getsource(forward_inputs)+inspect.getsource(NormalHypothesis.backbone_features)
+                           +inspect.getsource(p.voxelize)).encode()).hexdigest()
+
+
+class ForwardTemplates(nn.Module):
+    """Class-anchored normal templates. Absolute distances survive softmax assignment."""
+    def __init__(self, inputs, classes, mode, width=64):
+        super().__init__()
+        self.mode = mode
+        self.appearance = network(inputs, width*2, width)
+        self.point = network(4, width, width)
+        self.geometry = network(width*2, width*2, width)
+        self.templates = nn.Parameter(torch.randn(classes, width)/math.sqrt(width))
+        self.attention = nn.MultiheadAttention(width, 4, batch_first=True)
+        self.norm = nn.LayerNorm(width)
+        self.update = network(width, width*2, width)
+        self.register_buffer('center', torch.zeros(inputs))
+        self.register_buffer('scale', torch.ones(inputs))
+
+    def forward(self, a, g, disrupt=False):
+        tokens = []
+        if self.mode != 'geometry':
+            tokens.append(self.appearance((a-self.center)/self.scale))
+        if self.mode != 'appearance':
+            points = self.point(g)
+            tokens.append(self.geometry(torch.cat((points[:, :6].amax(1), points[:, 6:].amax(1)), 1)))
+        queries = torch.stack(tokens, 1)
+        # Shared sample-conditioned update. Unguided uses observation tokens only.
+        values = queries
+        if self.mode != 'unguided':
+            values = torch.cat((queries, self.templates.expand(len(a), -1, -1)), 1)
+        update = self.attention(queries, values, values, need_weights=False)[0]
+        query = queries + update
+        query = query + self.update(self.norm(query))
+        differences = F.normalize(query, dim=-1) @ F.normalize(self.templates, dim=-1).T
+        if disrupt and differences.shape[1] == 2:
+            differences = torch.stack((differences[:, 0], differences[:, 1].roll(1, -1)), 1)
+        return (1-differences).mean(1)
+
+
+def fit_forward(cache, destination, mode, seed, steps, compact):
+    import time, json
+    start = time.perf_counter()
+    p.seed_all(seed)
+    torch.set_num_threads(p.THREADS)
+    groups = [[], []]
+    records = p.stu_normal_split()[0].records
+    for i in range(350):
+        with np.load(cache/f'fit-{i:04}.npz') as sh:
+            if (sh['scan'] != records[i]['scan_sha256'] or sh['labels'] != records[i]['label_sha256']
+                    or sh['producer'] != forward_source() or sh['host'] != p.paper_config()['model_sha256']):
+                raise ValueError('Forward input producer or normal population changed')
+            groups[int(i%10 == 9)].append(tuple(sh[k] for k in ('a','g','y')))
+    train, probe = [tuple(torch.from_numpy(np.concatenate(v)).cuda() for v in zip(*group)) for group in groups]
+    del groups
+    a,g,y = train
+    classes = y[y>=0].unique()
+    model = ForwardTemplates(a.shape[1], len(classes), mode).cuda()
+    model.center.copy_(a.mean(0))
+    model.scale.copy_(a.std(0).clamp_min(1e-5))
+    opt = torch.optim.AdamW(model.parameters(), lr=.001)
+    def labeled(data):
+        labels = data[-1]
+        return torch.where(torch.isin(labels, classes))[0]
+    fit_ids, probe_ids = labeled(train), labeled(probe)
+    probe_ids = probe_ids[::max(1,len(probe_ids)//8192)]
+    def losses(data, ix):
+        distances = model(data[0][ix],data[1][ix])
+        target = torch.searchsorted(classes,data[2][ix])
+        positive = distances.gather(1,target[:,None]).mean()
+        return F.cross_entropy(-16*distances,target), positive, (distances.argmin(1)==target).float().mean()
+    history = []
+    generator = torch.Generator(device='cuda').manual_seed(seed)
+    for step in range(steps+1):
+        if step in (0, steps//4, steps//2, steps):
+            with torch.no_grad():
+                values = torch.stack([torch.stack(losses(probe,ix))*len(ix) for ix in probe_ids.split(1024)]).sum(0)/len(probe_ids)
+            history.append([step,*values.tolist()])
+        if step == steps:
+            break
+        ix = fit_ids[torch.randint(len(fit_ids),(512,),device='cuda',generator=generator)]
+        ce, positive, _ = losses(train,ix)
+        loss = ce + compact*positive
+        if not torch.isfinite(loss):
+            raise ValueError('Nonfinite forward fit')
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+    destination.mkdir(parents=True, exist_ok=False)
+    torch.save(dict(state=model.state_dict(),classes=classes.cpu(),inputs=a.shape[1],mode=mode),destination/'core.pt')
+    meta = dict(seed=seed,steps=steps,batch=512,compact=compact,seconds=time.perf_counter()-start,
+                fit_labeled=len(fit_ids),probe_n=len(probe_ids),classes=classes.tolist(),history=history,
+                parameters=sum(v.numel() for v in model.parameters()),cuda_bytes=torch.cuda.max_memory_allocated())
+    (destination/'fit.json').write_text(json.dumps(meta,indent=2)+'\n')
+    print(meta,flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     tasks = parser.add_subparsers(dest="task", required=True)
@@ -6704,9 +6853,22 @@ if __name__ == "__main__":
     timing=tasks.add_parser("interface-cost")
     timing.add_argument("fitted",type=Path)
     timing.add_argument("destination",type=Path)
+    forward_cache = tasks.add_parser("forward-cache")
+    forward_cache.add_argument("destination",type=Path)
+    forward_fit = tasks.add_parser("forward-fit")
+    forward_fit.add_argument("cache",type=Path)
+    forward_fit.add_argument("destination",type=Path)
+    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided"))
+    forward_fit.add_argument("--steps",type=int,default=2048)
+    forward_fit.add_argument("--compact",type=float,default=1.)
+    forward_fit.add_argument("--seed",type=int,default=206)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "interface-cache":
+        if args.task == "forward-cache":
+            forward_data(args.destination)
+        elif args.task == "forward-fit":
+            fit_forward(args.cache,args.destination,args.mode,args.seed,args.steps,args.compact)
+        elif args.task == "interface-cache":
             interface_cache(args.destination)
         elif args.task == "interface-cost":
             interface_cost(args.fitted,args.destination)
