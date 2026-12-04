@@ -4919,20 +4919,75 @@ class ReferenceVerifier(nn.Module):
         self.match = nn.Sequential(nn.Linear(3*width,width),nn.SiLU(),nn.Linear(width,2))
         self.readout = nn.Sequential(nn.Linear(width+2,width),nn.SiLU(),nn.Linear(width,1))
 
+    def template_keys(self):
+        return self.key(self.bank)
+
+    def pooling_weights(self,z,keys,logits):
+        return logits.softmax(1)
+
     def forward(self,x,ids):
         z = (x-self.mean)/self.scale
         q = self.query(masked_reference_context(z,self.mode))
         # In the blind fit each rank receives a fixed descriptor for every query.
         if self.mode=='blind':
             ids = torch.arange(ids.shape[1],device=ids.device).expand_as(ids)
-        keys = self.key(self.bank)[ids]
+        keys = self.template_keys()[ids]
         distance = self.distance(z[:,-4:,None])
         query = q[:,None,:].expand_as(keys)
         pair = self.match(torch.cat((query*keys,keys-query,distance),dim=-1))
         support = pair[:,:,0]
-        attention = pair[:,:,1].softmax(1)
+        attention = self.pooling_weights(z,keys,pair[:,:,1])
         return self.readout(torch.cat((q,(attention*support).sum(1,keepdim=True),
                                        support.mean(1,keepdim=True)),1)).flatten()
+
+
+class TemplateVerifier(ReferenceVerifier):
+    """Keep R2's deployed keys at initialization, then learn their normal relationships."""
+    def __init__(self,parent,mode):
+        # Reuse the trained query, distance, pair and readout exactly. Retrieval
+        # continues to use the frozen host metric, separate from these verification keys.
+        nn.Module.__init__(self)
+        self.mode=mode
+        for name in ('query','distance','match','readout'):
+            setattr(self,name,getattr(parent,name))
+        self.register_buffer('mean',parent.mean)
+        self.register_buffer('scale',parent.scale)
+        keys=parent.template_keys().detach()
+        self.register_buffer('initial_keys',keys)
+        if mode=='direct':
+            self.tokens=nn.Parameter(keys.clone())
+        else:
+            bank=parent.bank.detach().clone()
+            if mode=='code':
+                order=torch.randperm(len(bank),generator=torch.Generator().manual_seed(907))
+                bank=bank[order]
+            self.tokens=nn.Parameter(bank,requires_grad=mode!='frozen')
+            width=keys.shape[1]
+            self.project=nn.Sequential(nn.Linear(bank.shape[1],width),nn.SiLU(),nn.Linear(width,width))
+            nn.init.zeros_(self.project[-1].weight)
+            nn.init.zeros_(self.project[-1].bias)
+            if mode=='matching':
+                # Each observation can favor a different candidate. The common
+                # rank logit and unnormalized support branch remain available.
+                self.semantic_query=nn.Linear(len(parent.mean)-13,width)
+                self.physical_query=nn.Linear(8,width)
+                for query in (self.semantic_query,self.physical_query):
+                    nn.init.zeros_(query.weight)
+                    nn.init.zeros_(query.bias)
+
+    def template_keys(self):
+        if self.mode=='direct':
+            return self.tokens
+        return self.initial_keys+self.project(self.tokens)
+
+    def pooling_weights(self,z,keys,logits):
+        if self.mode!='matching':
+            return super().pooling_weights(z,keys,logits)
+        semantic=self.semantic_query(z[:,:-13])
+        physical=self.physical_query(z[:,-13:-5])
+        scale=math.sqrt(keys.shape[-1])
+        return sum((logits+(q[:,None]*keys).sum(-1)/scale).softmax(1)
+                   for q in (semantic,physical))*.5
 
 
 class ContextualBank(nn.Module):
@@ -5259,14 +5314,20 @@ def restore_reference(path):
     if mode in ('cross','independent'):
         core=CrossModalVerifier(state['appearance'],state['geometry'],state['bandwidth'],state['context_mean'],
                                 state['context_scale'],cfg['width'],mode)
-    elif mode in ('staged','joint'):
+    elif mode in ('staged','joint','template'):
         verifier_mode=cfg.get('verifier_mode')
         if verifier_mode is None:
             # The first two joint checkpoints stored architecture metadata in the parent fit.
             import json
             verifier_mode=json.loads((path.parent/cfg['parent']/'fit.json').read_text())['mode']
-        verifier=reference_network({k.removeprefix('verifier.'):v for k,v in state.items()
-                                    if k.startswith('verifier.')},verifier_mode)
+        weights={k.removeprefix('verifier.'):v for k,v in state.items() if k.startswith('verifier.')}
+        if mode=='template':
+            # Reconstruct module shapes from this checkpoint alone.
+            width=weights['initial_keys'].shape[1]
+            base=ReferenceVerifier(torch.zeros_like(weights['tokens']),weights['mean'],weights['scale'],width,'genuine').cuda()
+            verifier=TemplateVerifier(base,verifier_mode)
+        else:
+            verifier=reference_network(weights,verifier_mode)
         readout=SpatialEvidenceCore('marginal-hinge',state['readout.center'],state['readout.scale'],
                                     state['readout.hidden.0.weight'].shape[0])
         core=JointVerifier(verifier,readout,state['offset'],state['width'])
@@ -5286,10 +5347,19 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
     torch.set_num_threads(p.THREADS)
     torch.backends.cuda.matmul.allow_tf32=False
     p.seed_all(seed)
-    verifier,cfg=restore_reference(parent)
+    inherited,cfg=restore_reference(parent)
+    template=mode in ('direct','frozen','native','code','matching')
     readout,_,_,scales=load_evidence_core(p.ROOT/'assets/runs/r1-marginal-hinge/core.pt')
-    core=JointVerifier(verifier,readout,*scales[2]).cuda()
-    verifier.requires_grad_(mode=='joint')
+    if template:
+        if cfg['mode']!='joint':
+            raise ValueError('Template training requires a joint R2 parent')
+        verifier=TemplateVerifier(inherited.verifier,mode).cuda()
+        readout=inherited.readout
+        core=JointVerifier(verifier,readout,inherited.offset,inherited.width).cuda()
+    else:
+        verifier=inherited
+        core=JointVerifier(verifier,readout,*scales[2]).cuda()
+        verifier.requires_grad_(mode=='joint')
     train,probe=[],[]
     for i in range(350):
         with np.load(normal/f'fit-{i:04}.npz') as sh,checked_reference(cache,'fit',i,sh) as rich:
@@ -5307,6 +5377,10 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
     h,k,f,t=tensors(probe)
     del train,probe
     groups=[dict(params=readout.parameters(),lr=.0003)]
+    if template:
+        groups.append(dict(params=[v for n,v in verifier.named_parameters() if n!='tokens'],lr=.0001))
+        if verifier.tokens.requires_grad:
+            groups.append(dict(params=[verifier.tokens],lr=.0003))
     if mode=='joint':
         groups.append(dict(params=verifier.parameters(),lr=.0001))
     opt=torch.optim.AdamW(groups,weight_decay=.0001)
@@ -5317,6 +5391,13 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
         predicted=torch.cat([core(a,b,c) for a,b,c in zip(h.split(4096),k.split(4096),f.split(4096))])
         history.append(dict(step=step,probe_mse=(predicted-t).square().mean().item(),std=predicted.std().item()))
     diagnose(0)
+    if template:
+        with torch.no_grad():
+            for a,b,c in zip(h.split(4096),k.split(4096),f.split(4096)):
+                if not torch.equal(core(a,b,c),inherited(a,b,c)):
+                    raise ValueError('Initial template scores differ from R2')
+        initial_tokens=verifier.tokens.detach().clone()
+        counts=torch.bincount(j.flatten(),minlength=len(initial_tokens))
     before=time.perf_counter()
     for step in range(1,steps+1):
         idx=torch.randint(len(x),(batch,),device='cuda',generator=gen)
@@ -5327,13 +5408,23 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed):
         if step in (1,steps//4,steps//2,steps):
             diagnose(step)
             history[-1].update(train_loss=loss.item(),readout_gradient=readout.output.weight.grad.norm().item())
-            if mode=='joint':
+            if template:
+                with torch.no_grad():
+                    keys=verifier.template_keys()
+                    spectrum=torch.linalg.svdvals(keys-keys.mean(0)).square()
+                    prob=spectrum/spectrum.sum()
+                    history[-1].update(key_rank=(-torch.special.xlogy(prob,prob).sum()).exp().item(),
+                        used_ids=int((counts>0).sum()),min_id_draws=int(counts.min()),
+                        token_rms=(verifier.tokens-initial_tokens).square().mean().sqrt().item(),
+                        key_rms=(keys-verifier.initial_keys).square().mean().sqrt().item(),
+                        token_gradient=verifier.tokens.grad.norm().item() if verifier.tokens.requires_grad else 0.)
+            if mode=='joint' or template:
                 history[-1]['verifier_gradient']=verifier.query[0].weight.grad.norm().item()
             print(mode,history[-1],flush=True)
     if not math.isfinite(history[-1]['probe_mse']):
         raise ValueError('Nonfinite joint fit')
     destination.mkdir(parents=True,exist_ok=False)
-    torch.save(dict(state=core.state_dict(),parent=parent.name,verifier_mode=cfg['mode'],mode=mode,producer=cfg['producer']),destination/'core.pt')
+    torch.save(dict(state=core.state_dict(),parent=parent.name,verifier_mode=mode if template else cfg['mode'],mode='template' if template else mode,producer=cfg['producer']),destination/'core.pt')
     p.write_json(destination/'fit.json',dict(revision=revision,
         mode=mode,parent=parent.name,parent_checkpoint=p.digest(parent/'core.pt'),seed=seed,steps=steps,batch=batch,
         train=len(x),probe=len(h),samples=steps*batch,passes=steps*batch/len(x),parameters=sum(v.numel() for v in core.parameters()),
@@ -5650,7 +5741,7 @@ if __name__ == "__main__":
     joint = tasks.add_parser("reference-joint")
     for name in ("normal","cache","parent","destination"):
         joint.add_argument(name,type=Path)
-    joint.add_argument("--mode",choices=("staged","joint"),required=True)
+    joint.add_argument("--mode",choices=("staged","joint","direct","frozen","native","code","matching"),required=True)
     joint.add_argument("--steps",type=int,default=8192)
     joint.add_argument("--batch",type=int,default=1024)
     joint.add_argument("--seed",type=int,default=206)
