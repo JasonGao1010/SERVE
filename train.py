@@ -3746,6 +3746,8 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
     comparators = [k for k in ('original','additive','ec','distilled','point_parent','hard','soft','paired','separate','learned','unguided','genuine','donor','no_c') if k in scores]
     if meta.get('mode')=='reference':
         comparators=list(dict.fromkeys([*comparators,meta['primary'],'r1',*meta['fits']]))
+    if meta.get('mode')=='interface':
+        comparators=list(dict.fromkeys([*comparators,'joint-206','r3-206','r3-207','distance','independent','blind-206','msp']))
     cutoffs = {k:{n:fpr_cutoff(scores[k],labels,n) for n in (10000,1000,100)} for k in scores}
     for k,x in scores.items():
         if meta.get('donor_pairs'):
@@ -3772,7 +3774,7 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
                 other_hit = np.unique(instances[other&pos&(instances!=0)])
                 counts[base]=dict(new_instances=int(np.setdiff1d(hit,other_hit).size),lost_instances=int(np.setdiff1d(other_hit,hit).size),new=int((alarm&~other&pos).sum()),lost=int((~alarm&other&pos).sum()),
                                   new_alarms=int((alarm&~other&~pos).sum()),lost_alarms=int((~alarm&other&~pos).sum()))
-                if meta.get('mode')=='reference' and denominator==10000 and k in meta['fits']:
+                if meta.get('mode') in ('reference','interface') and denominator==10000 and k in meta['fits']:
                     for label,changed in [('gained_ids',np.setdiff1d(hit,other_hit)),('lost_ids',np.setdiff1d(other_hit,hit))]:
                         counts[base][label]=[[int(records[v//65536-1]['sequence']),int(records[v//65536-1]['frame']),
                                              int(v%65536)] for v in changed]
@@ -3783,13 +3785,13 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
             transfer_cutoffs=[np.quantile(b,.99,method='higher') for b in blocks]
             stats[k]['calibration']=dict(points=sum(map(len,blocks)),opposite_fpr=[
                 float((blocks[1-j]>v).mean()) for j,v in enumerate(transfer_cutoffs)])
-            if meta.get('mode')=='reference':
+            if meta.get('mode') in ('reference','interface'):
                 calibration=np.concatenate(blocks)
                 threshold=np.quantile(calibration,.99,method='higher')
                 stats[k]['calibration'].update(sampled_q99=float(threshold),
                     sampled_fpr=float((calibration>threshold).mean()),
                     dev_alarms=int(((x>threshold)&~pos).sum()),dev_hits=int(((x>threshold)&pos).sum()))
-    if meta.get('mode') in (*SPATIAL_MODES,'reference'):
+    if meta.get('mode') in (*SPATIAL_MODES,'reference','interface'):
         draws=np.vstack([np.ones(len(slices),dtype=int),weights])
         recall={}
         for name in dict.fromkeys(('additive',meta.get('primary','learned'),*meta.get('strict_comparators',()))):
@@ -3801,7 +3803,7 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
                                             for label,mask in [('inlier',~pos),('unknown',pos)]}
         meta['paired_strict_recall']={n+'-additive':np.quantile((v-recall['additive'])[1:],[.025,.5,.975]).tolist()
                                       for n,v in recall.items() if n!='additive'}
-        if meta.get('mode')=='reference':
+        if meta.get('mode') in ('reference','interface'):
             meta['paired_strict_contrasts']={k+'-'+b:np.quantile((recall[k]-recall[b])[1:],[.025,.5,.975]).tolist()
                                              for k in meta['fits'] for b in recall if k!=b}
     if meta.get('donor_pairs'):
@@ -4420,13 +4422,18 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
         error = sh['E'].astype(np.float64)
         ec = error+sh['C']
         local = dict(ec=sh['D']+ec,additive=sh['D']+additive_verifier(sh))
+        if component=='interface':
+            results={k:(base+spatial_median(v,near)).astype(np.float32) for k,v in local.items()}
+            for k,v in contributions(role,i,raw,sh).items():
+                results[k]=(base+spatial_median(v,near) if k.startswith('r3-') else v).astype(np.float32)
+            return results
         if contributions:
             for k,v in contributions(role,i,raw,sh).items():
                 local[k] = sh['D']+(error+v) if component=='C' else (v if component=='local' else v+ec)
         return {k:(base+(v if k in pointwise else spatial_median(v,near))).astype(np.float32) for k,v in local.items()}
     cal_start=time.perf_counter()
     calibration={k:[] for k in scores}
-    calibration_records=p.stu_normal_split()[1].records if component=='local' else None
+    calibration_records=p.stu_normal_split()[1].records if component in ('local','interface') else None
     for i in CAL_FRAMES:
         with np.load(normal/f'calibration-{i:04}.npz') as sh:
             if calibration_records is not None:
@@ -4440,7 +4447,7 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
                 raise ValueError('Calibration producer changed')
             for k,x in evaluate(sh,sh['support'],'calibration',i).items():
                 calibration[k].append(x[sh['eligible']])
-    if meta is not None and component=='local':
+    if meta is not None and component in ('local','interface'):
         meta['calibration_seconds']=time.perf_counter()-cal_start
     offsets=[0]
     masks={k:np.empty(len(labels),bool) for k in ('multiple','confident','boundary')}
@@ -6071,7 +6078,7 @@ def check_squeeze_native(host,raw,logits,destination):
 
 
 
-INTERFACE_MODES=('joint','fixed','blind','appearance','geometry','transfer','legacy')
+INTERFACE_MODES=('joint','fixed','blind','unguided','appearance','geometry','transfer','legacy')
 
 
 class InterfaceCore(nn.Module):
@@ -6106,7 +6113,9 @@ class InterfaceCore(nn.Module):
         if donor is not None:
             ids=donor
         distances=d.gather(1,ids)
-        if self.mode=='blind':
+        if self.mode=='unguided':
+            distances=torch.zeros_like(distances)
+        if self.mode in ('blind','unguided'):
             # Same selector and absolute distances. Rank tokens cannot tell the
             # compatibility MLP which normal exemplar produced a distance.
             ids=torch.arange(4,device=q.device).expand_as(ids)
@@ -6213,6 +6222,120 @@ def load_interface(path):
     core=InterfaceCore(*(state[k] for k in ('mean','scale','centers','keys')),cfg['mode']).cuda().eval()
     core.load_state_dict(state)
     return core,cfg['host']
+
+
+
+def interface_host(name):
+    torch.set_num_threads(p.THREADS)
+    torch.backends.cuda.matmul.allow_tf32=False
+    torch.backends.cudnn.allow_tf32=False
+    if name=='lite':
+        return load_model(p.ROOT/'model.pt').appearance.eval().requires_grad_(False)
+    return SqueezeHost()
+
+
+def live_interface_inputs(host,xyzi):
+    a,logits=host(xyzi) if isinstance(host,SqueezeHost) else lite_interface(host,xyzi)
+    patch=torch.from_numpy(raw_patch(xyzi,np.arange(len(xyzi)))).cuda()
+    return a,patch,logits
+
+
+def interface_scores(core,a,g,donor=None):
+    scores,ids=[],[]
+    for ix in torch.arange(len(a),device=a.device).split(4096):
+        score,_,selected=core(a[ix],g[ix],None if donor is None else donor[ix])
+        scores.append(score)
+        ids.append(selected)
+    return torch.cat(scores),torch.cat(ids)
+
+
+@torch.inference_mode()
+def predict_interface(path,scan):
+    core,name=load_interface(path)
+    if core.mode=='legacy':
+        raise ValueError('Legacy center control requires the R2 observation path')
+    xyzi=np.fromfile(scan,dtype='<f4').reshape(-1,4)
+    mask=(xyzi[:,:3]!=0).any(1)
+    values=np.zeros(len(mask),dtype='<f4')
+    if mask.any():
+        a,g,_=live_interface_inputs(interface_host(name),xyzi[mask])
+        values[mask]=interface_scores(core,a,g)[0].cpu().numpy()
+    if not np.isfinite(values).all():
+        raise ValueError('Nonfinite interface score')
+    return values
+
+
+@torch.inference_mode()
+def evaluate_interface(paths,destination):
+    import json,time,subprocess
+    start=time.perf_counter()
+    destination.mkdir(parents=True,exist_ok=False)
+    cores={}
+    fits={}
+    host_names=set()
+    for path in paths:
+        core,host_name=load_interface(path)
+        host_names.add(host_name)
+        name=path.name.removeprefix(host_name+'-')
+        cores[name]=core
+        fits[name]=json.loads((path/'fit.json').read_text())
+    if len(host_names)!=1:
+        raise ValueError('Evaluate each host against its own baselines')
+    host=interface_host(host_names.pop())
+    squeeze=isinstance(host,SqueezeHost)
+    primary='joint-206'
+    parents={f'r3-{seed}':restore_reference(R4_RUNS/f'r3-matching-{seed}')[0].eval() for seed in (206,207)}
+    scales=evidence_scales()
+    cal=p.stu_normal_split()[1].records
+    names=(*cores,'independent','msp','energy','distance','donor','context_donor',*parents)
+    times=[]
+    coverage={}
+    def predict(role,i,raw,sh):
+        if role=='calibration':
+            raw=p.read_normal_record(cal[i])
+        if not np.array_equal(raw['slots'],sh['slots']):
+            raise ValueError('Interface observation mapping changed')
+        xyzi=raw['xyzi']
+        torch.cuda.synchronize()
+        before=time.perf_counter()
+        a,g,logit=live_interface_inputs(host,xyzi)
+        cls=logit.argmax(1)
+        initial,_=interface_scores(cores[primary],a,g)
+        torch.cuda.synchronize()
+        times.append(dict(role=role,index=int(i),seconds=time.perf_counter()-before,returns=len(a)))
+        with checked_reference(R4_RUNS/'r2-observations',role,i,sh) as rich:
+            if not squeeze and not np.array_equal(cls.cpu(),rich['semantic']):
+                raise ValueError('Frozen semantic prediction changed')
+            legacy=torch.from_numpy(rich['center'][:,:48]).cuda() if 'legacy-206' in cores else None
+            x=torch.from_numpy(reference_inputs(rich)).cuda()
+            j=torch.from_numpy(rich['ids'].astype(np.int64)).cuda()
+        if squeeze:
+            pixels=np.unique(host.scan.proj_y.astype(np.int64)*2048+host.scan.proj_x)
+            elev=np.rad2deg(np.arcsin(xyzi[:,2]/np.linalg.norm(xyzi[:,:3],axis=1)))
+            c=coverage.setdefault(role,dict(returns=0,pixels=0,clipped=0,ignore=0))
+            for k,v in zip(c,(len(a),len(pixels),((elev>3)|(elev< -25)).sum(),(cls==0).sum().item())):
+                c[k]+=int(v)
+        outputs=dict(msp=1-logit.softmax(1).amax(1),energy=-logit.logsumexp(1))
+        bands=ConditionalReferences.range_band(g[:,0,-1]*50)
+        perm=paired_context_permutation(torch.zeros_like(cls),cls,bands)
+        for name,core in cores.items():
+            scores,ids=interface_scores(core,legacy if core.mode=='legacy' else a,g)
+            outputs[name]=scores
+            if name==primary:
+                if not torch.equal(initial,scores):
+                    raise ValueError('Repeated live scoring changed')
+                outputs['donor']=interface_scores(core,a,g,ids[perm])[0]
+                outputs['context_donor']=interface_scores(core,a,g[perm])[0]
+                z=(a-core.mean)/core.scale
+                outputs['distance']=torch.cat([torch.cdist(b,core.centers).amin(1) for b in z.split(4096)])
+        outputs['independent']=(outputs['appearance-206']+outputs['geometry-206'])*.5
+        e=torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
+        for name,parent in parents.items():
+            outputs[name]=torch.cat([parent(b,k,z) for b,k,z in zip(x.split(4096),j.split(4096),e.split(4096))]).double()
+        return {k:v.cpu().numpy() for k,v in outputs.items()}
+    meta=dict(mode='interface',fits=fits,primary=primary,strict_comparators=list(names),
+              timing=times,coverage=coverage,launch_revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip())
+    confirm_ec(R4_RUNS/'anchor-192',R4_RUNS/'normal-192',destination,predict,meta,start,'interface',names)
 
 
 if __name__ == "__main__":
@@ -6323,10 +6446,16 @@ if __name__ == "__main__":
     fit.add_argument("--seed",type=int,choices=(206,207),default=206)
     fit.add_argument("--steps",type=int,default=4096)
     fit.add_argument("--batch",type=int,default=1024)
+    run=tasks.add_parser("interface-evaluate")
+    run.add_argument("destination",type=Path)
+    run.add_argument("fits",nargs="+",type=Path)
+    score.add_argument("--interface-core",type=Path)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
         if args.task == "interface-cache":
             interface_cache(args.destination)
+        elif args.task == "interface-evaluate":
+            evaluate_interface(args.fits,args.destination)
         elif args.task == "interface-fit":
             fit_interface(args.cache,args.host,args.seed,args.modes,args.steps,args.batch,args.destination)
         elif args.task == "anchor-diagnostics":
@@ -6366,6 +6495,11 @@ if __name__ == "__main__":
         elif args.task == "development-support":
             development_support(args.directory)
         elif args.task == "predict":
+            if args.interface_core:
+                scores=predict_interface(args.interface_core,args.scan)
+                with args.output.open("xb") as handle:
+                    scores.tofile(handle)
+                raise SystemExit(0)
             if args.reference_core:
                 model=load_reference_model(args.reference_core,args.reference_scales,args.checkpoint)
             else:
