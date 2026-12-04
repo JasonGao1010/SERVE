@@ -23,3 +23,26 @@ The staged and joint fits start with the same normal-trained four-reference matc
 A separate E replacement asks a different question. Given neighborhood observations, does knowing the opposite **center modality** assign more probability to normal templates that explain the target modality? The original whitened bank is transformed back into its published feature coordinates. Each observed appearance and geometry vector is scored against the 512 original reference descriptors in its own subspace. Two query projections predict separate mixture weights from context and the opposite modality. The target's absolute squared distance to each reference supplies a fixed-bandwidth kernel. The normal loss is the average negative log mixture density up to a constant. Each bandwidth is the median fourth-neighbor squared distance on every sixteenth training row. The two modalities can be supported by different templates. No retrieved descriptor is used to reconstruct the observation that selected it.
 
 The independent fit masks the opposite modality with the same parameter count and stream. The cross-source donor intervention changes only the complementary input to the mixture weights. It preserves both actual target features, their distances to all normal templates, the recipient neighborhood and native spatial support. The context donor holds both target features and opposite-modality conditioning fixed. The result replaces E at the same sampled-normal scale. D and original C remain active in this experiment. A lower normal density loss or larger sensitivity to the opposite modality indicates predictive information. Practical evidence requires the full detection contrasts.
+
+## Seed 206 results for contextual reference support
+
+All comparisons below use all 18,904,679 eligible Dev-192 returns and 1,889 strict-budget false alarms. The four-reference student and both matched controls have 36,739 parameters. Each saw 33,554,432 fitting draws (26.01 passes). On the 35 normal probe scans, the genuine fit's raw C MSE fell to 0.01786. The blind fit reached 0.25375 and the semantic-only fit 0.01862. On the first 4,096 probe queries, permuting reference IDs changed the genuine model's raw output by 1.155 on average. The corresponding changes for semantic context, raw physical moments and four distances were 1.102, 0.013 and 0.007. These are sensitivity diagnostics under adjacent-row perturbations. The full evaluation uses compatible same-scan donors.
+
+| C mechanism | AP % | Strict unknown returns | Scan-instances |
+| --- | ---: | ---: | ---: |
+| Retained E+C | 48.1291 | 3,769 | 117 |
+| Full additive | 48.2351 | 3,783 | 117 |
+| R1 marginal | 48.4633 | 3,848 | 117 |
+| Four-reference transfer | 48.4447 | 3,753 | 118 |
+| Rank-only blind transfer | 48.3048 | 3,682 | 116 |
+| Semantic context only | 48.1425 | 3,711 | 113 |
+| Compatible context donor | 45.3238 | 3,529 | 105 |
+| Compatible reference donor | 47.1094 | 3,588 | 117 |
+| Inherited bank, semantic and physical neighborhoods | 46.5485 | 3,560 | 112 |
+| Inherited bank, semantic neighborhood only | 44.4259 | 3,139 | 103 |
+
+At matched normal C scales, preserving the four-reference student's actual context improved AP over donor context by 3.12 points (paired 95% interval +1.31 to +6.66). At the strict ceiling the student gained 339 unknown points and lost 115 relative to donors. Genuine reference identity alignment improved AP over the reference-donor intervention by 1.34 points (+0.45 to +3.14). Removing the relationship during training gave a much stronger control. Genuine minus blind AP was +0.14 (−1.91 to +1.82), with +71 strict-budget points but a paired strict recall interval of −2.00 to +2.52 percentage points. This distinguishes same-model sensitivity from the incremental detection value of informative identities. Compared with full additive, the student gained 63 unknown points and lost 93, while covering one more scan-instance. The classifier no longer needs the original 512-way C head at inference.
+
+For the inherited categorical verifier, the initial raw C probe MSE was below 2e−17. Normal identity NLL fell from 3.808 to 3.208 with both neighborhood sources and to 3.369 with semantic context alone. Physical context increased AP by 2.12 points (+0.18 to +4.22) over the matched semantic fit. Both categorical fits lost AP relative to retained E+C in point estimate. The full model was 1.69 points below additive (−2.74 to −0.11). Normal identity likelihood identified useful physical information within this fitted family while moving the verifier away from effective retained behavior.
+
+The rich cache consists of 350 normal fitting shards, 32 sampled normal calibration shards and 192 development shards (20,248,049,885 bytes in files). First-to-last publication spanned 476.4 seconds. On all 143,360 normal probe rows, the closest rich distance agreed with the historical scalar within the original replay tolerance (maximum absolute difference 1.20e−6). The compatible donor changed the reference quartet on 142,639 probe rows and the semantic context on 141,289. All 574 shards passed the upstream continuous E and C replay checks. The archive stores full-precision measurements and shares descriptors across candidates.
