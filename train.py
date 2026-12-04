@@ -7090,6 +7090,14 @@ def forward_observation_batch(host,xyzi,rows,model):
 
 
 @torch.inference_mode()
+def public_prediction(model,observations):
+    rows = np.arange(len(observations.ids))
+    a,g = (torch.from_numpy(v).cuda() for v in public_batch(observations,rows))
+    return dict(ids=observations.ids,score=forward_score(model,a,g).amin(1).cpu().numpy(),
+                semantic=observations.logits.argmax(1).cpu().numpy(),logits=observations.logits.cpu().numpy())
+
+
+@torch.inference_mode()
 def evaluate_forward(paths,destination):
     import time, resource
     start = time.perf_counter()
@@ -7112,9 +7120,13 @@ def evaluate_forward(paths,destination):
         names.append('independent')
     manifest = p.screen_population()
     scans = p.Scans(manifest)
-    anchor = R4_RUNS/'anchor-192'
-    truth = np.load(anchor/'labels.npy',mmap_mode='r')
-    if len(truth)!=18904679 or truth.sum()!=8450 or len(scans)!=192:
+    if public:
+        if manifest['sha256']!='d35b91ae3322e29f5657310ea1032a00ae465431918183955aa6d010591fe0cf':
+            raise ValueError('Development manifest differs')
+        truth = np.empty(sum(r['normal']+r['anomaly'] for r in scans.records),np.int8)
+    else:
+        truth = np.load(R4_RUNS/'anchor-192'/'labels.npy',mmap_mode='r')
+    if len(truth)!=18904679 or len(scans)!=192:
         raise ValueError('Dev-192 population changed')
     scores = {k:np.empty(len(truth),np.float32) for k in names}
     calibration = {k:[] for k in names}
@@ -7169,7 +7181,9 @@ def evaluate_forward(paths,destination):
         rows = np.flatnonzero(raw['targets']>=0)
         sl = slice(offsets[-1],offsets[-1]+len(rows))
         offsets.append(sl.stop)
-        if not np.array_equal(truth[sl],raw['targets'][rows]):
+        if public:
+            truth[sl] = raw['targets'][rows]
+        elif not np.array_equal(truth[sl],raw['targets'][rows]):
             raise ValueError('Eligible development identities changed')
         for name,value in measure(raw,rows).items():
             scores[name][sl] = value
@@ -7177,13 +7191,17 @@ def evaluate_forward(paths,destination):
         instance[sl] = np.where(ids>0,(i+1)*65536+ids.astype(np.int64),0)
         if i%32==0:
             print('Forward development',i,flush=True)
-    if offsets[-1]!=len(truth):
+    if offsets[-1]!=len(truth) or truth.sum()!=8450:
         raise ValueError('Incomplete development population')
     breaks = np.flatnonzero(np.r_[True,np.diff([r['sequence'] for r in scans.records])!=0,True])
     slices = [slice(offsets[l],offsets[r]) for l,r in zip(breaks,breaks[1:])]
-    with np.load(R4_RUNS/'r4-lite'/'sequence-draws.npz') as old:
-        weights = old['weights']
-        parents = {(k if k.startswith('r3') else 'r4-'+k):old['ap_'+k] for k in ('r3-206','r3-207','joint-206','joint-207')}
+    weights = np.random.default_rng(206).multinomial(len(slices),np.full(len(slices),1/len(slices)),size=1000)
+    parents = {}
+    if not public:
+        with np.load(R4_RUNS/'r4-lite'/'sequence-draws.npz') as old:
+            if not np.array_equal(weights,old['weights']):
+                raise ValueError('Paired sequence draws changed')
+            parents = {(k if k.startswith('r3') else 'r4-'+k):old['ap_'+k] for k in ('r3-206','r3-207','joint-206','joint-207')}
     draws = np.vstack((np.ones(len(slices)),weights))
     stats,boot,hits = {},{},{}
     pos = truth==1
@@ -7332,6 +7350,7 @@ if __name__ == "__main__":
     run.add_argument("fits",nargs="+",type=Path)
     readout.add_argument("--interface-core",type=Path)
     readout.add_argument("--forward-core",type=Path)
+    score.add_argument("--native-output",type=Path,help="Also save public host logits and semantics at original observed slots")
     paired=tasks.add_parser("interface-confirm")
     paired.add_argument("fitted",type=Path)
     paired.add_argument("destination",type=Path)
@@ -7424,8 +7443,15 @@ if __name__ == "__main__":
                     if observed.any():
                         rows = np.arange(observed.sum())
                         model = restore_forward(args.forward_core)
-                        a,g = forward_observation_batch(interface_host('lite'),points[observed],rows,model)
-                        scores[observed] = forward_score(model,a,g).amin(1).cpu().numpy()
+                        if model.mode.startswith('public-'):
+                            raw = dict(xyzi=points[observed],slots=np.flatnonzero(observed))
+                            pred = public_prediction(model,public_observe(p.PublicLitePT(),raw))
+                            scores[observed] = pred['score']
+                            if args.native_output:
+                                publish_shard(args.native_output,dict(**pred,slot_count=len(observed)))
+                        else:
+                            a,g = forward_observation_batch(interface_host('lite'),points[observed],rows,model)
+                            scores[observed] = forward_score(model,a,g).amin(1).cpu().numpy()
                 else:
                     scores=predict_interface(args.interface_core,args.scan)
                 with args.output.open("xb") as handle:
