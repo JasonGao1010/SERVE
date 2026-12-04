@@ -7989,7 +7989,7 @@ if __name__ == "__main__":
     readout.add_argument("--interface-core",type=Path)
     readout.add_argument("--forward-core",type=Path)
     score.add_argument("--beam-count",type=int,help="Acquisition metadata for a public-host scan, when available")
-    score.add_argument("--native-output",type=Path,help="Also save public host logits and semantics at original observed slots")
+    score.add_argument("--native-output",type=Path,help="Also save frozen host logits and semantics at original observed slots")
     paired=tasks.add_parser("interface-confirm")
     paired.add_argument("fitted",type=Path)
     paired.add_argument("destination",type=Path)
