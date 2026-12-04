@@ -6363,12 +6363,14 @@ def evaluate_interface(paths,destination):
     destination.mkdir(parents=True,exist_ok=False)
     cores={}
     fits={}
+    fit_paths={}
     host_names=set()
     for path in paths:
         core,host_name=load_interface(path)
         host_names.add(host_name)
         name=path.name.removeprefix(host_name+'-')
         cores[name]=core
+        fit_paths[name]=path
         fits[name]=json.loads((path/'fit.json').read_text())
     if len(host_names)!=1:
         raise ValueError('Evaluate each host against its own baselines')
@@ -6383,6 +6385,8 @@ def evaluate_interface(paths,destination):
         names+=('whitened','physical_radius','joint_radius')
     times=[]
     coverage={}
+    parity=[]
+    records=p.screen_population()['records']
     def predict(role,i,raw,sh):
         if role=='calibration':
             raw=p.read_normal_record(cal[i])
@@ -6440,9 +6444,20 @@ def evaluate_interface(paths,destination):
         e=torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
         for name,parent in parents.items():
             outputs[name]=torch.cat([parent(b,k,z) for b,k,z in zip(x.split(4096),j.split(4096),e.split(4096))]).double()
+        if role=='dev' and i in (0,96,191):
+            scan=p.data_path(records[i]['scan'])
+            for name in (primary,'absolute-206'):
+                if name not in cores:
+                    continue
+                expected=np.zeros(raw['slot_count'],np.float32)
+                expected[raw['slots']]=outputs[name].cpu().numpy()
+                file_score=predict_interface(fit_paths[name],scan)
+                if not np.array_equal(file_score,expected):
+                    raise ValueError(f'Single-scan output changed for {name} on {scan}')
+                parity.append(dict(index=int(i),core=name,slots=len(expected),observed=len(a)))
         return {k:v.cpu().numpy() for k,v in outputs.items()}
     meta=dict(mode='interface',fits=fits,primary=primary,strict_comparators=list(names),
-              timing=times,coverage=coverage,launch_revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip())
+              timing=times,coverage=coverage,file_parity=parity,launch_revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip())
     confirm_ec(R4_RUNS/'anchor-192',R4_RUNS/'normal-192',destination,predict,meta,start,'interface',names)
 
 
