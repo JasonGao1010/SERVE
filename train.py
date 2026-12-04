@@ -3552,6 +3552,11 @@ def verification_rows(model, raw, rows, evidence, *, development=False, verify=F
     return template, context, target.cpu().numpy(), classes, bands
 
 
+def additive_verifier(shard):
+    # Stage 1 stacked A/G/D/E/C/L before the unit-weight dot product.
+    return np.column_stack([shard[k] for k in ('E','C','L')]).astype(np.float64)@np.ones(3)
+
+
 def unified_verify(anchor, normal, destination, probe=False):
     """One normal-only multivariate ridge predictor; all interventions share its weights."""
     import subprocess, time
@@ -3645,7 +3650,7 @@ def unified_verify(anchor, normal, destination, probe=False):
     def score(sh,near,rows,parts):
         common = sh['A']+sh['G']
         d = sh['D']
-        local = dict(additive=sh['E']+sh['C']+sh['L'],**{k:calibrated(k,x) for k,x in parts.items()})
+        local = dict(additive=additive_verifier(sh),**{k:calibrated(k,x) for k,x in parts.items()})
         return {k:(common+spatial_median(d+x,near)).astype(np.float32)[rows] for k,x in local.items()}
     cal_scores = {k:[] for k in ('additive',*names)}
     for i in CAL_FRAMES:
@@ -3829,6 +3834,7 @@ def verifier_diagnostics(anchor, fitted, destination):
         masked.append(dict(frame=int(i),rows=len(rows),full=mse(full),full_shuffled=mse(full[perm]),
                            masked=mse(context),masked_shuffled=mse(context[perm])))
     labels=np.load(anchor/'labels.npy',mmap_mode='r')
+    exact=np.empty(len(labels),np.float32)
     names=('without_E','without_C','without_L')
     scores={k:np.empty(len(labels),np.float32) for k in names}
     records=p.screen_population()['records']
@@ -3842,7 +3848,8 @@ def verifier_diagnostics(anchor, fitted, destination):
             offsets.append(offsets[-1]+len(rows))
             base=sh['A']+sh['G']
             d=sh['D']
-            channels={c:sh[c] for c in ('E','C','L')}
+            channels={c:sh[c].astype(np.float64) for c in ('E','C','L')}
+            exact[offsets[-2]:offsets[-1]]=(base+spatial_median(d+additive_verifier(sh),sp['support']))[rows]
             for name,c in zip(names,channels):
                 active=sum(x for key,x in channels.items() if key!=c)
                 scores[name][offsets[-2]:offsets[-1]]=(base+spatial_median(d+active,sp['support']))[rows]
@@ -3851,7 +3858,19 @@ def verifier_diagnostics(anchor, fitted, destination):
     slices=[slice(offsets[a],offsets[b]) for a,b in zip(groups[:-1],groups[1:])]
     rng=np.random.default_rng(206)
     weights=rng.multinomial(len(slices),np.full(len(slices),1/len(slices)),size=1000)
-    baseline=sequence_ap(reference,labels,slices,weights)
+    calc=p.PointOODMetricsCalculator()
+    calc.all_scores,calc.all_labels=[exact],[labels]
+    metrics={k:float(v) for k,v in calc.compute_metrics().items()}
+    baseline=sequence_ap(exact,labels,slices,weights)
+    replay=dict(metrics=metrics,changed=int((exact!=reference).sum()),max_error=float(np.abs(exact-reference).max()),
+                paired_ap={},changed_alarm_masks={})
+    for den in (10000,1000,100):
+        replay['changed_alarm_masks'][str(den)]=int(((exact>fpr_cutoff(exact,labels,den))!=
+                                                    (reference>fpr_cutoff(reference,labels,den))).sum())
+    for k in ('guided','shuffle_template','shuffle_context','template_only'):
+        pooled=np.load(fitted/f'{k}.npy',mmap_mode='r')
+        replay['paired_ap'][k]=np.quantile(sequence_ap(pooled,labels,slices,weights)-baseline,[.025,.5,.975]).tolist()
+    reference=exact
     results={}
     pos=labels==1
     for name,x in scores.items():
@@ -3871,7 +3890,7 @@ def verifier_diagnostics(anchor, fitted, destination):
                            ceilings=ceilings)
     p.write_json(destination/'result.json',dict(revision=revision,
                  source=parent['revision'],checkpoint=parent['checkpoint'],producer_source=parent['producer_source'],
-                 masked_context=masked,verifier_latency=latency,ablations=results,wall_seconds=time.perf_counter()-start,
+                 parent_replay=replay,masked_context=masked,verifier_latency=latency,ablations=results,wall_seconds=time.perf_counter()-start,
                  peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
 
 
