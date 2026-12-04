@@ -7482,7 +7482,8 @@ def evaluate_forward(paths,destination):
     instance = np.empty(len(truth),np.int64)
     offsets = [0]
     seconds = []
-    def measure(raw,rows):
+    native_ids = np.empty(len(truth),np.int16) if strong else None
+    def measure(raw,rows,dev_slice=None):
         t = time.perf_counter()
         if strong:
             observed = p.adapted_observations(host,raw['xyzi'],raw['slots'])
@@ -7521,6 +7522,8 @@ def evaluate_forward(paths,destination):
         out.update(extra)
         if public or strong:
             logits = observed.logits[rows]
+            if strong and dev_slice is not None:
+                native_ids[dev_slice] = logits.argmax(1).cpu().numpy()
             out.update({'native-msp':1-logits.softmax(1).amax(1),'native-energy':-logits.logsumexp(1)})
             if 'feature-distance' in names:
                 core = models[primary]
@@ -7561,7 +7564,7 @@ def evaluate_forward(paths,destination):
             truth[sl] = raw['targets'][rows]
         elif not np.array_equal(truth[sl],raw['targets'][rows]):
             raise ValueError('Eligible development identities changed')
-        for name,value in measure(raw,rows).items():
+        for name,value in measure(raw,rows,sl).items():
             scores[name][sl] = value
         ids = raw['instance'][rows]
         instance[sl] = np.where(ids>0,(i+1)*65536+ids.astype(np.int64),0)
@@ -7600,6 +7603,12 @@ def evaluate_forward(paths,destination):
                                  cutoff=float(t),ties=int(((x==t)&~pos).sum()))
             if den==10000:
                 hits[name] = hit[pos]
+                if strong:
+                    ceilings[den]['by_native_class'] = {
+                        'false_alarms':np.bincount(native_ids[alarm & ~pos],minlength=19).tolist(),
+                        'hits':np.bincount(native_ids[hit],minlength=19).tolist()}
+                    ceilings[den]['by_sequence'] = [[int(scans.records[np.searchsorted(offsets,group.start)]['sequence']),
+                        int(hit[group].sum()),int((alarm[group] & ~pos[group]).sum())] for group in slices]
         stats[name] = dict(**metrics,ceilings=ceilings,q99=q99,cal_points=len(cal),
                            cal_fpr=float((cal>q99).mean()),transfer_alarms=int((x[~pos]>q99).sum()),
                            transfer_hits=int((x[pos]>q99).sum()))
