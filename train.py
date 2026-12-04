@@ -5850,6 +5850,7 @@ def check_template_models(anchor,normal,cache,destination,paths):
                     record['checked_native_slots']=len(expected)
                 record['frames'].append(dict(index=i,observed=len(replay),seconds=times))
         report[path.name]=record
+        print(f'Verified native scores, semantics and slots for {path.name}',flush=True)
     p.write_json(destination,dict(models=report,peak_cuda_bytes=torch.cuda.max_memory_allocated(),
                                   peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
 
