@@ -7276,7 +7276,7 @@ class RelationalTemplates(StrongTemplates):
         qa,qg = self.center_a(za),self.center_g(zg)
         contextual_a = self.context_a(ctx)
         tokens = torch.cat((qa[:,None],qg[:,None],contextual_a,local),1)
-        if self.mode!='strong-relation-blind':
+        if self.mode not in ('strong-relation-blind','strong-latent-blind'):
             tokens = torch.cat((tokens,keys[shortlist]),1)
         for block in self.blocks:
             tokens = block(tokens)
@@ -7398,7 +7398,7 @@ def strong_observed_inputs(obs,rows):
 
 
 def make_forward(inputs,classes,mode,native_width=None):
-    if mode=='strong-latent':
+    if mode in ('strong-latent','strong-latent-blind'):
         return LatentSupport(inputs,classes,mode,native_width)
     if mode.startswith('strong-relation'):
         return RelationalTemplates(inputs,classes,mode,native_width)
@@ -7470,7 +7470,7 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
     model.scale.copy_(a.std(0).clamp_min(1e-5))
     if parent is not None:
         saved = torch.load(parent/'core.pt',map_location='cpu',weights_only=True)
-        enroll = mode=='strong-latent' and saved['mode']=='strong-relation'
+        enroll = (mode,saved['mode']) in (('strong-latent','strong-relation'),('strong-latent-blind','strong-relation-blind'))
         if ((saved['mode']!=mode and not enroll) or saved['host']!=host_id or saved['inputs']!=a.shape[1]
                 or not torch.equal(classes.cpu(),saved['classes'])):
             raise ValueError('Parent model, vocabulary or host differs')
@@ -7480,7 +7480,7 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
                 raise ValueError('Incomplete relational parent')
             model.eval().initialize_latent(a,g,y,classes)
             model.train()
-    elif mode=='strong-latent':
+    elif mode in ('strong-latent','strong-latent-blind'):
         raise ValueError('Latent support requires a normal-trained relational initialization')
     elif hasattr(model,"initialize"):
         model.initialize(a,g,y,classes)
@@ -7591,7 +7591,7 @@ def evaluate_forward(paths,destination):
     names = [*models,'relative','misaligned','donor']
     if isinstance(models[primary],RelationalTemplates):
         names += ['class-scaled']
-    if models[primary].mode=='strong-latent':
+    if isinstance(models[primary],LatentSupport):
         names += ['latent-semantic','symmetric-latent','native-amplitude','without-native']
     if models[primary].mode=='strong-relation-prior':
         names += ['uniform-prior','shifted-prior']
@@ -7641,7 +7641,7 @@ def evaluate_forward(paths,destination):
             chunks = []
             prior_chunks = []
             for ix in torch.arange(len(a),device=a.device).split(2048):
-                if core.mode in ('strong-relation-prior','strong-latent'):
+                if core.mode=='strong-relation-prior' or isinstance(core,LatentSupport):
                     d,ea,eg,da,dg,terms = core.energies(a[ix],g[ix],details=True)
                     prior_chunks.append(terms)
                 else:
@@ -8006,7 +8006,7 @@ if __name__ == "__main__":
     forward_fit = tasks.add_parser("forward-fit")
     forward_fit.add_argument("cache",type=Path)
     forward_fit.add_argument("destination",type=Path)
-    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional","public-wide","public-modes-wide","strong-joint","strong-unguided","strong-appearance","strong-geometry","strong-relation","strong-relation-blind","strong-relation-prior","strong-latent"))
+    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional","public-wide","public-modes-wide","strong-joint","strong-unguided","strong-appearance","strong-geometry","strong-relation","strong-relation-blind","strong-relation-prior","strong-latent","strong-latent-blind"))
     forward_fit.add_argument("--steps",type=int,default=2048)
     forward_fit.add_argument("--context",type=Path)
     forward_fit.add_argument("--parent",type=Path)
