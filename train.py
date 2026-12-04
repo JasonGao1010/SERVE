@@ -6070,6 +6070,151 @@ def check_squeeze_native(host,raw,logits,destination):
             remission_quantiles=np.quantile(xyzi[:,3],[0,.5,.99,1]).tolist(),source=SQUEEZE_REVISION))
 
 
+
+INTERFACE_MODES=('joint','fixed','blind','appearance','geometry','transfer','legacy')
+
+
+class InterfaceCore(nn.Module):
+    """Predict normal compatibility from two query tokens and four explained identities."""
+    def __init__(self,mean,scale,centers,keys,mode):
+        super().__init__()
+        self.mode=mode
+        self.register_buffer('mean',mean)
+        self.register_buffer('scale',scale)
+        self.register_buffer('centers',centers)
+        self.keys=nn.Parameter(keys,requires_grad=mode!='fixed')
+        self.adapter=mlp(len(mean),64,64)
+        self.points=mlp(6,32,64)
+        self.match=mlp(4*64+1,64,2)
+        self.readout=mlp(64*2+3,64,1)
+
+    def forward(self,a,patch,donor=None):
+        z=(a-self.mean)/self.scale
+        # Distances in native standardized appearance coordinates anchor absolute
+        # support even when all candidates are poor. The geometric branch has
+        # its own learned identity support and sees no appearance observations.
+        q=self.adapter(z)
+        g=self.points(patch).amax(1)
+        d=torch.cdist(z,self.centers).square()/z.shape[1]
+        if self.mode=='geometry':
+            q=torch.zeros_like(q)
+            d=torch.zeros_like(d)
+        if self.mode=='appearance':
+            g=torch.zeros_like(g)
+        logits=(q+g)@self.keys.T/8-d
+        ids=logits.topk(4,dim=1).indices
+        if donor is not None:
+            ids=donor
+        distances=d.gather(1,ids)
+        if self.mode=='blind':
+            # Same selector and absolute distances. Rank tokens cannot tell the
+            # compatibility MLP which normal exemplar produced a distance.
+            ids=torch.arange(4,device=q.device).expand_as(ids)
+        keys=self.keys[ids]
+        pair=self.match(torch.cat((q[:,None]*keys,g[:,None]*keys,q[:,None]-keys,
+                                   g[:,None]-keys,distances[:,:,None]),2))
+        value,weight=pair.unbind(2)
+        summary=torch.stack(((value*weight.softmax(1)).sum(1),value.mean(1),distances.amin(1)),1)
+        score=self.readout(torch.cat((q,g,summary),1)).flatten()
+        return score,logits,ids
+
+
+def interface_training(cache,host,legacy):
+    shards=[[],[]]
+    parent_hash=[p.digest(R4_RUNS/f'r3-matching-{seed}/core.pt') for seed in (206,207)]
+    records=p.stu_normal_split()[0].records
+    source=None
+    for i in range(350):
+        name=f'fit-{i:04}.npz'
+        with np.load(cache/name) as sh:
+            if source is None:
+                source=sh['source'].item()
+            if (sh['scan'].item()!=records[i]['scan_sha256'] or sh['source'].item()!=source
+                    or not np.array_equal(sh['parents'],parent_hash)):
+                raise ValueError('Mixed fitting populations or producers')
+            a=sh[host]
+            if legacy:
+                with np.load(R4_RUNS/'r2-observations'/name) as rich:
+                    if not np.array_equal(sh['slots'],rich['slots']):
+                        raise ValueError('Legacy center slots changed')
+                    a=rich['center'][:,:48]
+            shards[int(i%10==9)].append((a,sh['patch'],sh['ids'].astype(np.int64),sh['target']))
+    return [tuple(torch.from_numpy(np.concatenate(v)).cuda() for v in zip(*group)) for group in shards],source
+
+
+def fit_interface(cache,host,seed,modes,steps,batch,destination):
+    import time,subprocess
+    if not set(modes)<=set(INTERFACE_MODES) or (('legacy' in modes) and (host!='lite' or len(modes)!=1)):
+        raise ValueError('Legacy inputs require a separate LitePT fit')
+    torch.set_num_threads(p.THREADS)
+    torch.backends.cuda.matmul.allow_tf32=False
+    before=time.perf_counter()
+    ((a,g,ids,y),(ha,hg,hid,hy)),source=interface_training(cache,host,modes==['legacy'])
+    mean=a.mean(0)
+    scale=a.std(0).clamp_min(.01)
+    # Sorting makes classwise sums deterministic on CUDA. Each ID denotes
+    # the same fitted normal event for both hosts; no development labels enter.
+    order=ids.argsort(stable=True)
+    counts=ids.bincount(minlength=512)
+    if not counts.all():
+        raise ValueError('Unobserved R3 template')
+    centers=segment_csr(a[order].double(),F.pad(counts.cumsum(0),(1,0)),reduce='mean').float()
+    centers=(centers-mean)/scale
+    parent=R4_RUNS/f'r3-matching-{seed}'
+    inherited,_=restore_reference(parent)
+    keys=inherited.verifier.template_keys().detach()
+    revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+    y,hy=y[:,seed-206],hy[:,seed-206]
+    prep=time.perf_counter()-before
+    for mode in modes:
+        path=destination/f'{host}-{mode}-{seed}'
+        if path.exists():
+            raise FileExistsError(path)
+        p.seed_all(seed)
+        core=InterfaceCore(mean,scale,centers,keys.clone(),mode).cuda()
+        opt=torch.optim.AdamW(core.parameters(),lr=.0006,weight_decay=.0001)
+        gen=torch.Generator(device='cuda').manual_seed(seed)
+        start=time.perf_counter()
+        trace=[]
+        for step in range(steps+1):
+            if step in (0,256,steps//2,steps):
+                with torch.no_grad():
+                    sq,correct=0.,0
+                    for ix in torch.arange(len(ha),device='cuda').split(2048):
+                        score,logits,_=core(ha[ix],hg[ix])
+                        sq+=(score-hy[ix]).square().sum().item()
+                        correct+=(logits.argmax(1)==hid[ix]).sum().item()
+                    trace.append(dict(step=step,mse=sq/len(ha),accuracy=correct/len(ha)))
+                if step==steps:
+                    break
+            ix=torch.randint(len(a),(batch,),generator=gen,device='cuda')
+            score,logits,_=core(a[ix],g[ix])
+            loss=F.mse_loss(score,y[ix])
+            if mode!='transfer':
+                loss=loss+.1*F.cross_entropy(logits,ids[ix])
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(core.parameters(),5.)
+            opt.step()
+        if not all(math.isfinite(r['mse']) for r in trace):
+            raise ValueError('Nonfinite interface fit')
+        path.mkdir(parents=True,exist_ok=False)
+        torch.save(dict(state=core.state_dict(),mode=mode,host=host),path/'core.pt')
+        p.write_json(path/'fit.json',dict(host=host,mode=mode,seed=seed,steps=steps,batch=batch,
+            train=len(a),probe=len(ha),trace=trace,source=source,revision=revision,parent=p.digest(parent/'core.pt'),
+            parameters=sum(v.numel() for v in core.parameters()),train_seconds=time.perf_counter()-start,
+            prepare_seconds=prep,peak_cuda_bytes=torch.cuda.max_memory_allocated()))
+        print(path,trace,flush=True)
+
+
+def load_interface(path):
+    cfg=torch.load(path/'core.pt',map_location='cuda',weights_only=True)
+    state=cfg['state']
+    core=InterfaceCore(*(state[k] for k in ('mean','scale','centers','keys')),cfg['mode']).cuda().eval()
+    core.load_state_dict(state)
+    return core,cfg['host']
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     tasks = parser.add_subparsers(dest="task", required=True)
@@ -6170,10 +6315,20 @@ if __name__ == "__main__":
     compare.add_argument("--family", choices=("gaussian", "distill", "rank", "cap"), default="gaussian")
     compare.add_argument("--half-seed", type=int)
     tasks.add_parser("interface-cache").add_argument("destination",type=Path)
+    fit = tasks.add_parser("interface-fit")
+    fit.add_argument("cache",type=Path)
+    fit.add_argument("destination",type=Path)
+    fit.add_argument("host",choices=("lite","squeeze"))
+    fit.add_argument("modes",nargs="+",choices=INTERFACE_MODES)
+    fit.add_argument("--seed",type=int,choices=(206,207),default=206)
+    fit.add_argument("--steps",type=int,default=4096)
+    fit.add_argument("--batch",type=int,default=1024)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
         if args.task == "interface-cache":
             interface_cache(args.destination)
+        elif args.task == "interface-fit":
+            fit_interface(args.cache,args.host,args.seed,args.modes,args.steps,args.batch,args.destination)
         elif args.task == "anchor-diagnostics":
             anchor_diagnostics(args.directory)
         elif args.task == "verify-diagnostics":
