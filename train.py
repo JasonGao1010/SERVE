@@ -7185,7 +7185,8 @@ def public_prediction(model,observations):
 
 @torch.inference_mode()
 def evaluate_forward(paths,destination):
-    import time, resource
+    import time, resource, subprocess
+    revision = subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
     start = time.perf_counter()
     destination.mkdir(parents=True,exist_ok=False)
     models = {path.name:restore_forward(path) for path in paths}
@@ -7321,7 +7322,7 @@ def evaluate_forward(paths,destination):
         if name in hits:
             contrasts[name].update(gained=int((hits[primary]&~hits[name]).sum()),lost=int((~hits[primary]&hits[name]).sum()))
     publish_shard(destination/'sequence-draws.npz',dict(weights=weights,**boot))
-    p.write_json(destination/'result.json',dict(statistics=stats,primary=primary,contrasts=contrasts,
+    p.write_json(destination/'result.json',dict(statistics=stats,primary=primary,contrasts=contrasts,revision=revision,
                  manifest=manifest['sha256'],median_primary_seconds=float(np.median(seconds[len(CAL_FRAMES):])),
                  seconds=time.perf_counter()-start,peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                  cuda_bytes=torch.cuda.max_memory_allocated()))
@@ -7365,7 +7366,7 @@ def public_cost(path,destination):
                                  peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
 
 
-def probe_forward(cache, paths, destination):
+def probe_forward(cache, paths, destination, context=None):
     """Measure fitted class coverage and representation variation on held-out normal scans."""
     torch.set_num_threads(2)
     groups = []
@@ -7373,7 +7374,14 @@ def probe_forward(cache, paths, destination):
         with np.load(cache/f'fit-{i:04}.npz') as sh:
             if sh['host']!=p.PUBLIC_SHA or sh['producer']!=public_source():
                 raise ValueError('Probe is for the public host only')
-            groups.append(tuple(sh[k][::16] for k in ('a','g','y')))
+            a,g,y = (sh[k][::16] for k in ('a','g','y'))
+            if context:
+                with np.load(context/f'fit-{i:04}.npz') as extra:
+                    if (extra['scan']!=sh['scan'] or extra['source']!=wide_source()
+                            or not np.array_equal(extra['slots'],sh['slots'])):
+                        raise ValueError('Broad probe sample changed')
+                    g = wide_inputs(g,extra['broad'][::16],extra['position'][::16])
+            groups.append((a,g,y))
     a,g,y = (torch.from_numpy(np.concatenate(group)) for group in zip(*groups))
     results = {}
     for path in paths:
@@ -7383,9 +7391,10 @@ def probe_forward(cache, paths, destination):
         model = make_forward(state['inputs'],len(state['classes']),state['mode']).eval()
         model.load_state_dict(state['state'])
         cls = state['classes']
+        physical = g if model.mode.endswith('-wide') else g[:,:12,:8]
         valid = torch.isin(y,cls)
         with torch.no_grad():
-            d = torch.cat([model(a[ix],g[ix]) for ix in torch.where(valid)[0].split(256)])
+            d = torch.cat([model(a[ix],physical[ix]) for ix in torch.where(valid)[0].split(256)])
             target = torch.searchsorted(cls,y[valid])
             hit = d.argmin(1)==target
             by_class = {}
@@ -7401,7 +7410,7 @@ def probe_forward(cache, paths, destination):
         # Gradient through each input on the same real probes, normalized per query.
         ix = torch.where(valid)[0][:128]
         x = a[ix].clone().requires_grad_()
-        z = g[ix].clone().requires_grad_()
+        z = physical[ix].clone().requires_grad_()
         loss = model(x,z).gather(1,torch.searchsorted(cls,y[ix])[:,None]).sum()
         grads = torch.autograd.grad(loss,(x,z),allow_unused=True)
         stats['input_gradient_norms'] = [None if v is None else float(v.flatten(1).norm(dim=1).mean()) for v in grads]
@@ -7552,6 +7561,7 @@ if __name__ == "__main__":
     diag.add_argument("cache",type=Path)
     diag.add_argument("destination",type=Path)
     diag.add_argument("fits",type=Path,nargs="+")
+    diag.add_argument("--context",type=Path)
     ctx = tasks.add_parser("forward-context")
     ctx.add_argument("cache",type=Path)
     ctx.add_argument("destination",type=Path)
@@ -7569,7 +7579,7 @@ if __name__ == "__main__":
         elif args.task == "public-cost":
             public_cost(args.fit,args.destination)
         elif args.task == "forward-probe":
-            probe_forward(args.cache,args.fits,args.destination)
+            probe_forward(args.cache,args.fits,args.destination,args.context)
         elif args.task == "forward-context":
             cache_forward_context(args.cache,args.destination)
         elif args.task == "forward-evaluate":
