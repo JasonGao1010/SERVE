@@ -5832,6 +5832,12 @@ def check_template_models(anchor,normal,cache,destination,paths):
                     if not (np.array_equal(live['score'].cpu().numpy(),replay)
                             and np.array_equal(live['semantic'].cpu().numpy(),sh['semantic'])):
                         raise ValueError(f'Live template scores or native semantics differ on frame {i}')
+                if i==0:
+                    expected=np.zeros(raw['slot_count'],dtype=np.float32)
+                    expected[raw['slots']]=replay
+                    if not np.array_equal(predict(model,p.data_path(dataset.records[i]['scan'])),expected):
+                        raise ValueError('Single-scan prediction changed native slot scores')
+                    record['checked_native_slots']=len(expected)
                 record['frames'].append(dict(index=i,observed=len(replay),seconds=times))
         report[path.name]=record
     p.write_json(destination,dict(models=report,peak_cuda_bytes=torch.cuda.max_memory_allocated(),
