@@ -24,7 +24,7 @@ To refit the conditional-reference and local-shape heads from the supplied inter
 
 ## Phase II on AR
 
-R1 completed the first Phase II campaign. It trained expressive, rule-inclusive readouts on frozen SERVE evidence with normal-only supervision. The retained marginal-threshold core recovered 51–65 additional unknown returns at 1,889 false alarms in two fits on Dev-192. R2 continued from 07e2a4c and completed 17 normal-only fits. Its retained joint four-reference verifier replaces C, omits L and retains E. It reached 49.7429% and 49.4744% AP in two fits. Their paired AP differences from additive remain uncertain. R3 continues from both joint checkpoints and reuses the 574 rich evidence shards for matched template-learning experiments. The completed Stages 0–3 constitute Phase I. Their controls and reproduction commands follow. The R1–R6 roadmap and authorization boundary are in [program.md](program.md).
+R1 completed the first Phase II campaign. It trained expressive, rule-inclusive readouts on frozen SERVE evidence with normal-only supervision. The retained marginal-threshold core recovered 51–65 additional unknown returns at 1,889 false alarms in two fits on Dev-192. R2 continued from 07e2a4c and completed 17 normal-only fits. Its retained joint four-reference verifier replaces C, omits L and retains E. It reached 49.7429% and 49.4744% AP in two fits. Their paired AP differences from additive remain uncertain. R3 reused the 574 rich evidence shards and both joint checkpoints. Its retained two-query fits reached 49.9835% and 49.8795% AP on Dev-192. The completed Stages 0–3 constitute Phase I. Their controls and reproduction commands follow. The R1–R6 roadmap and authorization boundary are in [program.md](program.md).
 
 The [R3 template-learning report](docs/template-learning.md) compares fixed and trainable keys, native and permuted descriptor initialization, joint versus isolated updates, and two-query matching. Each ledger row records the fit and evaluation commands. The following example reproduces the seed-206 normal matching comparison in fresh destinations. Use seed 207 and the parent `r2-joint-repeat` for the second fit, then seed 1207 for its continuations.
 
@@ -37,8 +37,10 @@ for mode in matching supported; do
     python train.py reference-joint "$normal" "$cache" "$runs/my-matcher" "$runs/my-$mode-extended" --mode "$mode" --steps 16384 --seed 1206 --lr-scale 0.5
 done
 python train.py reference-evaluate "$runs/anchor-192" "$normal" "$cache" "$runs/my-comparison" "$runs/my-supported-extended" "$runs/my-matching-extended" "$runs/my-matcher" "$runs/r2-joint"
-python train.py predict SCAN OUTPUT --reference-core "$runs/my-supported-extended"
+python train.py predict SCAN OUTPUT --reference-core "$runs/my-matcher"
 ```
+
+The retained R3 checkpoints are `assets/runs/r3-matching-206` and `assets/runs/r3-matching-207`. Pass either directory to `predict --reference-core`. The fixed-key fine-tunes are their matched simplicity controls. Full additive remains the permanent performance reference. R4 has not started.
 
 The [R2 reference-learning report](docs/reference-learning.md) explains the information interface, normal targets and matched controls. The commands below show the expressive four-reference transfer comparison. Reuse the observation cache and choose fresh destinations for new fits.
 
