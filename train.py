@@ -7245,6 +7245,41 @@ def evaluate_forward(paths,destination):
                  cuda_bytes=torch.cuda.max_memory_allocated()))
 
 
+
+@torch.inference_mode()
+def public_cost(path,destination):
+    """Measure the released single-view host and the deployed enhancement on normal scans."""
+    import time, resource
+    host = p.PublicLitePT()
+    model = restore_forward(path)
+    timings = []
+    records = p.stu_normal_split()[0].records
+    for i in (9,179,349):
+        raw = p.read_normal_record(records[i])
+        measured = []
+        for _ in range(3):
+            torch.cuda.synchronize()
+            start = time.perf_counter()
+            observations = public_observe(host,raw)
+            torch.cuda.synchronize()
+            host_end = time.perf_counter()
+            pred = public_prediction(model,observations)
+            torch.cuda.synchronize()
+            measured.append([host_end-start,time.perf_counter()-host_end])
+        rows = np.arange(0,len(raw['slots']),17)
+        a,g = (torch.from_numpy(v).cuda() for v in public_batch(observations,rows))
+        score = forward_score(model,a,g).amin(1).cpu().numpy()
+        delta = float(np.abs(score-pred['score'][rows]).max())
+        if (not np.array_equal(pred['ids'],raw['slots'])
+                or not np.array_equal(pred['semantic'],observations.logits.argmax(1).cpu().numpy())
+                or not np.array_equal(pred['logits'],observations.logits.cpu().numpy())
+                or not np.isfinite(pred['score']).all() or not np.allclose(score,pred['score'][rows],atol=1e-5,rtol=1e-5)):
+            raise ValueError('Deployment scores, point order, or native output changed')
+        timings.append(dict(scan=i,returns=len(raw['slots']),warm_seconds=measured[1:],max_subset_delta=delta))
+    p.write_json(destination,dict(checkpoint=str(path),timings=timings,cuda_bytes=torch.cuda.max_memory_allocated(),
+                                 peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
+
+
 def probe_forward(cache, paths, destination):
     """Measure fitted class coverage and representation variation on held-out normal scans."""
     torch.set_num_threads(2)
@@ -7423,6 +7458,9 @@ if __name__ == "__main__":
     forward_fit.add_argument("--classification",type=float,default=1.)
     forward_fit.add_argument("--compact",type=float,default=1.)
     forward_fit.add_argument("--seed",type=int,default=206)
+    cost = tasks.add_parser("public-cost")
+    cost.add_argument("fit",type=Path)
+    cost.add_argument("destination",type=Path)
     diag = tasks.add_parser("forward-probe")
     diag.add_argument("cache",type=Path)
     diag.add_argument("destination",type=Path)
@@ -7439,6 +7477,8 @@ if __name__ == "__main__":
             public_cache(args.destination)
         elif args.task == "forward-cache":
             forward_data(args.destination)
+        elif args.task == "public-cost":
+            public_cost(args.fit,args.destination)
         elif args.task == "forward-probe":
             probe_forward(args.cache,args.fits,args.destination)
         elif args.task == "forward-context":
