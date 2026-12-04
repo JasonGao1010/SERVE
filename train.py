@@ -3806,6 +3806,11 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
         if meta.get('mode') in ('reference','interface'):
             meta['paired_strict_contrasts']={k+'-'+b:np.quantile((recall[k]-recall[b])[1:],[.025,.5,.975]).tolist()
                                              for k in meta['fits'] for b in recall if k!=b}
+    if meta.get('mode')=='interface':
+        # Both host evaluations use identical ordered sequence draws. Keep their
+        # paired AP and strict-recall estimates for cross-host effect contrasts.
+        publish_shard(destination/'sequence-draws.npz',dict(weights=weights,
+            **{'ap_'+k:v for k,v in boot.items()},**{'strict_'+k:v for k,v in recall.items()}))
     if meta.get('donor_pairs'):
         differences={}
         for left,right in meta['donor_pairs']:
