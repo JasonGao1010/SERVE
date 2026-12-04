@@ -3748,6 +3748,8 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
         comparators=list(dict.fromkeys([*comparators,meta['primary'],'r1',*meta['fits']]))
     cutoffs = {k:{n:fpr_cutoff(scores[k],labels,n) for n in (10000,1000,100)} for k in scores}
     for k,x in scores.items():
+        if meta.get('donor_pairs'):
+            print(f'Computing paired metrics for {k}',flush=True)
         calc = p.PointOODMetricsCalculator()
         calc.all_scores,calc.all_labels = [x],[labels]
         metrics = {n:float(v) for n,v in calc.compute_metrics().items()}
@@ -4447,6 +4449,8 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
     verified=[]
     score_start=time.perf_counter()
     for i,record in enumerate(dataset.records):
+        if meta and meta.get('donor_pairs') and i%48==0:
+            print(f'Paired donor scoring: {i}/{len(dataset)} scans complete',flush=True)
         path=anchor/f'{i:04}.npz'
         raw=dataset[i]
         with np.load(path) as sh,np.load(anchor/'support'/path.name) as sp:
