@@ -127,3 +127,12 @@ for host in lite squeeze; do
 done
 python train.py predict SCAN OUTPUT --interface-core "$runs/my-fits/squeeze-joint-206"
 ```
+
+The final seed confirmation reuses the preceding fits and adds one fit per host. Run this after the initial host evaluations to reproduce their original candidate lists.
+
+```bash
+for host in lite squeeze; do
+    python train.py interface-fit "$runs/r4-interface" "$runs/my-fits" "$host" unguided --seed 207
+done
+python train.py interface-confirm "$runs/my-fits" "$runs/my-confirm"
+```
