@@ -5508,8 +5508,12 @@ def evaluate_references(anchor,normal,cache,destination,paths):
     if any(isinstance(c,CrossModalVerifier)!=cross for c in cores.values()):
         raise ValueError('Compare cross-modal E replacements in a separate group')
     intervention_name='cross_donor' if cross else 'template_donor'
-    controls = {name:load_evidence_core(p.ROOT/'assets/runs'/path/'core.pt') for name,path in
-                [('r1','r1-marginal-hinge'),('r1joint','r1-hinge'),('r1transfer','r1-transfer')]}
+    control_paths=[('r1','r1-marginal-hinge')]
+    if isinstance(getattr(cores[main],'verifier',None),TemplateVerifier):
+        control_paths.append(('r1-repeat','r1-marginal-repeat'))
+    else:
+        control_paths.extend([('r1joint','r1-hinge'),('r1transfer','r1-transfer')])
+    controls={name:load_evidence_core(p.ROOT/'assets/runs'/path/'core.pt') for name,path in control_paths}
     def predict(role,i,sh):
         with checked_reference(cache,role,i,sh) as rich:
             if any(f['producer']!=rich['producer'].item() for f in fits.values()):
