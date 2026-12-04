@@ -7244,6 +7244,51 @@ def evaluate_forward(paths,destination):
                  seconds=time.perf_counter()-start,peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                  cuda_bytes=torch.cuda.max_memory_allocated()))
 
+
+def probe_forward(cache, paths, destination):
+    """Measure fitted class coverage and representation variation on held-out normal scans."""
+    torch.set_num_threads(2)
+    groups = []
+    for i in range(9,350,10):
+        with np.load(cache/f'fit-{i:04}.npz') as sh:
+            if sh['host']!=p.PUBLIC_SHA or sh['producer']!=public_source():
+                raise ValueError('Probe is for the public host only')
+            groups.append(tuple(sh[k][::16] for k in ('a','g','y')))
+    a,g,y = (torch.from_numpy(np.concatenate(group)) for group in zip(*groups))
+    results = {}
+    for path in paths:
+        state = torch.load(path/'core.pt',map_location='cpu',weights_only=True)
+        if state['host']!=p.PUBLIC_SHA:
+            raise ValueError('Probe checkpoint host differs')
+        model = make_forward(state['inputs'],len(state['classes']),state['mode']).eval()
+        model.load_state_dict(state['state'])
+        cls = state['classes']
+        valid = torch.isin(y,cls)
+        with torch.no_grad():
+            d = torch.cat([model(a[ix],g[ix]) for ix in torch.where(valid)[0].split(256)])
+            target = torch.searchsorted(cls,y[valid])
+            hit = d.argmin(1)==target
+            by_class = {}
+            for j,c in enumerate(cls.tolist()):
+                keep = target==j
+                by_class[c] = [int(keep.sum()),int(hit[keep].sum()),int((d.argmin(1)==j).sum())]
+            singular = torch.linalg.svdvals((d-d.mean(0)).double()).square()
+            prob = singular/singular.sum()
+            stats = dict(eligible=int(valid.sum()),observed=len(y),per_class=by_class,
+                         accuracy=float(hit.float().mean()),assigned_templates=int(d.argmin(1).unique().numel()),
+                         effective_rank=float(torch.special.entr(prob).sum().exp()),
+                         absolute_quantiles=d.amin(1).quantile(torch.tensor([.5,.9,.99])).tolist())
+        # Gradient through each input on the same real probes, normalized per query.
+        ix = torch.where(valid)[0][:128]
+        x = a[ix].clone().requires_grad_()
+        z = g[ix].clone().requires_grad_()
+        loss = model(x,z).gather(1,torch.searchsorted(cls,y[ix])[:,None]).sum()
+        grads = torch.autograd.grad(loss,(x,z),allow_unused=True)
+        stats['input_gradient_norms'] = [None if v is None else float(v.flatten(1).norm(dim=1).mean()) for v in grads]
+        results[path.name] = stats
+    p.write_json(destination,results)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     tasks = parser.add_subparsers(dest="task", required=True)
@@ -7378,6 +7423,10 @@ if __name__ == "__main__":
     forward_fit.add_argument("--classification",type=float,default=1.)
     forward_fit.add_argument("--compact",type=float,default=1.)
     forward_fit.add_argument("--seed",type=int,default=206)
+    diag = tasks.add_parser("forward-probe")
+    diag.add_argument("cache",type=Path)
+    diag.add_argument("destination",type=Path)
+    diag.add_argument("fits",type=Path,nargs="+")
     ctx = tasks.add_parser("forward-context")
     ctx.add_argument("cache",type=Path)
     ctx.add_argument("destination",type=Path)
@@ -7390,6 +7439,8 @@ if __name__ == "__main__":
             public_cache(args.destination)
         elif args.task == "forward-cache":
             forward_data(args.destination)
+        elif args.task == "forward-probe":
+            probe_forward(args.cache,args.fits,args.destination)
         elif args.task == "forward-context":
             cache_forward_context(args.cache,args.destination)
         elif args.task == "forward-evaluate":
