@@ -3770,6 +3770,10 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
                 other_hit = np.unique(instances[other&pos&(instances!=0)])
                 counts[base]=dict(new_instances=int(np.setdiff1d(hit,other_hit).size),lost_instances=int(np.setdiff1d(other_hit,hit).size),new=int((alarm&~other&pos).sum()),lost=int((~alarm&other&pos).sum()),
                                   new_alarms=int((alarm&~other&~pos).sum()),lost_alarms=int((~alarm&other&~pos).sum()))
+                if meta.get('mode')=='reference' and denominator==10000 and k in meta['fits']:
+                    for label,changed in [('gained_ids',np.setdiff1d(hit,other_hit)),('lost_ids',np.setdiff1d(other_hit,hit))]:
+                        counts[base][label]=[[int(records[v//65536-1]['sequence']),int(records[v//65536-1]['frame']),
+                                             int(v%65536)] for v in changed]
             counts['recall_pct']=100*counts['detected']/int(pos.sum())
             stats[k]['ceilings'][str(denominator)]=counts
         if k in cal_scores:
@@ -3789,6 +3793,9 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
                                             for label,mask in [('inlier',~pos),('unknown',pos)]}
         meta['paired_strict_recall']={n+'-additive':np.quantile((v-recall['additive'])[1:],[.025,.5,.975]).tolist()
                                       for n,v in recall.items() if n!='additive'}
+        if meta.get('mode')=='reference':
+            meta['paired_strict_contrasts']={k+'-'+b:np.quantile((recall[k]-recall[b])[1:],[.025,.5,.975]).tolist()
+                                             for k in meta['fits'] for b in recall if k!=b}
     intervals={k+'-'+b:np.quantile((boot[k]-boot[b])[1:],[.025,.5,.975]).tolist()
                for k in boot for b in (*comparators,'guided','untied') if k!=b and b in boot}
     p.write_json(destination/'result.json',dict(**meta,statistics=stats,paired_ap=intervals,
@@ -4976,6 +4983,7 @@ def checked_reference(cache,role,i,sh):
 def fit_reference(normal,cache,destination,mode,steps,width,batch,seed):
     import time,subprocess
     start = time.perf_counter()
+    revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
     if destination.exists():
         raise FileExistsError(destination)
     p.seed_all(seed)
@@ -5056,7 +5064,7 @@ def fit_reference(normal,cache,destination,mode,steps,width,batch,seed):
             interventions['effective_reference_count']=torch.special.entr(probs).sum(1).mean().exp().item()
     destination.mkdir(parents=True,exist_ok=False)
     torch.save(dict(state=model.state_dict(),mode=mode,width=width,producer=producer),destination/'core.pt')
-    p.write_json(destination/'fit.json',dict(revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
+    p.write_json(destination/'fit.json',dict(revision=revision,
         seed=seed,mode=mode,steps=steps,batch=batch,width=width,train=len(x),probe=len(h),samples=batch*steps,
         optimizer='AdamW',lr=.001,weight_decay=.0001,probe_interventions=interventions,
         passes=batch*steps/len(x),parameters=sum(v.numel() for v in model.parameters()),trace=trace,
@@ -5295,8 +5303,10 @@ def evaluate_references(anchor,normal,cache,destination,paths):
         cores[name] = core.eval()
         fits[name] = dict(**json.loads((path/'fit.json').read_text()),checkpoint=p.digest(path/'core.pt'))
     main = next(iter(cores))
+    if isinstance(cores[main],JointVerifier):
+        raise ValueError('List the stage-one verifier first for its matched interventions')
     cross = isinstance(cores[main],CrossModalVerifier)
-    if cross!=all(isinstance(c,CrossModalVerifier) for c in cores.values()):
+    if any(isinstance(c,CrossModalVerifier)!=cross for c in cores.values()):
         raise ValueError('Compare cross-modal E replacements in a separate group')
     intervention_name='cross_donor' if cross else 'template_donor'
     controls = {name:load_evidence_core(p.ROOT/'assets/runs'/path/'core.pt') for name,path in
