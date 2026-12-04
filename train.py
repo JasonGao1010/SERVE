@@ -6623,7 +6623,7 @@ def forward_data(destination):
                     raise ValueError(f'Stale forward data at {path}')
             continue
         a, g = forward_inputs(host, raw['xyzi'], rows)
-        if i == 0:
+        if i == 0 and (R4_RUNS/'r4-interface'/path.name).exists():
             with np.load(R4_RUNS/'r4-interface'/path.name) as old:
                 if not np.array_equal(old['slots'], identity['slots']) or not np.array_equal(old['lite'], a):
                     raise ValueError('Frozen feature or slot parity failed')
@@ -6734,6 +6734,121 @@ def fit_forward(cache, destination, mode, seed, steps, compact):
     (destination/'fit.json').write_text(json.dumps(meta,indent=2)+'\n')
     print(meta,flush=True)
 
+
+
+def restore_forward(path):
+    state = torch.load(path/'core.pt',weights_only=True,map_location='cpu')
+    model = ForwardTemplates(state['inputs'],len(state['classes']),state['mode'])
+    model.load_state_dict(state['state'])
+    return model.cuda().eval()
+
+
+@torch.inference_mode()
+def forward_score(model,a,g,disrupt=False):
+    distances = torch.cat([model(a[ix],g[ix],disrupt) for ix in torch.arange(len(a),device=a.device).split(2048)])
+    return distances
+
+
+@torch.inference_mode()
+def evaluate_forward(paths,destination):
+    import time, resource
+    start = time.perf_counter()
+    destination.mkdir(parents=True,exist_ok=False)
+    host = interface_host('lite')
+    models = {path.name:restore_forward(path) for path in paths}
+    primary = next(iter(models))
+    names = [*models,'relative','misaligned','donor']
+    if 'appearance-206' in models and 'geometry-206' in models:
+        names.append('independent')
+    manifest = p.screen_population()
+    scans = p.Scans(manifest)
+    anchor = R4_RUNS/'anchor-192'
+    truth = np.load(anchor/'labels.npy',mmap_mode='r')
+    if len(truth)!=18904679 or truth.sum()!=8450 or len(scans)!=192:
+        raise ValueError('Dev-192 population changed')
+    scores = {k:np.empty(len(truth),np.float32) for k in names}
+    calibration = {k:[] for k in names}
+    instance = np.empty(len(truth),np.int64)
+    offsets = [0]
+    seconds = []
+    def measure(raw,rows):
+        t = time.perf_counter()
+        a,g = (torch.from_numpy(v).cuda() for v in forward_inputs(host,raw['xyzi'],rows))
+        d = forward_score(models[primary],a,g)
+        torch.cuda.synchronize()
+        seconds.append(time.perf_counter()-t)
+        out = {primary:d.amin(1),'relative':1-(-16*d).softmax(1).amax(1)}
+        for name,model in list(models.items())[1:]:
+            out[name] = forward_score(model,a,g).amin(1)
+        # Within-scan intervention matched on the genuine predicted identity.
+        ids = d.argmin(1)
+        order = torch.argsort(ids,stable=True)
+        perm = torch.arange(len(a),device=a.device)
+        for group in order.split(torch.bincount(ids).tolist()):
+            if len(group)>1:
+                perm[group] = group.roll(len(group)//2)
+        out['donor'] = forward_score(models[primary],a,g[perm]).amin(1)
+        out['misaligned'] = forward_score(models[primary],a,g,True).amin(1)
+        if 'independent' in names:
+            out['independent'] = (out['appearance-206']+out['geometry-206'])/2
+        return {k:v.cpu().numpy() for k,v in out.items()}
+    records = p.stu_normal_split()[1].records
+    for i in CAL_FRAMES:
+        raw = p.read_normal_record(records[i])
+        for name,value in measure(raw,np.flatnonzero(raw['normal'])).items():
+            calibration[name].append(value)
+    for i,raw in enumerate(scans):
+        rows = np.flatnonzero(raw['targets']>=0)
+        sl = slice(offsets[-1],offsets[-1]+len(rows))
+        offsets.append(sl.stop)
+        if not np.array_equal(truth[sl],raw['targets'][rows]):
+            raise ValueError('Eligible development identities changed')
+        for name,value in measure(raw,rows).items():
+            scores[name][sl] = value
+        ids = raw['instance'][rows]
+        instance[sl] = np.where(ids>0,(i+1)*65536+ids.astype(np.int64),0)
+        if i%32==0:
+            print('Forward development',i,flush=True)
+    if offsets[-1]!=len(truth):
+        raise ValueError('Incomplete development population')
+    breaks = np.flatnonzero(np.r_[True,np.diff([r['sequence'] for r in scans.records])!=0,True])
+    slices = [slice(offsets[l],offsets[r]) for l,r in zip(breaks,breaks[1:])]
+    with np.load(R4_RUNS/'r4-lite'/'sequence-draws.npz') as old:
+        weights = old['weights']
+        parents = {k:old['ap_'+k] for k in ('r3-206','r3-207','joint-206','joint-207')}
+    draws = np.vstack((np.ones(len(slices)),weights))
+    stats,boot,hits = {},{},{}
+    pos = truth==1
+    for name,x in scores.items():
+        metrics = p.rank_metrics(x[~pos],x[pos])
+        boot[name] = sequence_ap(x,truth,slices,draws)
+        if abs(metrics['AP']-boot[name][0])>1e-8:
+            raise ValueError('Independent AP mismatch')
+        cal = np.concatenate(calibration[name])
+        q99 = float(np.quantile(cal,.99,method='higher'))
+        ceilings = {}
+        for den in (10000,1000,100):
+            t = fpr_cutoff(x,truth,den)
+            alarm = x>t
+            hit = alarm & pos
+            ceilings[den] = dict(hits=int(hit.sum()),alarms=int(alarm.sum()-hit.sum()),
+                                 instances=int(len(np.unique(instance[hit & (instance>0)]))),
+                                 cutoff=float(t),ties=int(((x==t)&~pos).sum()))
+            if den==10000:
+                hits[name] = hit[pos]
+        stats[name] = dict(**metrics,ceilings=ceilings,q99=q99,cal_points=len(cal),
+                           cal_fpr=float((cal>q99).mean()),transfer_alarms=int((x[~pos]>q99).sum()),
+                           transfer_hits=int((x[pos]>q99).sum()))
+    contrasts = {}
+    for name,samples in {**boot,**parents}.items():
+        diff = boot[primary]-samples
+        contrasts[name] = dict(delta=float(diff[0]),interval=np.quantile(diff[1:],[.025,.975]).tolist())
+        if name in hits:
+            contrasts[name].update(gained=int((hits[primary]&~hits[name]).sum()),lost=int((~hits[primary]&hits[name]).sum()))
+    p.write_json(destination/'result.json',dict(statistics=stats,primary=primary,contrasts=contrasts,
+                 manifest=manifest['sha256'],median_primary_seconds=float(np.median(seconds[len(CAL_FRAMES):])),
+                 seconds=time.perf_counter()-start,peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                 cuda_bytes=torch.cuda.max_memory_allocated()))
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -6862,10 +6977,15 @@ if __name__ == "__main__":
     forward_fit.add_argument("--steps",type=int,default=2048)
     forward_fit.add_argument("--compact",type=float,default=1.)
     forward_fit.add_argument("--seed",type=int,default=206)
+    forward_eval = tasks.add_parser("forward-evaluate")
+    forward_eval.add_argument("destination",type=Path)
+    forward_eval.add_argument("fits",type=Path,nargs="+")
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
         if args.task == "forward-cache":
             forward_data(args.destination)
+        elif args.task == "forward-evaluate":
+            evaluate_forward(args.fits,args.destination)
         elif args.task == "forward-fit":
             fit_forward(args.cache,args.destination,args.mode,args.seed,args.steps,args.compact)
         elif args.task == "interface-cache":
