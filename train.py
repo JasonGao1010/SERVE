@@ -3768,6 +3768,9 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
                           instances=int(len(np.unique(instances[alarm&pos&(instances!=0)]))),
                           boundary_alarms=int((alarm&~pos&masks['boundary']).sum()),
                           cohorts={n:int((alarm&pos&m).sum()) for n,m in masks.items() if n!='boundary'})
+            if 'projection_clipped' in masks:
+                counts['projection_alarms']={m:int((alarm&~pos&masks[m]).sum())
+                    for m in ('projection_clipped','projection_occluded')}
             for base in comparators:
                 ref = scores[base]
                 other = ref>cutoffs[base][denominator]
@@ -6509,6 +6512,11 @@ def confirm_interface(fitted,destination):
         for host,network in hosts.items():
             a,logits=network(xyzi)
             cls=logits.argmax(1)
+            if host=='squeeze' and role=='dev':
+                height=np.rad2deg(np.arcsin(xyzi[:,2]/np.linalg.norm(xyzi[:,:3],axis=1)))
+                pixel_id=network.scan.proj_idx[network.scan.proj_y,network.scan.proj_x]
+                raw['interface_masks']=dict(projection_clipped=(height>3)|(height< -25),
+                    projection_occluded=pixel_id!=np.arange(len(a)))
             near=spatial_support(xyzi,cls.cpu().numpy())
             perm=paired_context_permutation(torch.zeros_like(cls),cls,bands)
             for name,core in cores.items():
