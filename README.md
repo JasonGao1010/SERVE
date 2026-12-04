@@ -137,3 +137,23 @@ done
 python train.py interface-confirm "$runs/my-fits" "$runs/my-confirm"
 python train.py interface-cost "$runs/my-fits" "$runs/my-confirm/cost.json"
 ```
+
+## Public frozen-host A/T/G campaign
+
+The autonomous campaign uses the public nuScenes LitePT-S backbone and its released 16-class head. The normal STU labels used to learn the enhancement have a separate vocabulary. See the [host and learning report](docs/public-host.md) and [research contract](program.md). Set `LITEPT_PUBLIC_WEIGHTS` to the downloaded `model_best.pth` when it is outside the recorded Hugging Face snapshot cache. The reader verifies its release digest.
+
+With the Python environment and `STU_ROOT` set as above, the following commands reproduce the complete angular baseline on fresh output paths. All fitting, native controls, calibration and evaluation of the public model operate independently of archived SERVE weights and scores.
+
+```bash
+inputs=assets/runs/public-inputs
+runs=assets/runs/public-replay
+python train.py public-cache "$inputs"
+for mode in joint appearance geometry unguided metadata; do
+    python train.py forward-fit "$inputs" "$runs/$mode-206" "public-$mode" --compact 0
+done
+python train.py forward-fit "$inputs" "$runs/compact-206" public-joint --compact 1
+python train.py forward-evaluate "$runs/first" "$runs"/{joint-206,appearance-206,geometry-206,unguided-206,metadata-206,compact-206}
+python train.py predict "$STU_ROOT/train/206/velodyne/000000.bin" "$runs/frame.scores" --forward-core "$runs/joint-206" --native-output "$runs/frame.npz" --beam-count 128
+```
+
+The single-scan score file follows original slot order. The optional NPZ contains observed slot IDs, point scores, untouched native logits and native semantic IDs. Omit `--beam-count` when unknown. The public frozen host also accepts XYZ without remission through its Python interface.
