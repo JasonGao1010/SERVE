@@ -7216,6 +7216,14 @@ class StrongTemplates(nn.Module):
         energy = (ea*appearance+eg*geometry)/(int(appearance)+int(geometry))
         return energy.reshape(len(a),self.classes,self.components).amin(-1),ea,eg,da,dg
 
+    def winning_modes(self,a,g):
+        _,ea,eg,_,_ = self.energies(a,g)
+        if self.mode=='strong-appearance':
+            return ea.argmin(1)
+        if self.mode=='strong-geometry':
+            return eg.argmin(1)
+        return (ea+eg).argmin(1)
+
     def forward(self,a,g,disrupt=False):
         return self.energies(a,g,disrupt)[0]
 
@@ -7257,7 +7265,7 @@ class RelationalTemplates(StrongTemplates):
         values,ids = distances.min(1)
         return (values-self.tail_location[ids])/self.tail_scale[ids]
 
-    def energies(self,a,g,disrupt=False,details=False,embeddings=False):
+    def energies(self,a,g,disrupt=False,details=False,embeddings=False,mode_indices=False):
         va,vg,ctx,outer = self.observations(a,g)
         za,zg = (va-self.mean_a)@self.zca_a,(vg-self.mean_g)@self.zca_g
         da,dg = self.distance(za,self.keys_a),self.distance(zg,self.keys_g)
@@ -7291,6 +7299,11 @@ class RelationalTemplates(StrongTemplates):
             def marginal(energy,prior):
                 return -(prior-16*energy).reshape(len(a),self.classes,self.components).logsumexp(-1)/16
             result = marginal(cost,log_prior)
+            if mode_indices:
+                # The winning class integrates modes. Report its most supported posterior mode.
+                posterior = (log_prior-16*cost).reshape(len(a),self.classes,self.components)
+                winner = result.argmin(1)
+                return self.components*winner+posterior[torch.arange(len(a),device=a.device),winner].argmax(1)
             if details:
                 extra['uniform-prior'] = marginal(cost,-math.log(keys.shape[0])).amin(1)
                 extra['shifted-prior'] = marginal(cost,log_prior.roll(self.components,1)).amin(1)
@@ -7299,6 +7312,12 @@ class RelationalTemplates(StrongTemplates):
             result = cost.reshape(len(a),self.classes,self.components).amin(-1)
         outputs = (result,ea,eg,da,dg)
         return (*outputs,extra) if details else outputs
+
+    def winning_modes(self,a,g):
+        if self.mode=='strong-relation-prior':
+            return self.energies(a,g,mode_indices=True)
+        return super().winning_modes(a,g)
+
 
 class LatentSupport(RelationalTemplates):
     """Absolute semantic support in learned coordinates with a physical identity prior."""
@@ -7834,6 +7853,16 @@ def probe_forward(cache, paths, destination, context=None):
                          accuracy=float(hit.float().mean()),assigned_templates=int(d.argmin(1).unique().numel()),
                          effective_rank=float(torch.special.entr(prob).sum().exp()),
                          absolute_quantiles=d.amin(1).quantile(torch.tensor([.5,.9,.99])).tolist())
+            if strong:
+                mode_ids = torch.cat([model.winning_modes(a[ix],physical[ix]) for ix in torch.where(valid)[0].split(256)])
+                if not torch.equal(mode_ids//model.components,d.argmin(1)):
+                    raise ValueError('Winning component does not explain the selected class')
+                counts = torch.bincount(mode_ids,minlength=len(cls)*model.components).reshape(len(cls),model.components)
+                fraction = counts/counts.sum(1,keepdim=True).clamp_min(1)
+                stats['component_assignments'] = counts.tolist()
+                stats['occupied_components'] = int((counts>0).sum())
+                stats['effective_modes_by_assigned_class'] = torch.where(counts.sum(1)>0,
+                    torch.special.entr(fraction).sum(1).exp(),0.).tolist()
         # Gradient through each input on the same real probes, normalized per query.
         ix = torch.where(valid)[0][:128]
         x = a[ix].clone().requires_grad_()
