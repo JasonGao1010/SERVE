@@ -5200,8 +5200,21 @@ class JointVerifier(nn.Module):
 def restore_reference(path):
     cfg=torch.load(path/'core.pt',map_location='cuda',weights_only=True)
     state,mode=cfg['state'],cfg['mode']
-    architecture=ContextualBank if mode.startswith('bank') else ReferenceVerifier
-    core=architecture(state['bank'],state['mean'],state['scale'],cfg['width'],mode).cuda()
+    if mode in ('cross','independent'):
+        core=CrossModalVerifier(state['appearance'],state['geometry'],state['bandwidth'],state['context_mean'],
+                                state['context_scale'],cfg['width'],mode).cuda()
+    elif mode in ('staged','joint'):
+        import json
+        parent=path.parent/cfg['parent']
+        info=json.loads((path/'fit.json').read_text())
+        if p.digest(parent/'core.pt')!=info['parent_checkpoint']:
+            raise ValueError('Joint verifier parent changed')
+        verifier,_=restore_reference(parent)
+        readout,_,_,scales=load_evidence_core(p.ROOT/'assets/runs/r1-marginal-hinge/core.pt')
+        core=JointVerifier(verifier,readout,*scales[2]).cuda()
+    else:
+        architecture=ContextualBank if mode.startswith('bank') else ReferenceVerifier
+        core=architecture(state['bank'],state['mean'],state['scale'],cfg['width'],mode).cuda()
     core.load_state_dict(state)
     return core,cfg
 
@@ -5280,23 +5293,9 @@ def evaluate_references(anchor,normal,cache,destination,paths):
     torch.backends.cuda.matmul.allow_tf32=False
     cores, fits = {},{}
     for path in paths:
-        info = json.loads((path/'fit.json').read_text())
-        if info['mode'] in ('cross','independent'):
-            cfg=torch.load(path/'core.pt',map_location='cuda',weights_only=True)
-            state=cfg['state']
-            core=CrossModalVerifier(state['appearance'],state['geometry'],state['bandwidth'],state['context_mean'],
-                                    state['context_scale'],cfg['width'],cfg['mode']).cuda()
-            core.load_state_dict(state)
-        elif info['mode'] in ('staged','joint'):
-            parent=path.parent/info['parent']
-            if p.digest(parent/'core.pt')!=info['parent_checkpoint']:
-                raise ValueError('Joint verifier parent changed')
-            verifier,cfg=restore_reference(parent)
-            readout,_,_,scales=load_evidence_core(p.ROOT/'assets/runs/r1-marginal-hinge/core.pt')
-            core=JointVerifier(verifier,readout,*scales[2]).cuda()
-            core.load_state_dict(torch.load(path/'core.pt',map_location='cuda',weights_only=True)['state'])
-        else:
-            core,cfg=restore_reference(path)
+        core,_=restore_reference(path)
+        if isinstance(core,JointVerifier):
+            scales=evidence_scales()
         name = path.name.removeprefix('r2-')
         if name in cores:
             raise ValueError('Duplicate candidate name')
@@ -5398,7 +5397,7 @@ def evaluate_references(anchor,normal,cache,destination,paths):
 
 
 class ReferenceModel(AdditiveModel):
-    """Shape-free scoring with an R2 verifier and no parallel C or L evaluation."""
+    """Shape-free scoring with the selected R2 verifier replacing its archived operation."""
     def joint_excess(self,values,sample,encoded):
         rows=np.arange(len(values))
         context=neighbor_design(sample,encoded,rows).astype(np.float32)
@@ -5421,6 +5420,14 @@ class ReferenceModel(AdditiveModel):
         x=torch.as_tensor(reference_inputs(dict(context=context,physical=neighborhood,ranges=ranges.cpu().numpy(),
                                                 distances=distances)),device=values.device)
         center=torch.cat([F.normalize(encoded[k],dim=1) for k in ('appearance','geometry')],dim=1)
+        if isinstance(self.core,CrossModalVerifier):
+            pred=torch.cat([self.core.energy(a[:,:-4],b).mean(1) for a,b in zip(x.split(4096),center.split(4096))])
+            knots,levels=self.normal_map
+            e=torch.from_numpy(levels[(knots.searchsorted(pred.cpu().numpy(),side='right')-1).clip(min=0)]).to(values.device)
+            semantic=torch.as_tensor(context,device=values.device)
+            surprise=torch.cat([self.conditional.surprise(c,r,j) for c,r,j in
+                                zip(semantic.split(8192),ranges.split(8192),ids.split(8192))])
+            return SERVE.joint_excess(self,values,sample,encoded)+(e.double()+normal_excess(surprise,self.conditional.quantiles))
         error=self.neighbor_residual(context,center)
         if isinstance(self.core,JointVerifier):
             d=(values[:,3]-self.score_quantiles[3,3])/(self.score_quantiles[3,2]-self.score_quantiles[3,0])
@@ -5445,24 +5452,17 @@ def load_reference_model(path,scales,checkpoint):
     if p.digest(checkpoint)!=p.paper_config()['model_sha256']:
         raise ValueError('Reference learner expects the retained frozen host')
     model.include_shape=False
-    del model.fine_support, model.conditional
-    info=json.loads((path/'fit.json').read_text())
-    if info['mode'] in ('staged','joint'):
-        parent=path.parent/info['parent']
-        if p.digest(parent/'core.pt')!=info['parent_checkpoint']:
-            raise ValueError('Joint verifier parent changed')
-        verifier,_=restore_reference(parent)
-        readout,_,_,calibration=load_evidence_core(p.ROOT/'assets/runs/r1-marginal-hinge/core.pt')
-        model.core=JointVerifier(verifier,readout,*calibration[2]).cuda()
-        model.core.load_state_dict(torch.load(path/'core.pt',map_location='cuda',weights_only=True)['state'])
-    else:
+    del model.fine_support
+    model.core,_=restore_reference(path)
+    if not isinstance(model.core,CrossModalVerifier):
+        del model.conditional
+    if not isinstance(model.core,JointVerifier):
         name=path.name.removeprefix('r2-')
         if scales is None:
             raise ValueError('This verifier requires --reference-scales from its matched normal calibration')
         report=json.loads((scales.parent/'result.json').read_text())
         if report['fits'][name]['checkpoint']!=p.digest(path/'core.pt'):
             raise ValueError('Normal scale map belongs to another verifier')
-        model.core,_=restore_reference(path)
         with np.load(scales) as archive:
             model.normal_map=archive[name]
     return model.eval()
