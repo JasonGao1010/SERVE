@@ -3718,7 +3718,7 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
     weights = np.random.default_rng(206).multinomial(len(slices),np.full(len(slices),1/len(slices)),size=1000)
     boot = {}
     stats = {}
-    comparators = [k for k in ('original','additive','ec','hard','soft','paired','separate','learned','unguided') if k in scores]
+    comparators = [k for k in ('original','additive','ec','hard','soft','paired','separate','learned','unguided','genuine','donor','no_c') if k in scores]
     cutoffs = {k:{n:fpr_cutoff(scores[k],labels,n) for n in (10000,1000,100)} for k in scores}
     for k,x in scores.items():
         calc = p.PointOODMetricsCalculator()
@@ -3942,22 +3942,11 @@ def load_scoring_model(checkpoint, verification):
     return model
 
 
-@torch.no_grad()
-def assignment_observations(model, raw, rows, shard, spacing, check):
-    sample = p.to_device(p.voxelize(raw['xyzi']), 'cuda')
-    encoded = model.encode(sample)
-    idx = torch.as_tensor(rows, device='cuda')
-    joint = model.joint_features(encoded['appearance'][idx], encoded['geometry'][idx])
-    memory = model.joint_memory
+def assignment_membership(memory,joint,spacing):
     query = ((joint.double()-memory.center)/memory.scale) @ memory.transform
-    context = torch.as_tensor(neighbor_design(sample, encoded, rows), device='cuda', dtype=torch.float32)
-    ranges = torch.linalg.vector_norm(sample['xyzi'][idx,:3], dim=1)
-    classes = encoded['semantic_full'][idx].argmin(1)
-    if 'semantic' in shard and not np.array_equal(classes.cpu().numpy(), shard['semantic']):
-        raise ValueError('Host predictions changed')
-    weights = torch.empty((len(rows), memory.capacity), device='cuda', dtype=torch.float64)
-    ids = torch.empty((len(rows), 4), device='cuda', dtype=torch.long)
-    for start in range(0, len(rows), 4096):
+    weights = torch.empty((len(query), memory.capacity), device='cuda', dtype=torch.float64)
+    ids = torch.empty((len(query), 4), device='cuda', dtype=torch.long)
+    for start in range(0, len(query), 4096):
         sl = slice(start,start+4096)
         # FP64 squared Euclidean distances in the frozen whitened coordinates.
         distance = torch.cdist(query[sl], memory.bank).square()
@@ -3965,7 +3954,24 @@ def assignment_observations(model, raw, rows, shard, spacing, check):
         ids[sl] = order
         membership = (1-(distance-nearest[:,:1])/spacing).clamp_min_(0)
         weights[sl] = membership/membership.sum(1,keepdim=True)
+    return ids,weights
+
+
+@torch.no_grad()
+def assignment_observations(model, raw, rows, shard, spacing, check):
+    sample = p.to_device(p.voxelize(raw['xyzi']), 'cuda')
+    encoded = model.encode(sample)
+    idx = torch.as_tensor(rows, device='cuda')
+    joint = model.joint_features(encoded['appearance'][idx], encoded['geometry'][idx])
+    memory = model.joint_memory
+    context = torch.as_tensor(neighbor_design(sample, encoded, rows), device='cuda', dtype=torch.float32)
+    ranges = torch.linalg.vector_norm(sample['xyzi'][idx,:3], dim=1)
+    classes = encoded['semantic_full'][idx].argmin(1)
+    if 'semantic' in shard and not np.array_equal(classes.cpu().numpy(), shard['semantic']):
+        raise ValueError('Host predictions changed')
+    ids,weights = assignment_membership(memory,joint,spacing)
     if check:
+        query = ((joint[:4096].double()-memory.center)/memory.scale) @ memory.transform
         direct, expected = memory(joint[:4096],references=True)
         if not torch.equal(ids[:4096],expected) or not torch.allclose(
                 (query[:4096]-memory.bank[expected[:,0]]).norm(dim=1),direct,rtol=1e-12,atol=1e-12):
@@ -4228,7 +4234,69 @@ def prototype_campaign(anchor,normal,destination,centers=None):
     compare_template_evidence(anchor,normal,destination,cal,measure,'D',meta,start)
 
 
-def compare_template_evidence(anchor,normal,destination,cal,measure,component,meta,start):
+@torch.inference_mode()
+def guidance_campaign(anchor,normal,destination):
+    """Break only the local context-to-reference relationship in the retained C."""
+    import time
+    start = time.perf_counter()
+    _,cal = p.stu_normal_split()
+    dev = p.Scans(p.screen_population())
+    model = load_scoring_model(p.ROOT/'model.pt','ec')
+    source,checkpoint = p.producer_source(),p.digest(p.ROOT/'model.pt')
+    memory = model.joint_memory
+    spacing = torch.cdist(memory.bank,memory.bank).square().fill_diagonal_(float('inf')).amin(1).quantile(.5)
+    destination.mkdir(parents=True,exist_ok=False)
+    p.disk_check(500_000_000,destination)
+    meta = dict(seed=SEED,manifest=p.screen_population()['sha256'],retrieval=[],moved={})
+    def measure(role,i,raw,sh):
+        data = dev if role=='dev' else cal
+        rows = assignment_rows(role,i,data.records[i],raw,sh,checkpoint,source)
+        sample = p.to_device(p.voxelize(raw['xyzi']),'cuda')
+        encoded = model.encode(sample)
+        c = torch.as_tensor(neighbor_design(sample,encoded,rows),device='cuda',dtype=torch.float32)
+        r = torch.linalg.vector_norm(sample['xyzi'][:,:3],dim=1)
+        cls = encoded['semantic_full'].argmin(1)
+        if role=='dev':
+            if not np.array_equal(cls.cpu().numpy(),sh['semantic']):
+                raise ValueError('Changed semantic identity')
+            ids = torch.as_tensor(sh['reference_ids'],device='cuda')
+        else:
+            joint = model.joint_features(encoded['appearance'],encoded['geometry'])
+            def original():
+                return torch.cat([memory(x,references=True)[1] for x in joint.split(8192)])
+            ids = original()
+            if i in CAL_FRAMES[[0,len(CAL_FRAMES)//2,-1]]:
+                # Both timed paths start at the same frozen joint descriptors.
+                for repeat in range(3):
+                    for name in (('soft','hard') if repeat%2 else ('hard','soft')):
+                        torch.cuda.synchronize()
+                        before = time.perf_counter()
+                        if name=='hard':
+                            result = original()
+                        else:
+                            result,weight = assignment_membership(memory,joint,spacing)
+                            del weight
+                        torch.cuda.synchronize()
+                        elapsed = time.perf_counter()-before
+                        if not torch.equal(result,ids):
+                            raise ValueError('Hard identity parity in timing probe failed')
+                        if repeat:
+                            meta['retrieval'].append(dict(frame=int(i),points=len(joint),path=name,seconds=elapsed))
+        perm = paired_context_permutation(torch.zeros_like(cls),cls,ConditionalReferences.range_band(r))
+        moved = meta['moved'].setdefault(role,[0,0])
+        moved[0] += int((perm!=torch.arange(len(perm),device=perm.device)).sum())
+        moved[1] += len(perm)
+        def surprise(ctx):
+            return torch.cat([model.conditional.surprise(a,b,j) for a,b,j in
+                              zip(ctx.split(8192),r.split(8192),ids.split(8192))]).cpu().numpy()
+        genuine = surprise(c)
+        if not np.allclose(genuine,sh['reference_surprise'],atol=1e-6,rtol=1e-6):
+            raise ValueError('Changed retained conditional score before intervention')
+        return dict(genuine=genuine,donor=surprise(c[perm]))
+    compare_template_evidence(anchor,normal,destination,cal,measure,'C',meta,start,model.conditional.quantiles.cpu())
+
+
+def compare_template_evidence(anchor,normal,destination,cal,measure,component,meta,start,native_quantiles=None):
     import time
     before = time.perf_counter()
     tables = {}
@@ -4250,8 +4318,15 @@ def compare_template_evidence(anchor,normal,destination,cal,measure,component,me
             with np.load(path) as saved:
                 parts = dict(saved)
             path.unlink()
-        return {k:tables['parent'][np.maximum(0,tables[k].searchsorted(v,side='right')-1)] for k,v in parts.items()}
-    confirm_ec(anchor,normal,destination,contributions,meta,start,component,tuple(k for k in tables if k!='parent'))
+        mapped = {k:tables['parent'][np.maximum(0,tables[k].searchsorted(v,side='right')-1)] for k,v in parts.items()}
+        if native_quantiles is not None:
+            mapped['native_donor'] = normal_excess(torch.from_numpy(parts['donor']),native_quantiles).numpy()
+            mapped['no_c'] = np.zeros_like(mapped['native_donor'])
+        return mapped
+    names = tuple(k for k in tables if k!='parent')
+    if native_quantiles is not None:
+        names += ('native_donor','no_c')
+    confirm_ec(anchor,normal,destination,contributions,meta,start,component,names)
 
 
 @torch.inference_mode()
@@ -4406,6 +4481,9 @@ if __name__ == "__main__":
     confirm = tasks.add_parser("confirm-ec")
     for name in ("anchor","normal","destination"):
         confirm.add_argument(name,type=Path)
+    guidance = tasks.add_parser("guidance")
+    for name in ("anchor","normal","destination"):
+        guidance.add_argument(name,type=Path)
     prototype = tasks.add_parser("prototype")
     for name in ("anchor","normal","destination"):
         prototype.add_argument(name,type=Path)
@@ -4431,6 +4509,8 @@ if __name__ == "__main__":
             anchor_diagnostics(args.directory)
         elif args.task == "verify-diagnostics":
             verifier_diagnostics(args.anchor,args.fitted,args.destination)
+        elif args.task == "guidance":
+            guidance_campaign(args.anchor,args.normal,args.destination)
         elif args.task == "prototype":
             prototype_campaign(args.anchor,args.normal,args.destination,args.centers)
         elif args.task == "assignment":
