@@ -6996,8 +6996,9 @@ def make_forward(inputs,classes,mode):
 
 
 def fit_forward(cache, destination, mode, seed, steps, compact, classification, context=None):
-    import time, json
+    import time, json, subprocess, resource
     start = time.perf_counter()
+    revision = subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
     p.seed_all(seed)
     torch.set_num_threads(p.THREADS)
     groups = [[], []]
@@ -7040,6 +7041,8 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
         positive = distances.gather(1,target[:,None]).mean()
         return F.cross_entropy(-16*distances,target), positive, (distances.argmin(1)==target).float().mean()
     history = []
+    torch.cuda.synchronize()
+    prepared = time.perf_counter()
     generator = torch.Generator(device='cuda').manual_seed(seed)
     for step in range(steps+1):
         if step in (0, steps//4, steps//2, steps):
@@ -7057,9 +7060,11 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
         loss.backward()
         opt.step()
     destination.mkdir(parents=True, exist_ok=False)
-    torch.save(dict(state=model.state_dict(),classes=classes.cpu(),inputs=a.shape[1],mode=mode),destination/'core.pt')
+    torch.save(dict(state=model.state_dict(),classes=classes.cpu(),inputs=a.shape[1],mode=mode,host=host_id),destination/'core.pt')
     meta = dict(seed=seed,steps=steps,batch=512,compact=compact,classification=classification,seconds=time.perf_counter()-start,
                 fit_labeled=len(fit_ids),probe_n=len(probe_ids),classes=classes.tolist(),history=history,
+                revision=revision,host=host_id,prepare_seconds=prepared-start,passes=steps*512/len(fit_ids),
+                rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                 parameters=sum(v.numel() for v in model.parameters()),cuda_bytes=torch.cuda.max_memory_allocated())
     (destination/'fit.json').write_text(json.dumps(meta,indent=2)+'\n')
     print(meta,flush=True)
@@ -7350,6 +7355,7 @@ if __name__ == "__main__":
     run.add_argument("fits",nargs="+",type=Path)
     readout.add_argument("--interface-core",type=Path)
     readout.add_argument("--forward-core",type=Path)
+    score.add_argument("--beam-count",type=int,help="Acquisition metadata for a public-host scan, when available")
     score.add_argument("--native-output",type=Path,help="Also save public host logits and semantics at original observed slots")
     paired=tasks.add_parser("interface-confirm")
     paired.add_argument("fitted",type=Path)
@@ -7445,7 +7451,9 @@ if __name__ == "__main__":
                         model = restore_forward(args.forward_core)
                         if model.mode.startswith('public-'):
                             raw = dict(xyzi=points[observed],slots=np.flatnonzero(observed))
-                            pred = public_prediction(model,public_observe(p.PublicLitePT(),raw))
+                            sensor = p.SensorSpec(beam_count=args.beam_count)
+                            host_inputs = p.PublicLitePT()(raw['xyzi'][:,:3],raw['slots'],raw['xyzi'][:,3],sensor)
+                            pred = public_prediction(model,host_inputs)
                             scores[observed] = pred['score']
                             if args.native_output:
                                 publish_shard(args.native_output,dict(**pred,slot_count=len(observed)))
