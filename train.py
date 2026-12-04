@@ -3802,6 +3802,17 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
         if meta.get('mode')=='reference':
             meta['paired_strict_contrasts']={k+'-'+b:np.quantile((recall[k]-recall[b])[1:],[.025,.5,.975]).tolist()
                                              for k in meta['fits'] for b in recall if k!=b}
+    if meta.get('donor_pairs'):
+        differences={}
+        for left,right in meta['donor_pairs']:
+            for kind in ('donor','template_donor'):
+                a,b=f'{left}_{kind}',f'{right}_{kind}'
+                entry={}
+                for metric,samples in [('ap',boot),('strict_recall',recall)]:
+                    delta=(samples[left]-samples[a])-(samples[right]-samples[b])
+                    entry[metric]=dict(observed=float(delta[0]),interval=np.quantile(delta[1:],[.025,.975]).tolist())
+                differences[f'{left}-{right}-{kind}']=entry
+        meta['relationship_differences']=differences
     intervals={k+'-'+b:np.quantile((boot[k]-boot[b])[1:],[.025,.5,.975]).tolist()
                for k in boot for b in (*comparators,'guided','untied') if k!=b and b in boot}
     p.write_json(destination/'result.json',dict(**meta,statistics=stats,paired_ap=intervals,
@@ -5512,11 +5523,11 @@ def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed,lr
 
 
 @torch.inference_mode()
-def evaluate_references(anchor,normal,cache,destination,paths):
+def evaluate_references(anchor,normal,cache,destination,paths,donor_pairs=()):
     import json,subprocess,time
     start = time.perf_counter()
     destination.mkdir(parents=True,exist_ok=False)
-    p.disk_check(600_000_000,destination)
+    p.disk_check(600_000_000+(120_000_000*len(paths) if donor_pairs else 0),destination)
     torch.set_num_threads(p.THREADS)
     torch.backends.cuda.matmul.allow_tf32=False
     cores, fits = {},{}
@@ -5535,6 +5546,13 @@ def evaluate_references(anchor,normal,cache,destination,paths):
     if any(isinstance(c,CrossModalVerifier)!=cross for c in cores.values()):
         raise ValueError('Compare cross-modal E replacements in a separate group')
     intervention_name='cross_donor' if cross else 'template_donor'
+    if donor_pairs and (not all(isinstance(c,JointVerifier) for c in cores.values())
+                        or any(n not in cores for pair in donor_pairs for n in pair)):
+        raise ValueError('Paired donors require named joint cores from the evaluation list')
+    def label_for(name,kind):
+        return f'{name}_{kind}' if donor_pairs else kind
+    recipients=list(cores) if donor_pairs else ([main] if joint_primary else [])
+    donor_owner={label_for(n,kind):n for n in recipients for kind in ('donor','template_donor')}
     control_paths=[('r1','r1-marginal-hinge')]
     if isinstance(getattr(cores[main],'verifier',None),TemplateVerifier):
         control_paths.append(('r1-repeat','r1-marginal-repeat'))
@@ -5568,9 +5586,9 @@ def evaluate_references(anchor,normal,cache,destination,paths):
                 e=torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
                 raw_c=torch.cat([core.verifier(a,b) for a,b in zip(x.split(4096),j.split(4096))])
                 outputs[name]=torch.cat([core.integrate(a,b) for a,b in zip(raw_c.split(4096),e.split(4096))]).cpu().numpy()
-                if name==main:
+                if name in recipients:
                     if role=='calibration':
-                        outputs['recipient']=raw_c.cpu().numpy()
+                        outputs[label_for(name,'recipient')]=raw_c.cpu().numpy()
                     for label in ('donor','template_donor'):
                         values=[]
                         for ix in torch.arange(len(x),device='cuda').split(4096):
@@ -5580,7 +5598,7 @@ def evaluate_references(anchor,normal,cache,destination,paths):
                             elif label=='template_donor':
                                 b=j[perm[ix]]
                             values.append(core.verifier(a,b))
-                        outputs[label]=torch.cat(values).cpu().numpy()
+                        outputs[label_for(name,label)]=torch.cat(values).cpu().numpy()
                 continue
             outputs[name] = torch.cat([core(a,b) for a,b in zip(x.split(4096),j.split(4096))]).cpu().numpy()
             if name==main:
@@ -5608,17 +5626,19 @@ def evaluate_references(anchor,normal,cache,destination,paths):
     parent=tables.pop('parent')
     positions=np.r_[0,np.flatnonzero(np.diff(parent))+1]
     maps={}
-    recipient=tables.pop('recipient',None)
+    recipient_tables={n:tables.pop(label_for(n,'recipient')) for n in recipients}
     for name,values in tables.items():
-        if joint_primary and name in ('donor','template_donor'):
+        if name in donor_owner:
+            recipient=recipient_tables[donor_owner[name]]
             changed=np.r_[0,np.flatnonzero(np.diff(recipient))+1]
             maps[name]=(values[changed],recipient[changed])
             continue
         knots=values[positions]
         # searchsorted(right) must include the last tied knot at inference.
         maps[name]=(knots,parent[positions])
-    del tables,parent
+    del tables,parent,recipient_tables
     np.savez(destination/'scales.npz',**{name:np.stack(v) for name,v in maps.items()})
+    recipient_labels={label_for(n,'recipient') for n in recipients}
     def contributions(role,i,raw,sh):
         if role=='calibration':
             path=destination/f'cal-{i}.npz'
@@ -5630,16 +5650,16 @@ def evaluate_references(anchor,normal,cache,destination,paths):
         base=sh['E'].astype(np.float64)
         local={}
         for name,raw_score in outputs.items():
-            if joint_primary and name=='recipient':
+            if name in recipient_labels:
                 continue
-            if joint_primary and name in ('donor','template_donor'):
+            if name in donor_owner:
                 # Normal-rank match raw C before the nonlinear readout, leaving
                 # the recipient's D, E and their readout branches untouched.
                 table,levels=maps[name]
                 v=levels[(table.searchsorted(raw_score,side='right')-1).clip(min=0)]
                 e=torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
                 z=torch.as_tensor(v,device='cuda')
-                local[name]=torch.cat([cores[main].integrate(a,b) for a,b in zip(z.split(4096),e.split(4096))]).cpu().numpy().astype(np.float64)
+                local[name]=torch.cat([cores[donor_owner[name]].integrate(a,b) for a,b in zip(z.split(4096),e.split(4096))]).cpu().numpy().astype(np.float64)
                 continue
             if isinstance(cores.get(name),JointVerifier):
                 local[name]=raw_score.astype(np.float64)
@@ -5650,10 +5670,11 @@ def evaluate_references(anchor,normal,cache,destination,paths):
         for name,core in controls.items():
             local[name]=neural_local(sh,core)['learned']
         return local
-    names=(*cores,'donor',intervention_name,*controls)
+    donor_names=tuple(donor_owner) if joint_primary else ('donor',intervention_name)
+    names=(*cores,*donor_names,*controls)
     meta=dict(mode='reference',fits=fits,main=main,calibration_fit_seconds=time.perf_counter()-start,
               launch_revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
-              strict_comparators=list(names),primary=main)
+              strict_comparators=list(names),primary=main,donor_pairs=donor_pairs)
     confirm_ec(anchor,normal,destination,contributions,meta,start,'local',names)
 
 
@@ -5920,6 +5941,8 @@ if __name__ == "__main__":
     for name in ("anchor","normal","cache","destination"):
         evaluation.add_argument(name,type=Path)
     evaluation.add_argument("fits",type=Path,nargs="+")
+    evaluation.add_argument("--donor-pair",nargs=2,action="append",default=[],
+                            help="Compare the genuine-minus-donor effects of two named joint fits")
     check = tasks.add_parser("template-check")
     for name in ("anchor","normal","cache","destination"):
         check.add_argument(name,type=Path)
@@ -5978,7 +6001,7 @@ if __name__ == "__main__":
         elif args.task == "template-check":
             check_template_models(args.anchor,args.normal,args.cache,args.destination,args.fits)
         elif args.task == "reference-evaluate":
-            evaluate_references(args.anchor,args.normal,args.cache,args.destination,args.fits)
+            evaluate_references(args.anchor,args.normal,args.cache,args.destination,args.fits,args.donor_pair)
         elif args.task == "reference-fit":
             fit_reference(args.normal,args.cache,args.destination,args.mode,args.steps,args.width,args.batch,args.seed)
         elif args.task == "reference-cache":
