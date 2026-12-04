@@ -24,7 +24,14 @@ To refit the conditional-reference and local-shape heads from the supplied inter
 
 ## Phase II on AR
 
-R1 is the active campaign. It develops an expressive, rule-inclusive neural readout on frozen SERVE evidence with normal-only learning. The completed Stages 0–3 constitute Phase I. Their controls and reproduction commands follow. The R1–R6 roadmap and authorization boundary are in [program.md](program.md).
+R1 completed the first Phase II campaign. It trained expressive, rule-inclusive readouts on frozen SERVE evidence with normal-only supervision. The retained marginal-threshold core recovered 51–65 additional unknown returns at 1,889 false alarms in two fits on Dev-192. R2 awaits authorization. The completed Stages 0–3 constitute Phase I. Their controls and reproduction commands follow. The R1–R6 roadmap and authorization boundary are in [program.md](program.md).
+
+The [R1 learning report](docs/learning.md) documents the normal holdout, nonlinear objectives, matched controls, strict alarm budgets and costs. The following commands fit the retained marginal-threshold learner in a fresh directory and use the learned readout on a single XYZI scan. Activate the environment and set STU_ROOT first.
+
+```bash
+python train.py r1 assets/runs/anchor-192 assets/runs/normal-192 assets/runs/my-core --mode marginal-hinge --steps 16384
+python train.py predict SCAN OUTPUT --core assets/runs/my-core/core.pt
+```
 
 Read [program.md](program.md) for the research question, populations and decision rules, [the readiness report](docs/readiness.md) for asset provenance and measured limits, and [results.tsv](results.tsv) for the experiment ledger. The [Stage 1 report](docs/campaign.md) records the additive parent. The [Stage 2 report](docs/verification.md) describes the unified verifier and its matched controls. The [Stage 3 report](docs/templates.md) compares template assignment, learned centers and complementary support on the same returns. The original 1,960-frame validation command includes the 1,768 reserved frames. Its explicit archive mode requires separate authorization.
 
