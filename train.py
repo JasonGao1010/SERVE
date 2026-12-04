@@ -6961,7 +6961,8 @@ if __name__ == "__main__":
     run=tasks.add_parser("interface-evaluate")
     run.add_argument("destination",type=Path)
     run.add_argument("fits",nargs="+",type=Path)
-    score.add_argument("--interface-core",type=Path)
+    readout.add_argument("--interface-core",type=Path)
+    readout.add_argument("--forward-core",type=Path)
     paired=tasks.add_parser("interface-confirm")
     paired.add_argument("fitted",type=Path)
     paired.add_argument("destination",type=Path)
@@ -7035,8 +7036,18 @@ if __name__ == "__main__":
         elif args.task == "development-support":
             development_support(args.directory)
         elif args.task == "predict":
-            if args.interface_core:
-                scores=predict_interface(args.interface_core,args.scan)
+            if args.forward_core or args.interface_core:
+                if args.forward_core:
+                    points = np.fromfile(args.scan,dtype='<f4').reshape(-1,4)
+                    observed = (points[:,:3]!=0).any(1)
+                    scores = np.zeros(len(points),np.float32)
+                    if observed.any():
+                        rows = np.arange(observed.sum())
+                        inputs = forward_inputs(interface_host('lite'),points[observed],rows)
+                        a,g = (torch.from_numpy(v).cuda() for v in inputs)
+                        scores[observed] = forward_score(restore_forward(args.forward_core),a,g).amin(1).cpu().numpy()
+                else:
+                    scores=predict_interface(args.interface_core,args.scan)
                 with args.output.open("xb") as handle:
                     scores.tofile(handle)
                 raise SystemExit(0)
