@@ -3744,6 +3744,8 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
     boot = {}
     stats = {}
     comparators = [k for k in ('original','additive','ec','distilled','point_parent','hard','soft','paired','separate','learned','unguided','genuine','donor','no_c') if k in scores]
+    if meta.get('mode')=='reference':
+        comparators=list(dict.fromkeys([*comparators,meta['primary'],'r1',*meta['fits']]))
     cutoffs = {k:{n:fpr_cutoff(scores[k],labels,n) for n in (10000,1000,100)} for k in scores}
     for k,x in scores.items():
         calc = p.PointOODMetricsCalculator()
@@ -3775,10 +3777,10 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
             transfer_cutoffs=[np.quantile(b,.99,method='higher') for b in blocks]
             stats[k]['calibration']=dict(points=sum(map(len,blocks)),opposite_fpr=[
                 float((blocks[1-j]>v).mean()) for j,v in enumerate(transfer_cutoffs)])
-    if meta.get('mode') in SPATIAL_MODES:
+    if meta.get('mode') in (*SPATIAL_MODES,'reference'):
         draws=np.vstack([np.ones(len(slices),dtype=int),weights])
         recall={}
-        for name in ('additive','learned',*meta.get('strict_comparators',())):
+        for name in dict.fromkeys(('additive',meta.get('primary','learned'),*meta.get('strict_comparators',()))):
             value=scores[name]
             recall[name]=resampled_strict_recall(value,labels,slices,draws)
             if abs(recall[name][0]-stats[name]['ceilings']['10000']['recall_pct'])>1e-9:
@@ -5047,6 +5049,95 @@ def fit_reference(normal,cache,destination,mode,steps,width,batch,seed):
         peak_device_bytes=torch.cuda.max_memory_allocated()))
 
 
+@torch.inference_mode()
+def evaluate_references(anchor,normal,cache,destination,paths):
+    import json,subprocess,time
+    start = time.perf_counter()
+    destination.mkdir(parents=True,exist_ok=False)
+    p.disk_check(600_000_000,destination)
+    torch.set_num_threads(p.THREADS)
+    torch.backends.cuda.matmul.allow_tf32=False
+    cores, fits = {},{}
+    for path in paths:
+        cfg = torch.load(path/'core.pt',map_location='cuda',weights_only=True)
+        mode,state = cfg['mode'],cfg['state']
+        architecture = ContextualBank if mode.startswith('bank') else ReferenceVerifier
+        core = architecture(state['bank'],state['mean'],state['scale'],cfg['width'],mode).cuda()
+        core.load_state_dict(state)
+        name = path.name.removeprefix('r2-')
+        if name in cores:
+            raise ValueError('Duplicate candidate name')
+        cores[name] = core.eval()
+        fits[name] = dict(**json.loads((path/'fit.json').read_text()),checkpoint=p.digest(path/'core.pt'))
+    main = next(iter(cores))
+    controls = {name:load_evidence_core(p.ROOT/'assets/runs'/path/'core.pt') for name,path in
+                [('r1','r1-marginal-hinge'),('r1joint','r1-hinge'),('r1transfer','r1-transfer')]}
+    def predict(role,i,sh):
+        with checked_reference(cache,role,i,sh) as rich:
+            if any(f['producer']!=rich['producer'].item() for f in fits.values()):
+                raise ValueError('Rich observation producer changed since fitting')
+            x = torch.as_tensor(reference_inputs(rich),device='cuda')
+            j = torch.as_tensor(rich['ids'].astype(np.int64),device='cuda')
+            cls = torch.as_tensor(rich['semantic'].astype(np.int64),device='cuda')
+        bands = ConditionalReferences.range_band(x[:,-5])
+        perm = paired_context_permutation(torch.zeros_like(cls),cls,bands)
+        outputs = {}
+        for name,core in cores.items():
+            outputs[name] = torch.cat([core(a,b) for a,b in zip(x.split(4096),j.split(4096))]).cpu().numpy()
+            if name==main:
+                for intervention in ('donor','template_donor'):
+                    chunks=[]
+                    for ix in torch.arange(len(j),device='cuda').split(4096):
+                        a,b = x[ix],j[ix]
+                        if intervention=='donor':
+                            a[:,:-5] = x[perm[ix],:-5]
+                        else:
+                            b = j[perm[ix]]
+                        chunks.append(core(a,b))
+                    outputs[intervention] = torch.cat(chunks).cpu().numpy()
+        return outputs
+    tables={}
+    for i in CAL_FRAMES:
+        with np.load(normal/f'calibration-{i:04}.npz') as sh:
+            outputs=predict('calibration',i,sh)
+            for name,v in dict(parent=sh['C'],**outputs).items():
+                tables.setdefault(name,[]).append(v[sh['eligible']])
+            publish_shard(destination/f'cal-{i}.npz',outputs)
+    tables = {k:np.sort(np.concatenate(v)) for k,v in tables.items()}
+    # Store only the knots needed to reproduce the zero-inflated clipped parent.
+    parent=tables.pop('parent')
+    positions=np.r_[0,np.flatnonzero(np.diff(parent))+1]
+    maps={}
+    for name,values in tables.items():
+        knots=values[positions]
+        # searchsorted(right) must include the last tied knot at inference.
+        maps[name]=(knots,parent[positions])
+    del tables,parent
+    np.savez(destination/'scales.npz',**{name:np.stack(v) for name,v in maps.items()})
+    def contributions(role,i,raw,sh):
+        if role=='calibration':
+            path=destination/f'cal-{i}.npz'
+            with np.load(path) as saved:
+                outputs=dict(saved)
+            path.unlink()
+        else:
+            outputs=predict(role,i,sh)
+        base=sh['E'].astype(np.float64)
+        local={}
+        for name,raw_score in outputs.items():
+            knots,levels=maps[name]
+            c=levels[(knots.searchsorted(raw_score,side='right')-1).clip(min=0)]
+            local[name]=sh['D']+(base+c)
+        for name,core in controls.items():
+            local[name]=neural_local(sh,core)['learned']
+        return local
+    names=(*cores,'donor','template_donor',*controls)
+    meta=dict(mode='reference',fits=fits,main=main,calibration_fit_seconds=time.perf_counter()-start,
+              launch_revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
+              strict_comparators=list(names),primary=main)
+    confirm_ec(anchor,normal,destination,contributions,meta,start,'local',names)
+
+
 def anchor_diagnostics(directory):
     """Evaluate fixed A/G controls and describe verifier overlap on the same official point identities."""
     labels = np.load(directory/'labels.npy', mmap_mode='r')
@@ -5128,6 +5219,10 @@ if __name__ == "__main__":
     assignment = tasks.add_parser("assignment")
     for name in ("anchor","normal","destination"):
         assignment.add_argument(name,type=Path)
+    evaluation = tasks.add_parser("reference-evaluate")
+    for name in ("anchor","normal","cache","destination"):
+        evaluation.add_argument(name,type=Path)
+    evaluation.add_argument("fits",type=Path,nargs="+")
     ref = tasks.add_parser("reference-fit")
     for name in ("normal","cache","destination"):
         ref.add_argument(name,type=Path)
@@ -5175,6 +5270,8 @@ if __name__ == "__main__":
             assignment_campaign(args.anchor,args.normal,args.destination)
         elif args.task == "confirm-ec":
             confirm_ec(args.anchor,args.normal,args.destination)
+        elif args.task == "reference-evaluate":
+            evaluate_references(args.anchor,args.normal,args.cache,args.destination,args.fits)
         elif args.task == "reference-fit":
             fit_reference(args.normal,args.cache,args.destination,args.mode,args.steps,args.width,args.batch,args.seed)
         elif args.task == "reference-cache":
