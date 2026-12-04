@@ -2677,8 +2677,8 @@ class Model(SERVE):
             sample['xyzi'][selected,3:4],sample['offset'][selected]),1)
         return encoded
 
-    @staticmethod
-    def complementary_view(sample):
+    def encode(self, sample, positions=None):
+        encoded = self.encode_view(sample,positions)
         # A half-turn around the sensor preserves range, height and point identity.
         # Revoxelize the rotated returns with the same native preprocessing.
         rotated = sample['xyzi'].detach().cpu().numpy().copy()
@@ -2692,11 +2692,7 @@ class Model(SERVE):
         ordered = rotated[view['order'].numpy()].astype(np.float64)
         means = np.add.reduceat(ordered, pointer[:-1], axis=0) / np.diff(pointer)[:, None]
         view['voxel_xyzi'] = torch.from_numpy(means.astype(np.float32))
-        return to_device(view, sample['xyzi'].device)
-
-    def encode(self, sample, positions=None):
-        encoded = self.encode_view(sample,positions)
-        view = self.complementary_view(sample)
+        view = to_device(view, sample['xyzi'].device)
         alternate = self.encode_view(view,positions)
         encoded['alternate_shallow'] = alternate['shallow']
         encoded['alternate_appearance'] = alternate['appearance']
@@ -5960,12 +5956,29 @@ class SqueezeHost(nn.Module):
         return features[0,:,y,x].T.contiguous(),logits[0,:,y,x].T.contiguous()
 
 
+def complementary_view(sample):
+    # A half-turn around the sensor preserves range, height and point identity.
+    # Revoxelize the rotated returns with the same native preprocessing.
+    rotated = sample['xyzi'].detach().cpu().numpy().copy()
+    rotated[:, :2] *= -1
+    # A half-cell shift exposes a complementary grouping of the same returns.
+    # Use it for the opposite heading in both teacher fitting and inference.
+    view = voxelize(rotated, lattice_phase=.5)
+    # Average over the observed returns in each complementary voxel.
+    # Keep the original per-return coordinates, inverse map, and query identities.
+    pointer = view['pointer'].numpy()
+    ordered = rotated[view['order'].numpy()].astype(np.float64)
+    means = np.add.reduceat(ordered, pointer[:-1], axis=0) / np.diff(pointer)[:, None]
+    view['voxel_xyzi'] = torch.from_numpy(means.astype(np.float32))
+    return to_device(view, sample['xyzi'].device)
+
+
 def lite_interface(host,xyzi):
     sample=p.to_device(p.voxelize(xyzi),'cuda')
     # Native-view decoded features precede the host-specific detail embedding.
     feature=host.backbone_features(sample)
     energy=host.feature_energy(host.appearance_features(sample,feature))
-    alternate=Model.complementary_view(sample)
+    alternate=complementary_view(sample)
     second=host.feature_energy(host.features(alternate))
     use=SERVE.semantic_ambiguity(second)<SERVE.semantic_ambiguity(energy)
     return feature, -torch.where(use[:,None],second,energy)
@@ -5991,7 +6004,7 @@ def interface_cache(destination):
     lite=load_model(p.ROOT/'model.pt').appearance
     squeeze=SqueezeHost()
     source=hashlib.sha256(''.join(inspect.getsource(v) for v in
-        (lite_interface,Model.complementary_view,raw_patch,other_neighbors,SqueezeHost,interface_cache)).encode()).hexdigest()
+        (lite_interface,complementary_view,raw_patch,other_neighbors,SqueezeHost,interface_cache)).encode()).hexdigest()
     checkpoint=p.digest(p.ROOT/'model.pt')
     if checkpoint!=p.paper_config()['model_sha256']:
         raise ValueError('LitePT weights changed')
