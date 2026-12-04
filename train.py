@@ -6753,7 +6753,7 @@ def make_forward(inputs,classes,mode):
     return ForwardTemplates(inputs,classes,mode)
 
 
-def fit_forward(cache, destination, mode, seed, steps, compact):
+def fit_forward(cache, destination, mode, seed, steps, compact, classification):
     import time, json
     start = time.perf_counter()
     p.seed_all(seed)
@@ -6797,7 +6797,7 @@ def fit_forward(cache, destination, mode, seed, steps, compact):
             break
         ix = fit_ids[torch.randint(len(fit_ids),(512,),device='cuda',generator=generator)]
         ce, positive, _ = losses(train,ix)
-        loss = ce + compact*positive
+        loss = classification*ce + compact*positive
         if not torch.isfinite(loss):
             raise ValueError('Nonfinite forward fit')
         opt.zero_grad(set_to_none=True)
@@ -6805,7 +6805,7 @@ def fit_forward(cache, destination, mode, seed, steps, compact):
         opt.step()
     destination.mkdir(parents=True, exist_ok=False)
     torch.save(dict(state=model.state_dict(),classes=classes.cpu(),inputs=a.shape[1],mode=mode),destination/'core.pt')
-    meta = dict(seed=seed,steps=steps,batch=512,compact=compact,seconds=time.perf_counter()-start,
+    meta = dict(seed=seed,steps=steps,batch=512,compact=compact,classification=classification,seconds=time.perf_counter()-start,
                 fit_labeled=len(fit_ids),probe_n=len(probe_ids),classes=classes.tolist(),history=history,
                 parameters=sum(v.numel() for v in model.parameters()),cuda_bytes=torch.cuda.max_memory_allocated())
     (destination/'fit.json').write_text(json.dumps(meta,indent=2)+'\n')
@@ -7053,6 +7053,7 @@ if __name__ == "__main__":
     forward_fit.add_argument("destination",type=Path)
     forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional"))
     forward_fit.add_argument("--steps",type=int,default=2048)
+    forward_fit.add_argument("--classification",type=float,default=1.)
     forward_fit.add_argument("--compact",type=float,default=1.)
     forward_fit.add_argument("--seed",type=int,default=206)
     forward_eval = tasks.add_parser("forward-evaluate")
@@ -7065,7 +7066,7 @@ if __name__ == "__main__":
         elif args.task == "forward-evaluate":
             evaluate_forward(args.fits,args.destination)
         elif args.task == "forward-fit":
-            fit_forward(args.cache,args.destination,args.mode,args.seed,args.steps,args.compact)
+            fit_forward(args.cache,args.destination,args.mode,args.seed,args.steps,args.compact,args.classification)
         elif args.task == "interface-cache":
             interface_cache(args.destination)
         elif args.task == "interface-cost":
