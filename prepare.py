@@ -707,7 +707,7 @@ def record_evidence(model, inputs, sample, record, population, index, path, chec
     arrays.update(slots=np.asarray(sample["slots"]), slot_count=sample["slot_count"],
                   population=population, index=index, scan=record["scan"], scan_sha256=record["scan_sha256"],
                   label_sha256=record["label_sha256"], checkpoint=checkpoint,
-                  producer_revision=PRODUCER_REVISION, producer_source=producer_source(), prepare_source=digest(__file__))
+                  producer_revision=PRODUCER_REVISION, producer_source=producer_source(), prepare_source=legacy_reader_digest())
     save_evidence(path, arrays)
     return prediction
 
@@ -722,7 +722,7 @@ def diagnose_evidence(path, config):
         expected = dict(checkpoint=config["model_sha256"], scan=record["scan"],
                         scan_sha256=record["scan_sha256"], label_sha256=record["label_sha256"],
                         slot_count=raw["slot_count"], producer_revision=PRODUCER_REVISION, producer_source=producer_source(),
-                        prepare_source=digest(__file__))
+                        prepare_source=legacy_reader_digest())
         if any(shard[k].item() != v for k, v in expected.items()) or not np.array_equal(
                 raw["slots"], shard["slots"]):
             raise ValueError("Evidence producer, scan or return IDs differ")
@@ -804,6 +804,83 @@ def validate(model, destination, record, population="dev-192", *, save_evidence=
     print(json.dumps(outcome["metrics"], indent=2))
 
 
+# Public frozen host and point interface
+
+PUBLIC_REVISION = 'a8e76e92efbb2061639f5c683968bc5d248ee002'
+PUBLIC_SHA = '95f151f6edcfbf315cd06df6afd261f2a2fde300d3c693dd26b1305d642ecc30'
+PUBLIC_CLASSES = ('barrier','bicycle','bus','car','construction_vehicle','motorcycle','pedestrian',
+                  'traffic_cone','trailer','truck','driveable_surface','other_flat','sidewalk','terrain',
+                  'manmade','vegetation')
+
+
+@dataclass(frozen=True)
+class SensorSpec:
+    beam_count: int | None = None
+    vertical_angles_deg: tuple[float,...] | None = None
+    vertical_fov_deg: tuple[float,float] | None = None
+    ring_ids: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class PointObservations:
+    """Observed metric returns, original slot IDs and native, point-aligned host outputs."""
+    xyz: np.ndarray
+    ids: np.ndarray
+    features: torch.Tensor
+    logits: torch.Tensor
+    vocabulary: tuple[str,...]
+    intensity: np.ndarray | None = None
+    sensor: SensorSpec = field(default_factory=SensorSpec)
+
+    def __post_init__(self):
+        n = len(self.xyz)
+        if (self.xyz.shape!=(n,3) or self.ids.shape!=(n,) or len(np.unique(self.ids))!=n
+                or self.features.ndim!=2 or len(self.features)!=n or self.logits.shape!=(n,len(self.vocabulary))
+                or (self.intensity is not None and self.intensity.shape!=(n,))
+                or (self.sensor.ring_ids is not None and self.sensor.ring_ids.shape!=(n,))):
+            raise ValueError('Invalid point alignment, semantic vocabulary or sensor metadata')
+
+
+class PublicLitePT(torch.nn.Module):
+    def __init__(self,checkpoint=None):
+        super().__init__()
+        from vendor.litept.model import LitePT
+        default = (Path.home()/'.cache/huggingface/hub/models--prs-eth--LitePT/snapshots'/PUBLIC_REVISION/
+                   'nuscenes-semseg-litept-small-v1m1/model/model_best.pth')
+        path = Path(checkpoint or os.environ.get('LITEPT_PUBLIC_WEIGHTS',default))
+        if digest(path)!=PUBLIC_SHA:
+            raise ValueError('Public LitePT-S release digest differs')
+        state = torch.load(path,map_location='cpu',weights_only=False)['state_dict']
+        self.backbone = LitePT(shuffle_orders=False,fp32_attention=True)
+        self.seg_head = torch.nn.Linear(72,len(PUBLIC_CLASSES))
+        self.load_state_dict({k.removeprefix('module.'):v for k,v in state.items()},strict=True)
+        for module in self.backbone.modules():
+            if hasattr(module,'shuffle_orders'):
+                module.shuffle_orders = False
+        self.requires_grad_(False).eval().cuda()
+
+    @torch.inference_mode()
+    def forward(self,xyz,ids,intensity=None,sensor=None):
+        # Deterministic single-view validation host. STU remission is already in
+        # fractional units. Saturate the high tail for the host's [0,1] input.
+        # The raw geometry encoder still receives original remission.
+        strength = np.zeros(len(xyz),np.float32) if intensity is None else np.clip(intensity,0,1)
+        sample = to_device(voxelize(np.column_stack((xyz,strength)).astype(np.float32)),'cuda')
+        points = sample['voxel_xyzi']
+        decoded = self.backbone(dict(coord=points[:,:3],feat=points,grid_coord=sample['grid'],
+                                grid_size=GRID_SIZE,offset=torch.tensor([len(points)],device=points.device))).feat
+        inverse = sample['inverse']
+        return PointObservations(xyz,ids,decoded[inverse],self.seg_head(decoded)[inverse],PUBLIC_CLASSES,
+                                 intensity,sensor or SensorSpec())
+
+
+def legacy_reader_digest():
+    """Hash the unchanged historical reader bytes used in pre-public-host cache identities."""
+    source = Path(__file__).read_bytes()
+    before, section = source.split(b'# Public frozen host and point interface\n',1)
+    after = section.split(b'# End public frozen host and point interface\n',1)[1]
+    return hashlib.sha256((before+after).replace(b'legacy_reader_digest()',b'digest(__file__)')).hexdigest()
+# End public frozen host and point interface
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     tasks = parser.add_subparsers(dest="task")

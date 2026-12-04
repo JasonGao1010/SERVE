@@ -3215,7 +3215,7 @@ def normal_cache(output):
             path = output / f"{role}-{i:04}.npz"
             record = records[i]
             meta = dict(scan=record['scan'], scan_sha256=record['scan_sha256'], label_sha256=record['label_sha256'],
-                        checkpoint=cfg['model_sha256'], producer_source=p.producer_source(), prepare_source=p.digest(p.__file__),
+                        checkpoint=cfg['model_sha256'], producer_source=p.producer_source(), prepare_source=p.legacy_reader_digest(),
                         producer_revision=p.PRODUCER_REVISION, population=role, index=i, seed=p.SEED)
             if path.exists():
                 with np.load(path) as shard:
@@ -3256,7 +3256,7 @@ def development_support(anchor):
         sl = slice(offset, offset + len(use))
         with np.load(anchor / f'{i:04}.npz') as sh:
             expected = dict(scan_sha256=record['scan_sha256'], label_sha256=record['label_sha256'],
-                            checkpoint=cfg['model_sha256'], producer_source=p.producer_source(), prepare_source=p.digest(p.__file__),
+                            checkpoint=cfg['model_sha256'], producer_source=p.producer_source(), prepare_source=p.legacy_reader_digest(),
                             index=i, population='dev-192')
             if any(sh[k].item() != v for k,v in expected.items()) or not np.array_equal(sh['slots'], raw['slots']):
                 raise ValueError(f"Invalid anchor identities at {i}")
@@ -3295,7 +3295,7 @@ def fit_evidence(directory, fields, seed, family):
     batches = []
     records = p.stu_normal_split()[0].records
     expected = dict(producer_revision=p.PRODUCER_REVISION, producer_source=p.producer_source(),
-                    prepare_source=p.digest(p.__file__), checkpoint=p.paper_config()['model_sha256'])
+                    prepare_source=p.legacy_reader_digest(), checkpoint=p.paper_config()['model_sha256'])
     for i in range(350):
         with np.load(directory / f'fit-{i:04}.npz') as shard:
             identity = dict(expected, population='fit', index=i, scan_sha256=records[i]['scan_sha256'],
@@ -4458,7 +4458,7 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
                 rec=calibration_records[i]
                 expected=dict(index=i,population='calibration',scan_sha256=rec['scan_sha256'],
                               label_sha256=rec['label_sha256'],checkpoint=p.paper_config()['model_sha256'],
-                              prepare_source=p.digest(p.__file__))
+                              prepare_source=p.legacy_reader_digest())
                 if any(sh[k].item()!=v for k,v in expected.items()):
                     raise ValueError('Calibration population changed')
             if sh['producer_source'].item()!=p.producer_source():
@@ -4727,7 +4727,7 @@ def r1_campaign(anchor,normal,destination,mode,seed,steps,width,batch,probe,comp
     records=p.stu_normal_split()[0].records
     model_id=p.paper_config()['model_sha256']
     source=p.producer_source()
-    prep=p.digest(p.__file__)
+    prep=p.legacy_reader_digest()
     train, held=[],[]
     for i in range(350):
         with np.load(normal/f'fit-{i:04}.npz') as sh:
@@ -4934,7 +4934,7 @@ def reference_cache(anchor, normal, destination):
             record = records[i]
             path = destination/f'{role}-{i:04}.npz'
             parent = anchor/f'{i:04}.npz' if role=='dev' else normal/path.name
-            identity = dict(checkpoint=checkpoint,source=source,producer=producer,prepare=p.digest(p.__file__),
+            identity = dict(checkpoint=checkpoint,source=source,producer=producer,prepare=p.legacy_reader_digest(),
                             parent=p.digest(parent),scan=record['scan_sha256'],population=role,index=i)
             if path.exists():
                 with np.load(path) as saved:
@@ -6856,7 +6856,7 @@ class ContextTemplates(nn.Module):
         tokens = self.descriptor(native)
         if self.mode=='center-modes':
             tokens = tokens[:,:1]
-        point = self.physical(g)
+        point = self.physical(g[:,:,:4])
         geometry = self.geometry(torch.cat((point[:,:6].amax(1),point[:,6:].amax(1)),1))
         # All selected template, semantic and physical tokens share the attention block.
         observations = torch.cat((tokens,geometry[:,None]),1)
@@ -6872,7 +6872,122 @@ class ContextTemplates(nn.Module):
         return energy.reshape(len(a),self.classes,self.components).amin(-1)
 
 
+
+def public_batch(obs,rows):
+    """Build multiscale point evidence using only the documented host-independent interface."""
+    xyz = obs.xyz
+    n = len(xyz)
+    k = min(33,n)
+    dist,idx = cKDTree(xyz).query(xyz[rows],k=np.arange(1,k+1),workers=4)
+    order = np.argsort(np.where(idx==rows[:,None],np.inf,dist),axis=1,kind='stable')
+    ranks = np.minimum([0,1,2,3,5,7,11,15,19,23,27,31],max(0,k-2))
+    ids = np.take_along_axis(idx,order[:,ranks],axis=1)
+    strength = np.zeros(n,np.float32) if obs.intensity is None else obs.intensity
+    geo = np.concatenate((np.arcsinh(xyz[ids]-xyz[rows,None]),strength[ids,None]),axis=-1)
+    sensor = obs.sensor
+    acquisition = np.zeros((len(rows),4),np.float32)
+    if sensor.beam_count is not None:
+        acquisition[:,0] = np.log1p(sensor.beam_count)
+    if sensor.ring_ids is not None and sensor.beam_count:
+        acquisition[:,1] = (sensor.ring_ids[rows]+.5)/sensor.beam_count
+    if sensor.vertical_fov_deg is not None:
+        acquisition[:,2] = np.deg2rad(np.ptp(sensor.vertical_fov_deg))
+    if sensor.vertical_angles_deg is not None and sensor.ring_ids is not None:
+        acquisition[:,3] = np.deg2rad(np.asarray(sensor.vertical_angles_deg)[sensor.ring_ids[rows]])
+    g = np.concatenate((geo,np.broadcast_to(acquisition[:,None],geo.shape[:2]+(4,))),axis=-1)
+    f = obs.features.cpu().numpy()
+    a = np.concatenate((f[rows],context_features(xyz,f,rows)),axis=1)
+    return a,g
+
+
+def public_source():
+    import inspect,hashlib
+    return hashlib.sha256(''.join(inspect.getsource(v) for v in
+        (p.PublicLitePT,p.voxelize,public_batch,context_features,public_observe)).encode()).hexdigest()
+
+
+def public_observe(host,raw):
+    xyzi = raw['xyzi']
+    return host(xyzi[:,:3],raw['slots'],xyzi[:,3],p.SensorSpec(beam_count=128))
+
+
+def public_cache(destination):
+    host = p.PublicLitePT()
+    destination.mkdir(parents=True,exist_ok=True)
+    for i,rec in enumerate(p.stu_normal_split()[0].records[:350]):
+        if i%50==0:
+            p.disk_check((350-i)*5_300_000,destination)
+        raw = p.read_normal_record(rec)
+        rows = np.sort(np.random.default_rng([SEED,i]).choice(np.flatnonzero(raw['normal']),4096,replace=False))
+        identity = dict(scan=rec['scan_sha256'],labels=rec['label_sha256'],slots=raw['slots'][rows],
+                        host=p.PUBLIC_SHA,producer=public_source())
+        path = destination/f'fit-{i:04}.npz'
+        if path.exists():
+            with np.load(path) as old:
+                if any(not np.array_equal(old[k],v) for k,v in identity.items()):
+                    raise ValueError(f'Stale public-host observations at {path}')
+            continue
+        obs = public_observe(host,raw)
+        a,g = public_batch(obs,rows)
+        allowed = raw['allowed'][rows]
+        if (allowed.sum(1)>1).any():
+            raise ValueError('Expected singleton or missing fine labels')
+        y = np.where(allowed.any(1),allowed.argmax(1),-1)
+        publish_shard(path,dict(**identity,a=a,g=g,y=y))
+        if i%50==0:
+            print('Public host normal inputs',i,flush=True)
+
+
+class PublicJoint(nn.Module):
+    def __init__(self,inputs,classes,mode,width=48):
+        super().__init__()
+        self.mode = mode
+        self.native = inputs//3
+        self.templates = nn.Parameter(torch.randn(classes,width)/math.sqrt(width))
+        self.appearance = network(self.native,width*2,width)
+        self.point = network(8,width,width)
+        self.geometry = network(width*2,width*2,width)
+        self.attention = nn.MultiheadAttention(width,4,batch_first=True)
+        self.residual = network(width,width*2,width)
+        self.register_buffer('center',torch.zeros(inputs))
+        self.register_buffer('scale',torch.ones(inputs))
+        self.register_buffer('reference',torch.zeros(classes,self.native))
+
+    @torch.no_grad()
+    def initialize(self,a,g,y,classes):
+        z = (a[:,:self.native]-self.center[:self.native])/self.scale[:self.native]
+        for i,c in enumerate(classes):
+            self.reference[i] = z[y==c].mean(0)
+
+    def forward(self,a,g,disrupt=False):
+        tokens = []
+        if self.mode!='public-geometry':
+            tokens.extend(self.appearance(((a-self.center)/self.scale).reshape(len(a),3,-1)).unbind(1))
+        if self.mode!='public-appearance':
+            if self.mode!='public-metadata':
+                g = F.pad(g[:,:,:4],(0,4))
+            local = self.point(g)
+            tokens.append(self.geometry(torch.cat((local[:,:6].amax(1),local[:,6:].amax(1)),1)))
+        obs = torch.stack(tokens,1)
+        templates = self.templates.expand(len(a),-1,-1)
+        joined = obs if self.mode=='public-unguided' else torch.cat((obs,templates),1)
+        shared = joined+self.attention(joined,joined,joined,need_weights=False)[0]
+        shared = shared+self.residual(shared)
+        if self.mode!='public-unguided':
+            templates = templates+.25*(shared[:,len(tokens):]-templates)
+        keys = F.normalize(templates,dim=-1)
+        da = 1-(F.normalize(shared[:,0],dim=-1)[:,None]*keys).sum(-1)
+        if self.mode in ('public-appearance','public-geometry'):
+            return da
+        dg = 1-(F.normalize(shared[:,len(tokens)-1],dim=-1)[:,None]*keys).sum(-1)
+        return (da+(dg.roll(1,-1) if disrupt else dg))*.5
+
+
 def make_forward(inputs,classes,mode):
+    if mode.startswith('public-'):
+        if mode=='public-modes':
+            return ContextTemplates(inputs,classes,mode)
+        return PublicJoint(inputs,classes,mode)
     if mode in ('context-modes','center-modes','unguided-modes'):
         return ContextTemplates(inputs,classes,mode)
     if mode=='conditional':
@@ -6887,10 +7002,13 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
     torch.set_num_threads(p.THREADS)
     groups = [[], []]
     records = p.stu_normal_split()[0].records
+    public = mode.startswith('public-')
+    source = public_source() if public else forward_source()
+    host_id = p.PUBLIC_SHA if public else p.paper_config()['model_sha256']
     for i in range(350):
         with np.load(cache/f'fit-{i:04}.npz') as sh:
             if (sh['scan'] != records[i]['scan_sha256'] or sh['labels'] != records[i]['label_sha256']
-                    or sh['producer'] != forward_source() or sh['host'] != p.paper_config()['model_sha256']):
+                    or sh['producer'] != source or sh['host'] != host_id):
                 raise ValueError('Forward input producer or normal population changed')
             a = sh['a']
             if mode in ('context-modes','center-modes','unguided-modes'):
@@ -6976,10 +7094,17 @@ def evaluate_forward(paths,destination):
     import time, resource
     start = time.perf_counter()
     destination.mkdir(parents=True,exist_ok=False)
-    host = interface_host('lite')
     models = {path.name:restore_forward(path) for path in paths}
     primary = next(iter(models))
+    public = models[primary].mode.startswith('public-')
+    if any(m.mode.startswith('public-')!=public for m in models.values()):
+        raise ValueError('Cannot mix frozen hosts in a matched comparison')
+    host = p.PublicLitePT() if public else interface_host('lite')
     names = [*models,'relative','misaligned','donor']
+    if public:
+        names += ['native-msp','native-energy']
+        if isinstance(models[primary],PublicJoint):
+            names.append('feature-distance')
     multimode = isinstance(models[primary], ContextTemplates)
     if multimode:
         names += ['context-donor','native-radius']
@@ -6998,11 +7123,22 @@ def evaluate_forward(paths,destination):
     seconds = []
     def measure(raw,rows):
         t = time.perf_counter()
-        a,g = forward_observation_batch(host,raw['xyzi'],rows,models[primary])
+        if public:
+            observed = public_observe(host,raw)
+            a,g = (torch.from_numpy(v).cuda() for v in public_batch(observed,rows))
+        else:
+            a,g = forward_observation_batch(host,raw['xyzi'],rows,models[primary])
         d = forward_score(models[primary],a,g)
         torch.cuda.synchronize()
         seconds.append(time.perf_counter()-t)
         out = {primary:d.amin(1),'relative':1-(-16*d).softmax(1).amax(1)}
+        if public:
+            logits = observed.logits[rows]
+            out.update({'native-msp':1-logits.softmax(1).amax(1),'native-energy':-logits.logsumexp(1)})
+            if 'feature-distance' in names:
+                core = models[primary]
+                z = (a[:,:core.native]-core.center[:core.native])/core.scale[:core.native]
+                out['feature-distance'] = torch.cdist(z,core.reference).amin(1)
         for name,model in list(models.items())[1:]:
             out[name] = forward_score(model,a,g).amin(1)
         # Within-scan intervention matched on the genuine predicted identity.
@@ -7202,12 +7338,14 @@ if __name__ == "__main__":
     timing=tasks.add_parser("interface-cost")
     timing.add_argument("fitted",type=Path)
     timing.add_argument("destination",type=Path)
+    pub = tasks.add_parser("public-cache")
+    pub.add_argument("destination",type=Path)
     forward_cache = tasks.add_parser("forward-cache")
     forward_cache.add_argument("destination",type=Path)
     forward_fit = tasks.add_parser("forward-fit")
     forward_fit.add_argument("cache",type=Path)
     forward_fit.add_argument("destination",type=Path)
-    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes"))
+    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes"))
     forward_fit.add_argument("--steps",type=int,default=2048)
     forward_fit.add_argument("--context",type=Path)
     forward_fit.add_argument("--classification",type=float,default=1.)
@@ -7221,7 +7359,9 @@ if __name__ == "__main__":
     forward_eval.add_argument("fits",type=Path,nargs="+")
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "forward-cache":
+        if args.task == "public-cache":
+            public_cache(args.destination)
+        elif args.task == "forward-cache":
             forward_data(args.destination)
         elif args.task == "forward-context":
             cache_forward_context(args.cache,args.destination)
