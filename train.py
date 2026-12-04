@@ -3748,6 +3748,48 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
                  peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
 
 
+def verifier_latency(model, raw, weight, errors, contributions):
+    """Paired local-head timing after the shared encoder and four-ID retrieval."""
+    import time
+    sample=p.to_device(p.voxelize(raw['xyzi']),'cuda')
+    enc=model.encode(sample)
+    n=len(raw['xyzi'])
+    joint=model.joint_features(enc['appearance'],enc['geometry'])
+    match=[model.joint_memory(x,references=True) for x in joint.split(8192)]
+    ids=torch.cat([x[1] for x in match])
+    enc['joint_references']=ids
+    values=torch.zeros((n,4),device=ids.device,dtype=torch.float64)
+    values[:,3]=torch.cat([x[0] for x in match])
+    bank=model.joint_memory.bank.cpu().numpy()
+    def original():
+        enc['evidence']={}
+        model.joint_excess(values,sample,enc)
+        e=enc.pop('evidence')
+        return (e['D']+e['E']+e['C']+e['L']).cpu().numpy()
+    def guided():
+        t=bank[ids.cpu().numpy()].mean(1)
+        c=neighbor_design(sample,enc,np.arange(n))
+        target=torch.cat([F.normalize(enc[k],dim=1) for k in ('appearance','geometry')],1).cpu().numpy()
+        expected=t@weight[:t.shape[1]]+(c@weight[t.shape[1]:-1]+weight[-1])
+        residual=np.square(target-expected).sum(1)
+        rank=np.searchsorted(errors,residual,side='right')-1
+        return SERVE.joint_excess(model,values,sample,enc).cpu().numpy()+contributions[rank.clip(0,len(errors)-1)]
+    times={'additive':[],'guided':[]}
+    for repeat in range(4):
+        calls=[('guided',guided),('additive',original)]
+        for name,fn in (calls if repeat%2 else reversed(calls)):
+            torch.cuda.synchronize()
+            before=time.perf_counter()
+            output=fn()
+            torch.cuda.synchronize()
+            elapsed=time.perf_counter()-before
+            if not np.isfinite(output).all():
+                raise ValueError('Nonfinite local verification score')
+            if repeat:
+                times[name].append(elapsed)
+    return dict(points=n,seconds=times)
+
+
 @torch.inference_mode()
 def verifier_diagnostics(anchor, fitted, destination):
     """Measure target-excluded normal context and conditional verifier contributions."""
@@ -3763,9 +3805,14 @@ def verifier_diagnostics(anchor, fitted, destination):
         raise ValueError('Verifier fitted against a different producer')
     w=np.load(fitted/'weight.npy')
     cal=p.stu_normal_split()[1]
+    with np.load(fitted/'calibration.npz') as tables:
+        error_table, scale = tables['guided'], tables['parent']
+    latency=[]
     masked=[]
     for j,i in enumerate(CAL_FRAMES):
         raw=p.read_normal_record(cal.records[i])
+        if j in (0,len(CAL_FRAMES)//2,len(CAL_FRAMES)-1):
+            latency.append(verifier_latency(model,raw,w,error_table,scale))
         xyz=raw['xyzi'][:,:3]
         parity=np.floor(xyz/.75).astype(np.int64)%2
         visible=parity@np.array([1,2,4])!=j%8
@@ -3824,7 +3871,7 @@ def verifier_diagnostics(anchor, fitted, destination):
                            ceilings=ceilings)
     p.write_json(destination/'result.json',dict(revision=revision,
                  source=parent['revision'],checkpoint=parent['checkpoint'],producer_source=parent['producer_source'],
-                 masked_context=masked,ablations=results,wall_seconds=time.perf_counter()-start,
+                 masked_context=masked,verifier_latency=latency,ablations=results,wall_seconds=time.perf_counter()-start,
                  peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
 
 
