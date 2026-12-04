@@ -24,7 +24,7 @@ To refit the conditional-reference and local-shape heads from the supplied inter
 
 ## Progressive research on AR
 
-Read [program.md](program.md) for the research question, populations and decision rules, [the readiness report](docs/readiness.md) for asset provenance and measured limits, and [results.tsv](results.tsv) for the experiment ledger. The [campaign report](docs/campaign.md) gives the Dev-192 results, uncertainty, alarm costs and Stage 2 recommendation. The original 1,960-frame validation command includes the 1,768 reserved frames. Its explicit archive mode requires separate authorization.
+Read [program.md](program.md) for the research question, populations and decision rules, [the readiness report](docs/readiness.md) for asset provenance and measured limits, and [results.tsv](results.tsv) for the experiment ledger. The [Stage 1 report](docs/campaign.md) records the additive parent. The [Stage 2 report](docs/verification.md) describes the unified verifier and its matched controls. The original 1,960-frame validation command includes the 1,768 reserved frames. Its explicit archive mode requires separate authorization.
 
 After activating the environment and setting STU_ROOT above, the following commands inspect one retained frame. Use fresh output names. Evidence indices are zero-based within the named population. A shard contains native-precision discrepancies, calibrated A/G/D/E/C/L, four reference IDs, semantic output, final scores and original return slots. Training selects valid normal queries separately.
 
@@ -33,7 +33,7 @@ python train.py evidence dev-192 0 assets/runs/check/frame.npz
 python prepare.py diagnose assets/runs/check/frame.npz
 ```
 
-To establish the retained checkpoint's development baseline **after campaign launch**:
+The completed Stage 0 campaign used this command to establish the retained checkpoint's development baseline. Reuse the existing anchor during Stage 2.
 
 ```bash
 python -u train.py validate assets/runs/anchor-192 --population dev-192 --save-evidence
@@ -41,7 +41,7 @@ python -u train.py validate assets/runs/anchor-192 --population dev-192 --save-e
 
 The anchor writes evidence and official pooled predictions in one pass. All campaign comparisons use the fixed 192 frames. Final evaluation of the complete and reserved populations requires separate authorization after model selection.
 
-Prepare normal evidence and verify the spatial replay once. Use the committed readout on these caches for subsequent CPU comparisons.
+Stage 1 prepared the normal evidence and checked spatial replay with the commands below. Its existing caches also supply the fixed controls for Stage 2.
 
 ```bash
 python train.py normal-cache assets/runs/normal-192
@@ -50,3 +50,13 @@ python train.py compare assets/runs/anchor-192 assets/runs/normal-192 assets/run
 ```
 
 The fit uses up to 4,096 uniformly sampled valid normal returns in each of the 350 fitting scans. Sampled calibration retains every eligible normal return in 32 equally spaced temporal strata of sequence 201. The comparison reports the sampled cutoff separately from the retained detector's original deployment cutoff. For a matched half-sample fit pass `--half-seed 206`. For an orientation control pass `--orientation upper`. To isolate clipping of the local verifier measurements use `--inputs continuous` with the same orientation.
+
+
+The Stage 2 commands reuse those caches and need fresh output directories. Run the diagnostic after the main comparison.
+
+```bash
+python train.py verify assets/runs/anchor-192 assets/runs/normal-192 assets/runs/unified
+python train.py verify-diagnostics assets/runs/anchor-192 assets/runs/unified assets/runs/verification-diagnostics
+```
+
+Use `python train.py predict SCAN OUTPUT --verification additive` for the retained performance parent or `--verification ec` for the shape-free contender. The default reproduces original SERVE. The paired E+C confirmation used `python train.py confirm-ec assets/runs/anchor-192 assets/runs/normal-192 assets/runs/ec`.
