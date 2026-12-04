@@ -4424,8 +4424,16 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
         local = dict(ec=sh['D']+ec,additive=sh['D']+additive_verifier(sh))
         if component=='interface':
             results={k:(base+spatial_median(v,near)).astype(np.float32) for k,v in local.items()}
-            for k,v in contributions(role,i,raw,sh).items():
-                results[k]=(base+spatial_median(v,near) if k.startswith('r3-') else v).astype(np.float32)
+            values=contributions(role,i,raw,sh)
+            parent_local=spatial_median(values['r3-206'],near)
+            for k,v in values.items():
+                if k.startswith('replace-'):
+                    channel='A' if k.startswith('replace-a-') else 'G'
+                    results[k]=(base-sh[channel]+v+parent_local).astype(np.float32)
+                elif k.startswith('r3-'):
+                    results[k]=(base+spatial_median(v,near)).astype(np.float32)
+                else:
+                    results[k]=v.astype(np.float32)
             return results
         if contributions:
             for k,v in contributions(role,i,raw,sh).items():
@@ -6078,7 +6086,7 @@ def check_squeeze_native(host,raw,logits,destination):
 
 
 
-INTERFACE_MODES=('joint','fixed','blind','unguided','appearance','geometry','transfer','legacy')
+INTERFACE_MODES=('joint','fixed','blind','unguided','appearance','geometry','transfer','legacy','replace-a','replace-g')
 
 
 class InterfaceCore(nn.Module):
@@ -6103,10 +6111,10 @@ class InterfaceCore(nn.Module):
         q=self.adapter(z)
         g=self.points(patch).amax(1)
         d=torch.cdist(z,self.centers).square()/z.shape[1]
-        if self.mode=='geometry':
+        if self.mode in ('geometry','replace-g'):
             q=torch.zeros_like(q)
             d=torch.zeros_like(d)
-        if self.mode=='appearance':
+        if self.mode in ('appearance','replace-a'):
             g=torch.zeros_like(g)
         logits=(q+g)@self.keys.T/8-d
         ids=logits.topk(4,dim=1).indices
@@ -6147,7 +6155,11 @@ def interface_training(cache,host,legacy):
                     if not np.array_equal(sh['slots'],rich['slots']):
                         raise ValueError('Legacy center slots changed')
                     a=rich['center'][:,:48]
-            shards[int(i%10==9)].append((a,sh['patch'],sh['ids'].astype(np.int64),sh['target']))
+            with np.load(R4_RUNS/'normal-192'/name) as normal:
+                if not np.array_equal(sh['slots'],normal['slots']):
+                    raise ValueError('Normal replacement target slots changed')
+                target=np.column_stack((sh['target'],normal['A'],normal['G'])).astype(np.float32)
+            shards[int(i%10==9)].append((a,sh['patch'],sh['ids'].astype(np.int64),target))
     return [tuple(torch.from_numpy(np.concatenate(v)).cuda() for v in zip(*group)) for group in shards],source
 
 
@@ -6173,9 +6185,11 @@ def fit_interface(cache,host,seed,modes,steps,batch,destination):
     inherited,_=restore_reference(parent)
     keys=inherited.verifier.template_keys().detach()
     revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
-    y,hy=y[:,seed-206],hy[:,seed-206]
+    targets,probe_targets=y,hy
     prep=time.perf_counter()-before
     for mode in modes:
+        column={'replace-a':2,'replace-g':3}.get(mode,seed-206)
+        y,hy=targets[:,column],probe_targets[:,column]
         path=destination/f'{host}-{mode}-{seed}'
         if path.exists():
             raise FileExistsError(path)
@@ -6252,8 +6266,8 @@ def interface_scores(core,a,g,donor=None):
 @torch.inference_mode()
 def predict_interface(path,scan):
     core,name=load_interface(path)
-    if core.mode=='legacy':
-        raise ValueError('Legacy center control requires the R2 observation path')
+    if core.mode in ('legacy','replace-a','replace-g'):
+        raise ValueError('Transitional controls require the archived parent scoring path')
     xyzi=np.fromfile(scan,dtype='<f4').reshape(-1,4)
     mask=(xyzi[:,:3]!=0).any(1)
     values=np.zeros(len(mask),dtype='<f4')
