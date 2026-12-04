@@ -3927,7 +3927,16 @@ class AdditiveModel(Model):
         return SERVE.joint_excess(self,values,sample,encoded)+(error.double()+normal_excess(support,self.conditional.quantiles))
 
 
-def load_scoring_model(checkpoint, verification):
+def load_scoring_model(checkpoint, verification, core_path=None):
+    if core_path is not None:
+        p.seed_all(p.SEED)
+        torch.set_num_threads(p.THREADS)
+        torch.backends.cuda.matmul.allow_tf32=False
+        torch.backends.cudnn.allow_tf32=False
+        model=LearnedModel().cuda().eval()
+        model.load_state_dict(torch.load(checkpoint,map_location='cpu',weights_only=True),strict=True)
+        model.r1=load_evidence_core(core_path)
+        return model
     if verification=='original':
         return load_model(checkpoint)
     p.seed_all(p.SEED)
@@ -4352,8 +4361,16 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
         return {k:(base+(v if k in pointwise else spatial_median(v,near))).astype(np.float32) for k,v in local.items()}
     cal_start=time.perf_counter()
     calibration={k:[] for k in scores}
+    calibration_records=p.stu_normal_split()[1].records if component=='local' else None
     for i in CAL_FRAMES:
         with np.load(normal/f'calibration-{i:04}.npz') as sh:
+            if calibration_records is not None:
+                rec=calibration_records[i]
+                expected=dict(index=i,population='calibration',scan_sha256=rec['scan_sha256'],
+                              label_sha256=rec['label_sha256'],checkpoint=p.paper_config()['model_sha256'],
+                              prepare_source=p.digest(p.__file__))
+                if any(sh[k].item()!=v for k,v in expected.items()):
+                    raise ValueError('Calibration population changed')
             if sh['producer_source'].item()!=p.producer_source():
                 raise ValueError('Calibration producer changed')
             for k,x in evaluate(sh,sh['support'],'calibration',i).items():
@@ -4445,6 +4462,8 @@ class SpatialEvidenceCore(nn.Module):
     def __init__(self, mode, center, scale, width):
         super().__init__()
         self.mode=mode
+        if mode=='marginal-hinge':
+            self.register_buffer('mask',torch.eye(6)[2:])
         self.register_buffer('center',center)
         self.register_buffer('scale',scale)
         self.hidden=nn.Sequential(nn.Linear(6,width),nn.SiLU(),nn.Linear(width,width),nn.SiLU())
@@ -4453,11 +4472,16 @@ class SpatialEvidenceCore(nn.Module):
         nn.init.zeros_(self.output.bias)
 
     def features(self,x):
-        return self.hidden((x-self.center)/self.scale)
+        z=(x-self.center)/self.scale
+        if self.mode=='marginal-hinge':
+            z=z[:,None,:]*self.mask
+        return self.hidden(z)
 
     def forward(self,x):
         shift=self.output(self.features(x))
-        if self.mode=='hinge':
+        if self.mode=='marginal-hinge':
+            shift=shift.diagonal(dim1=1,dim2=2)
+        if self.mode in ('hinge','marginal-hinge'):
             z=x[:,2:]
             shift=(z+shift).clamp(0,1)-z.clamp(0,1)
         return shift.sum(1,keepdim=True)
@@ -4473,7 +4497,10 @@ class EvidenceCore(nn.Module):
         super().__init__()
         masks = torch.ones(3, len(fields))
         for j, name in enumerate(('E', 'C', 'L')):
-            if mode == 'transfer':
+            if mode == 'marginal':
+                masks[j].zero_()
+                masks[j,fields.index(CONTINUOUS[3+j])]=1
+            elif mode == 'transfer':
                 masks[:, fields.index(name)] = 0
             else:
                 masks[j, fields.index(name)] = 0
@@ -4498,13 +4525,78 @@ class EvidenceCore(nn.Module):
         return self.output(self.features(x)).squeeze(-1)
 
 
-def r1_campaign(anchor,normal,destination,mode,seed,steps,width,batch,probe):
+def r1_inputs(sh,fields,mode,scales):
+    if scales is not None:
+        return integration_observations(sh,scales)
+    # The distilled head never observes the calibrated teacher outputs at inference.
+    zero=np.zeros_like(sh['D']) if mode in ('transfer','marginal') else None
+    return np.column_stack([zero if mode in ('transfer','marginal') and k in ('E','C','L')
+                            else sh[k] for k in fields])
+
+
+def r1_readouts(mode,data,pred):
+    if mode in ('spatial','hinge','marginal-hinge'):
+        local=data[:,2:].clip(0,1)
+        base=local[:,0]+local[:,1:].sum(1)
+        value=base+pred[:,0]
+        return dict(learned=value,point=value,point_parent=base)
+    if mode in ('transfer','marginal'):
+        return dict(learned=data[:,2]+pred.sum(1),bounded=data[:,2]+pred.clip(0,1).sum(1))
+    obs=data[:,3:6]
+    base=obs.sum(1)
+    return dict(learned=data[:,2]+(base-(obs*pred).sum(1)),
+                centered=data[:,2]+(base-pred.sum(1)))
+
+
+def load_evidence_core(path):
+    cfg=torch.load(path,map_location='cpu',weights_only=True)
+    fields,mode,width=cfg['fields'],cfg['mode'],cfg['width']
+    state=cfg['state']
+    center,scale=state['center'],state['scale']
+    core=(SpatialEvidenceCore(mode,center,scale,width) if mode in ('spatial','hinge','marginal-hinge') else
+          EvidenceCore(fields,mode,center,scale,width))
+    core.load_state_dict(state,strict=True)
+    return core.cuda().eval(),fields,mode,cfg.get('scales')
+
+
+@torch.no_grad()
+def neural_local(sh,loaded):
+    core,fields,mode,scales=loaded
+    data=r1_inputs(sh,fields,mode,scales)
+    pred=core(torch.as_tensor(data,device='cuda',dtype=torch.float32)).cpu().numpy().astype(np.float64)
+    return r1_readouts(mode,data,pred)
+
+
+class LearnedModel(Model):
+    """Use a fitted R1 readout within the host's single prediction and spatial pass."""
+    def appearance_scores(self,values,sample):
+        raw,appearance=super().appearance_scores(values,sample)
+        sample['_r1_appearance']=appearance
+        return raw,appearance
+
+    def geometry_scores(self,matching,sample,encoded=None):
+        geometry=super().geometry_scores(matching,sample,encoded)
+        sample['_r1_geometry']=geometry
+        return geometry
+
+    def joint_excess(self,values,sample,encoded):
+        evidence=encoded.setdefault('evidence',{})
+        super().joint_excess(values,sample,encoded)
+        evidence.update(A=sample['_r1_appearance'],G=sample['_r1_geometry'],joint_distance=values[:,3])
+        fields=self.r1[1]
+        inputs={k:evidence[k].detach().cpu().numpy() for k in fields
+                if self.r1[2] not in ('transfer','marginal') or k not in CALIBRATED[3:]}
+        value=neural_local(inputs,self.r1)['learned']
+        return torch.as_tensor(value,device=values.device)
+
+
+def r1_campaign(anchor,normal,destination,mode,seed,steps,width,batch,probe,compare_cores):
     import json,time
     torch.set_num_threads(p.THREADS)
     torch.backends.cuda.matmul.allow_tf32=False
     start=time.perf_counter()
     fields = CALIBRATED if mode=='clipped' else tuple(dict.fromkeys(CALIBRATED+CONTINUOUS))
-    spatial=mode in ('spatial','hinge')
+    spatial=mode in ('spatial','hinge','marginal-hinge')
     scales=evidence_scales() if spatial else None
     if spatial:
         fields=CONTINUOUS
@@ -4616,35 +4708,24 @@ def r1_campaign(anchor,normal,destination,mode,seed,steps,width,batch,probe):
     if p.screen_population()['sha256']!='d35b91ae3322e29f5657310ea1032a00ae465431918183955aa6d010591fe0cf':
         raise ValueError('Unexpected development population')
     coeff=np.asarray(json.loads((p.ROOT/'assets/runs/distilled/result.json').read_text())['normal_fit']['coefficients'])
-    names=('learned','distilled') if mode=='transfer' else ('learned','centered','distilled')
+    names=('learned','bounded','distilled') if mode in ('transfer','marginal') else ('learned','centered','distilled')
     if spatial:
         names=('learned','point','point_parent','distilled')
+    others={path.parent.name:load_evidence_core(path) for path in compare_cores}
+    if len(others)!=len(compare_cores) or set(others).intersection(names):
+        raise ValueError('Comparison checkpoints require distinct run names')
+    names=(*names,*others)
+    meta['compared_cores']=[str(path) for path in compare_cores]
     @torch.no_grad()
     def contributions(role,i,raw,sh):
-        data=(integration_observations(sh,scales,check=True) if spatial else
-              np.column_stack([sh[k] for k in fields]))
         t0=time.perf_counter()
-        pred=core(torch.as_tensor(data,device='cuda',dtype=torch.float32)).cpu().numpy().astype(np.float64)
+        out=neural_local(sh,(core,fields,mode,scales))
         if role=='dev':
             meta['head_seconds']+=time.perf_counter()-t0
-            meta['head_points']+=len(data)
+            meta['head_points']+=len(out['learned'])
             meta['head_scans']+=1
-        if spatial:
-            local=data[:,2:].clip(0,1)
-            obs=local[:,1:]
-            base=local[:,0]+obs.sum(1)
-            value=base+pred[:,0]
-            return dict(learned=value,point=value,point_parent=base,distilled=local[:,0]+obs@coeff)
-        obs=data[:,target]
-        base=additive_verifier(sh)
-        out=dict(distilled=sh['D']+obs@coeff)
-        if mode=='transfer':
-            out['learned']=sh['D']+pred.sum(1)
-        else:
-            # Two readouts of identical estimates. Gating discounts only active
-            # evidence; centering can lower the score even when a channel is silent.
-            out['learned']=sh['D']+(base-(obs*pred).sum(1))
-            out['centered']=sh['D']+(base-pred.sum(1))
+        out['distilled']=sh['D']+np.column_stack([sh[k] for k in CALIBRATED[3:]]).astype(np.float64)@coeff
+        out.update({k:neural_local(sh,model)['learned'] for k,model in others.items()})
         return out
     confirm_ec(anchor,normal,destination,contributions,meta,start,'local',names,
                pointwise=('point','point_parent') if spatial else ())
@@ -4700,7 +4781,9 @@ if __name__ == "__main__":
     score.add_argument("scan", type=Path)
     score.add_argument("output", type=Path)
     score.add_argument("--checkpoint", type=Path, default=p.ROOT / "model.pt")
-    score.add_argument("--verification",choices=("original","additive","ec"),default="original")
+    readout=score.add_mutually_exclusive_group()
+    readout.add_argument("--core",type=Path,help="Use a normal-trained R1 core")
+    readout.add_argument("--verification",choices=("original","additive","ec"),default="original")
     tasks.add_parser("refit", help="Reproduce the final fitting stages").add_argument("checkpoint", type=Path)
     validate = tasks.add_parser("validate", help="Evaluate the retained checkpoint on a fixed population")
     validate.add_argument("directory", type=Path)
@@ -4732,11 +4815,12 @@ if __name__ == "__main__":
     r1 = tasks.add_parser("r1")
     for name in ("anchor","normal","destination"):
         r1.add_argument(name,type=Path)
-    r1.add_argument("--mode",choices=("clipped","continuous","transfer","spatial","hinge"),required=True)
+    r1.add_argument("--mode",choices=("clipped","continuous","transfer","marginal","spatial","hinge","marginal-hinge"),required=True)
     r1.add_argument("--steps",type=int,required=True)
     r1.add_argument("--seed",type=int,default=206)
     r1.add_argument("--width",type=int,default=32)
     r1.add_argument("--batch",type=int,default=4096)
+    r1.add_argument("--compare-core",type=Path,action="append",default=[])
     r1.add_argument("--probe",action="store_true")
     verifier = tasks.add_parser("verify")
     for name in ("anchor","normal","destination"):
@@ -4767,7 +4851,7 @@ if __name__ == "__main__":
         elif args.task == "r1":
             if min(args.steps,args.width,args.batch)<=0:
                 parser.error("R1 requires positive steps, width and batch")
-            r1_campaign(args.anchor,args.normal,args.destination,args.mode,args.seed,args.steps,args.width,args.batch,args.probe)
+            r1_campaign(args.anchor,args.normal,args.destination,args.mode,args.seed,args.steps,args.width,args.batch,args.probe,args.compare_core)
         elif args.task == "verify":
             unified_verify(args.anchor,args.normal,args.destination,args.probe)
         elif args.task == "compare":
@@ -4777,7 +4861,7 @@ if __name__ == "__main__":
         elif args.task == "development-support":
             development_support(args.directory)
         elif args.task == "predict":
-            scores = predict(load_scoring_model(args.checkpoint,args.verification), args.scan)
+            scores = predict(load_scoring_model(args.checkpoint,args.verification,args.core), args.scan)
             with args.output.open("xb") as handle:
                 scores.tofile(handle)
         elif args.task == "validate":
