@@ -4922,8 +4922,43 @@ class ReferenceVerifier(nn.Module):
                                        support.mean(1,keepdim=True)),1)).flatten()
 
 
+class ContextualBank(nn.Module):
+    """Conditional categorical distribution with one learned key per normal descriptor.
+
+    The original context network supplies the initial query-to-bank logits. A shared
+    descriptor projection then lets neighboring semantic and physical observations
+    change the relative support of every bank identity. The retrieved event enters
+    only after the distribution has been predicted.
+    """
+    def __init__(self,bank,mean,scale,width,mode):
+        super().__init__()
+        self.mode = mode
+        self.register_buffer('bank',bank)
+        self.register_buffer('mean',mean)
+        self.register_buffer('scale',scale)
+        self.conditional = ConditionalReferences(len(bank))
+        self.query = nn.Sequential(nn.Linear(len(mean)-4,width),nn.SiLU(),nn.Linear(width,width))
+        self.key = nn.Sequential(nn.Linear(bank.shape[1],width),nn.SiLU(),nn.Linear(width,width))
+        nn.init.zeros_(self.query[-1].weight)
+        nn.init.zeros_(self.query[-1].bias)
+
+    def distribution(self,x):
+        c,r = x[:,:-13],x[:,-5]
+        logits,prior = self.conditional.logits(c,r)
+        z = ((x-self.mean)/self.scale)[:,:-4]
+        if self.mode=='bank-semantic':
+            z = z.clone()
+            z[:,-9:-1] = 0
+        correction = self.query(z) @ self.key(self.bank).T / math.sqrt(self.key[-1].out_features)
+        return (logits+correction).log_softmax(1),prior
+
+    def forward(self,x,ids):
+        log_prob,prior = self.distribution(x)
+        return prior.gather(1,ids).logsumexp(1)-log_prob.gather(1,ids).logsumexp(1)
+
+
 def reference_inputs(sh):
-    return np.column_stack((sh['context'],sh['physical'],np.log1p(sh['ranges']),np.log1p(sh['distances']))).astype(np.float32)
+    return np.column_stack((sh['context'],sh['physical'],sh['ranges'],np.log1p(sh['distances']))).astype(np.float32)
 
 
 def checked_reference(cache,role,i,sh):
@@ -4959,8 +4994,18 @@ def fit_reference(normal,cache,destination,mode,steps,width,batch,seed):
     x,j,y = tensors(train)
     h,k,t = tensors(hold)
     del train,hold
-    bank = torch.load(p.ROOT/'model.pt',map_location='cpu',weights_only=True)['joint_memory.bank'].float().cuda()
-    model = ReferenceVerifier(bank,x.mean(0),x.std(0).clamp_min(1e-5),width,mode).cuda()
+    state = torch.load(p.ROOT/'model.pt',map_location='cpu',weights_only=True)
+    bank = state['joint_memory.bank'].float().cuda()
+    categorical = mode.startswith('bank')
+    architecture = ContextualBank if categorical else ReferenceVerifier
+    model = architecture(bank,x.mean(0),x.std(0).clamp_min(1e-5),width,mode).cuda()
+    if categorical:
+        model.conditional.load_state_dict({k.removeprefix('conditional.'):v for k,v in state.items()
+                                           if k.startswith('conditional.')})
+        with torch.no_grad():
+            replay = torch.cat([model(a,b) for a,b in zip(h.split(4096),k.split(4096))])
+            if not torch.allclose(replay,t,atol=2e-6,rtol=2e-6):
+                raise ValueError('Inherited conditional support failed on held-out normal scans')
     opt = torch.optim.AdamW(model.parameters(),lr=.001,weight_decay=.0001)
     generator = torch.Generator(device='cuda').manual_seed(seed)
     trace=[]
@@ -4970,14 +5015,19 @@ def fit_reference(normal,cache,destination,mode,steps,width,batch,seed):
             latent = model.query(((h[:4096]-model.mean)/model.scale)[:,:-4])
             spectrum = torch.linalg.svdvals(latent-latent.mean(0)).square()
             probs = spectrum/spectrum.sum().clamp_min(1e-12)
-            trace.append(dict(step=step,probe_mse=F.mse_loss(pred,t).item(),probe_std=pred.std().item(),
+            identity_loss = (sum(-model.distribution(a)[0].gather(1,b).mean().item()*len(a)
+                                 for a,b in zip(h.split(4096),k.split(4096)))/len(h) if categorical else None)
+            trace.append(dict(step=step,identity_nll=identity_loss,probe_mse=F.mse_loss(pred,t).item(),probe_std=pred.std().item(),
                               effective_rank=torch.special.entr(probs).sum().exp().item()))
     diagnostics(0)
     torch.cuda.synchronize()
     before = time.perf_counter()
     for step in range(1,steps+1):
         idx = torch.randint(len(y),(batch,),generator=generator,device='cuda')
-        loss = F.mse_loss(model(x[idx],j[idx]),y[idx])
+        if categorical:
+            loss = -model.distribution(x[idx])[0].gather(1,j[idx]).mean()
+        else:
+            loss = F.mse_loss(model(x[idx],j[idx]),y[idx])
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
@@ -5081,7 +5131,7 @@ if __name__ == "__main__":
     ref = tasks.add_parser("reference-fit")
     for name in ("normal","cache","destination"):
         ref.add_argument(name,type=Path)
-    ref.add_argument("--mode",choices=("genuine","blind","semantic"),required=True)
+    ref.add_argument("--mode",choices=("genuine","blind","semantic","bank","bank-semantic"),required=True)
     ref.add_argument("--steps",type=int,default=32768)
     ref.add_argument("--batch",type=int,default=1024)
     ref.add_argument("--width",type=int,default=64)
