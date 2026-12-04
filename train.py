@@ -5242,6 +5242,77 @@ def evaluate_references(anchor,normal,cache,destination,paths):
     confirm_ec(anchor,normal,destination,contributions,meta,start,'local',names)
 
 
+class ReferenceModel(AdditiveModel):
+    """Shape-free scoring with an R2 verifier and no parallel C or L evaluation."""
+    def joint_excess(self,values,sample,encoded):
+        rows=np.arange(len(values))
+        context=neighbor_design(sample,encoded,rows).astype(np.float32)
+        xyzi=sample['xyzi'].detach().cpu().numpy()
+        physical=xyzi[:,2:4]
+        moments=np.column_stack((physical,physical**2))
+        neighborhood=np.column_stack([surrounding_context(xyzi[:,:3],moments,width,rows)[0]
+                                      for width in (.75,2.25)])
+        ids=encoded['joint_references']
+        ranges=sample['xyzi'][:,:3].norm(dim=1)
+        verifier=self.core.verifier if isinstance(self.core,JointVerifier) else self.core
+        distances=np.zeros((len(rows),ids.shape[1]))
+        if isinstance(verifier,ReferenceVerifier):
+            memory=self.joint_memory
+            joint=self.joint_features(encoded['appearance'],encoded['geometry'])
+            transformed=((joint.double().cpu()-memory.center.cpu())/memory.scale.cpu()) @ memory.transform.cpu()
+            bank=memory.bank.cpu()
+            distances=torch.cat([(q[:,None]-bank[j]).norm(dim=2) for q,j in
+                                 zip(transformed.split(4096),ids.cpu().split(4096))]).numpy()
+        x=torch.as_tensor(reference_inputs(dict(context=context,physical=neighborhood,ranges=ranges.cpu().numpy(),
+                                                distances=distances)),device=values.device)
+        center=torch.cat([F.normalize(encoded[k],dim=1) for k in ('appearance','geometry')],dim=1)
+        error=self.neighbor_residual(context,center)
+        if isinstance(self.core,JointVerifier):
+            d=(values[:,3]-self.score_quantiles[3,3])/(self.score_quantiles[3,2]-self.score_quantiles[3,0])
+            e=(error-self.neighbor_quantiles[3])/(self.neighbor_quantiles[2]-self.neighbor_quantiles[0])
+            # Each marginal shift sees only its own channel. A/G never enter these three branches.
+            z=torch.stack((torch.zeros_like(d),torch.zeros_like(d),d,e),1).float()
+            return torch.cat([self.core(a,b,c) for a,b,c in zip(x.split(4096),ids.split(4096),z.split(4096))]).double()
+        pred=torch.cat([self.core(a,b) for a,b in zip(x.split(4096),ids.split(4096))]).cpu().numpy()
+        knots,levels=self.normal_map
+        c=torch.from_numpy(levels[(knots.searchsorted(pred,side='right')-1).clip(min=0)]).to(values.device)
+        return SERVE.joint_excess(self,values,sample,encoded)+(normal_excess(error,self.neighbor_quantiles).double()+c)
+
+
+def load_reference_model(path,scales,checkpoint):
+    import json
+    p.seed_all(p.SEED)
+    torch.set_num_threads(p.THREADS)
+    torch.backends.cuda.matmul.allow_tf32=False
+    torch.backends.cudnn.allow_tf32=False
+    model=ReferenceModel().cuda().eval()
+    model.load_state_dict(torch.load(checkpoint,map_location='cpu',weights_only=True))
+    if p.digest(checkpoint)!=p.paper_config()['model_sha256']:
+        raise ValueError('Reference learner expects the retained frozen host')
+    model.include_shape=False
+    del model.fine_support, model.conditional
+    info=json.loads((path/'fit.json').read_text())
+    if info['mode'] in ('staged','joint'):
+        parent=path.parent/info['parent']
+        if p.digest(parent/'core.pt')!=info['parent_checkpoint']:
+            raise ValueError('Joint verifier parent changed')
+        verifier,_=restore_reference(parent)
+        readout,_,_,calibration=load_evidence_core(p.ROOT/'assets/runs/r1-marginal-hinge/core.pt')
+        model.core=JointVerifier(verifier,readout,*calibration[2]).cuda()
+        model.core.load_state_dict(torch.load(path/'core.pt',map_location='cuda',weights_only=True)['state'])
+    else:
+        name=path.name.removeprefix('r2-')
+        if scales is None:
+            raise ValueError('This verifier requires --reference-scales from its matched normal calibration')
+        report=json.loads((scales.parent/'result.json').read_text())
+        if report['fits'][name]['checkpoint']!=p.digest(path/'core.pt'):
+            raise ValueError('Normal scale map belongs to another verifier')
+        model.core,_=restore_reference(path)
+        with np.load(scales) as archive:
+            model.normal_map=archive[name]
+    return model.eval()
+
+
 def anchor_diagnostics(directory):
     """Evaluate fixed A/G controls and describe verifier overlap on the same official point identities."""
     labels = np.load(directory/'labels.npy', mmap_mode='r')
@@ -5293,6 +5364,8 @@ if __name__ == "__main__":
     score.add_argument("output", type=Path)
     score.add_argument("--checkpoint", type=Path, default=p.ROOT / "model.pt")
     readout=score.add_mutually_exclusive_group()
+    readout.add_argument("--reference-core",type=Path,help="Use the fitted R2 verifier directory")
+    score.add_argument("--reference-scales",type=Path,help="Normal C scale map from the matched R2 evaluation")
     readout.add_argument("--core",type=Path,help="Use a normal-trained R1 core")
     readout.add_argument("--verification",choices=("original","additive","ec"),default="original")
     tasks.add_parser("refit", help="Reproduce the final fitting stages").add_argument("checkpoint", type=Path)
@@ -5402,7 +5475,11 @@ if __name__ == "__main__":
         elif args.task == "development-support":
             development_support(args.directory)
         elif args.task == "predict":
-            scores = predict(load_scoring_model(args.checkpoint,args.verification,args.core), args.scan)
+            if args.reference_core:
+                model=load_reference_model(args.reference_core,args.reference_scales,args.checkpoint)
+            else:
+                model=load_scoring_model(args.checkpoint,args.verification,args.core)
+            scores = predict(model,args.scan)
             with args.output.open("xb") as handle:
                 scores.tofile(handle)
         elif args.task == "validate":
