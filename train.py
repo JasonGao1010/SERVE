@@ -3745,7 +3745,7 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
             stats[k]['calibration']=dict(points=sum(map(len,blocks)),opposite_fpr=[
                 float((blocks[1-j]>v).mean()) for j,v in enumerate(cutoffs)])
     intervals={k+'-'+b:np.quantile((boot[k]-boot[b])[1:],[.025,.5,.975]).tolist()
-               for k in boot for b in ('original','additive','guided') if k!=b}
+               for k in boot for b in ('original','additive','guided') if k!=b and b in boot}
     p.write_json(destination/'result.json',dict(**meta,statistics=stats,paired_ap=intervals,
                  instances=int(len(np.unique(instances[pos&(instances!=0)]))),boundary_normals=int((~pos&masks['boundary']).sum()),
                  cohorts={k:int((m&pos).sum()) for k,m in masks.items() if k!='boundary'},
@@ -3894,6 +3894,123 @@ def verifier_diagnostics(anchor, fitted, destination):
                  peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
 
 
+class AdditiveModel(Model):
+    """Archive-compatible additive readouts. The E+C path omits local shape support."""
+
+    def encode_view(self, sample, positions):
+        if self.include_shape:
+            return super().encode_view(sample,positions)
+        encoded = SERVE.encode(self,sample,positions)
+        # The two-view wrapper passes this field through. E+C has no shape consumer.
+        encoded['shallow'] = None
+        return encoded
+
+    def joint_excess(self, values, sample, encoded):
+        if self.include_shape:
+            evidence = encoded.setdefault('evidence',{})
+            super().joint_excess(values,sample,encoded)
+            return evidence['D']+(evidence['E'].double()+evidence['C']+evidence['L'])
+        rows = np.arange(len(values))
+        design = neighbor_design(sample,encoded,rows)
+        target = torch.cat([F.normalize(encoded[k],dim=1) for k in ('appearance','geometry')],dim=1)
+        context = torch.as_tensor(design,device=target.device,dtype=target.dtype)
+        error = normal_excess(self.neighbor_residual(context,target),self.neighbor_quantiles)
+        distance = torch.linalg.vector_norm(sample['xyzi'][:,:3],dim=1)
+        support = torch.cat([self.conditional.surprise(c,r,ids) for c,r,ids in zip(
+            context.split(8192),distance.split(8192),encoded['joint_references'].split(8192))])
+        return SERVE.joint_excess(self,values,sample,encoded)+(error.double()+normal_excess(support,self.conditional.quantiles))
+
+
+def load_scoring_model(checkpoint, verification):
+    if verification=='original':
+        return load_model(checkpoint)
+    p.seed_all(p.SEED)
+    torch.set_num_threads(p.THREADS)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    model = AdditiveModel().cuda().eval()
+    model.load_state_dict(torch.load(checkpoint,map_location='cpu',weights_only=True),strict=True)
+    model.include_shape = verification=='additive'
+    if not model.include_shape:
+        del model.fine_support
+    return model
+
+
+@torch.inference_mode()
+def confirm_ec(anchor,normal,destination):
+    """Score the E+C ablation with fixed evidence; check live inference against its replay."""
+    import subprocess,time
+    start=time.perf_counter()
+    revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+    destination.mkdir(parents=True,exist_ok=False)
+    manifest=p.screen_population()
+    dataset=p.Scans(manifest)
+    labels=np.load(anchor/'labels.npy',mmap_mode='r')
+    models={k:load_scoring_model(p.ROOT/'model.pt',k) for k in ('ec','additive')}
+    scores={k:np.empty(len(labels),np.float32) for k in models}
+    def evaluate(sh,near):
+        base=sh['A']+sh['G']
+        return {k:(base+spatial_median(sh['D']+v,near)).astype(np.float32) for k,v in
+                [('ec',sh['E'].astype(np.float64)+sh['C']),('additive',additive_verifier(sh))]}
+    calibration={k:[] for k in models}
+    for i in CAL_FRAMES:
+        with np.load(normal/f'calibration-{i:04}.npz') as sh:
+            if sh['producer_source'].item()!=p.producer_source():
+                raise ValueError('Calibration producer changed')
+            for k,x in evaluate(sh,sh['support']).items():
+                calibration[k].append(x[sh['eligible']])
+    offsets=[0]
+    masks={k:np.empty(len(labels),bool) for k in ('multiple','confident','boundary')}
+    ag={k:np.empty(len(labels)) for k in ('A','G')}
+    instances=np.empty(len(labels),np.int64)
+    verified=[]
+    for i,record in enumerate(dataset.records):
+        path=anchor/f'{i:04}.npz'
+        raw=dataset[i]
+        with np.load(path) as sh,np.load(anchor/'support'/path.name) as sp:
+            if (sp['anchor_sha256'].item()!=p.digest(path) or sh['producer_source'].item()!=p.producer_source()
+                    or not np.array_equal(sh['slots'],raw['slots'])):
+                raise ValueError('Cached evidence differs from frozen observations')
+            rows=sp['eligible']
+            offsets.append(offsets[-1]+len(rows))
+            sl=slice(offsets[-2],offsets[-1])
+            if not np.array_equal(raw['targets'][rows],labels[sl]):
+                raise ValueError('Eligible rows changed')
+            full=evaluate(sh,sp['support'])
+            for k,x in full.items():
+                scores[k][sl]=x[rows]
+            cls=sh['semantic']
+            near,dist=other_neighbors(raw['xyzi'][:,:3],8)
+            masks['boundary'][sl]=((cls[near]!=cls[:,None])&(dist<=1.)).any(1)[rows]
+            masks['multiple'][sl]=sum((sh[k][rows]>0).astype(int) for k in ('E','C','L'))>=2
+            masks['confident'][sl]=sh['confidence'][rows]>=.9
+            for k in ag:
+                ag[k][sl]=sh[k][rows]
+            ids=raw['instance'][rows].astype(np.int64)
+            instances[sl]=np.where(ids>0,(i+1)*65536+ids,0)
+            if i in (0,len(dataset)//2,len(dataset)-1):
+                sample=p.to_device(p.voxelize(raw['xyzi']),'cuda')
+                for repeat in range(3):
+                    for k in (tuple(models) if repeat%2 else reversed(models)):
+                        torch.cuda.synchronize()
+                        before=time.perf_counter()
+                        pred=models[k].predict(sample)
+                        torch.cuda.synchronize()
+                        elapsed=time.perf_counter()-before
+                        if not (np.array_equal(pred['score'].cpu().numpy(),full[k])
+                                and np.array_equal(pred['semantic'].cpu().numpy(),cls)):
+                            raise ValueError(f'Live {k} differs from frozen replay on scan {i}')
+                        if repeat:
+                            verified.append(dict(scan=i,points=len(cls),model=k,seconds=elapsed))
+    if offsets[-1]!=len(labels):
+        raise ValueError('Incomplete Dev-192')
+    a,g=[v>fpr_cutoff(v,labels) for v in ag.values()]
+    masks.update(appearance=a&~g,geometry=g&~a,both=a&g,neither=~a&~g)
+    verification_report(destination,anchor,scores,labels,offsets,dataset.records,calibration,masks,instances,
+                        dict(revision=revision,checkpoint=p.paper_config()['model_sha256'],
+                             producer_source=p.producer_source(),live=verified),start)
+
+
 def anchor_diagnostics(directory):
     """Evaluate fixed A/G controls and describe verifier overlap on the same official point identities."""
     labels = np.load(directory/'labels.npy', mmap_mode='r')
@@ -3944,6 +4061,7 @@ if __name__ == "__main__":
     score.add_argument("scan", type=Path)
     score.add_argument("output", type=Path)
     score.add_argument("--checkpoint", type=Path, default=p.ROOT / "model.pt")
+    score.add_argument("--verification",choices=("original","additive","ec"),default="original")
     tasks.add_parser("refit", help="Reproduce the final fitting stages").add_argument("checkpoint", type=Path)
     validate = tasks.add_parser("validate", help="Evaluate the retained checkpoint on a fixed population")
     validate.add_argument("directory", type=Path)
@@ -3959,6 +4077,9 @@ if __name__ == "__main__":
     diagnostics = tasks.add_parser("verify-diagnostics")
     for name in ("anchor","fitted","destination"):
         diagnostics.add_argument(name,type=Path)
+    confirm = tasks.add_parser("confirm-ec")
+    for name in ("anchor","normal","destination"):
+        confirm.add_argument(name,type=Path)
     verifier = tasks.add_parser("verify")
     for name in ("anchor","normal","destination"):
         verifier.add_argument(name,type=Path)
@@ -3977,6 +4098,8 @@ if __name__ == "__main__":
             anchor_diagnostics(args.directory)
         elif args.task == "verify-diagnostics":
             verifier_diagnostics(args.anchor,args.fitted,args.destination)
+        elif args.task == "confirm-ec":
+            confirm_ec(args.anchor,args.normal,args.destination)
         elif args.task == "verify":
             unified_verify(args.anchor,args.normal,args.destination,args.probe)
         elif args.task == "compare":
@@ -3986,7 +4109,7 @@ if __name__ == "__main__":
         elif args.task == "development-support":
             development_support(args.directory)
         elif args.task == "predict":
-            scores = predict(load_model(args.checkpoint), args.scan)
+            scores = predict(load_scoring_model(args.checkpoint,args.verification), args.scan)
             with args.output.open("xb") as handle:
                 scores.tofile(handle)
         elif args.task == "validate":
