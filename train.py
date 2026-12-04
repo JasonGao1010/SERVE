@@ -6747,13 +6747,140 @@ class ConditionalTemplates(nn.Module):
         return (da+dg)*.5
 
 
+
+def context_features(xyzi,features,rows):
+    """Two leave-one-return-out averages of native features over occupied metric cells."""
+    xyz = xyzi[:,:3].astype(np.float64)
+    # A scan-level length depends only on measured spacing and never on query selection.
+    anchor = np.linspace(0,len(xyz)-1,min(2048,len(xyz)),dtype=np.int64)
+    distances = cKDTree(xyz).query(xyz[anchor],k=min(9,len(xyz)),workers=4)[0]
+    radius = np.median(np.atleast_2d(distances)[:,-1])
+    output = []
+    for width in (4*radius,12*radius):
+        cell = np.floor(xyz/max(width,1e-6)).astype(np.int64)
+        order = np.lexsort(cell.T)
+        ordered = cell[order]
+        starts = np.r_[True,np.any(ordered[1:]!=ordered[:-1],axis=1)]
+        begin = np.flatnonzero(starts)
+        ids = np.empty(len(xyz),np.int64)
+        ids[order] = np.cumsum(starts)-1
+        counts = np.diff(np.r_[begin,len(xyz)])[ids[rows]]-1
+        sums = np.add.reduceat(features[order],begin,axis=0,dtype=np.float64)[ids[rows]]
+        output.append(((sums-features[rows])/counts.clip(1)[:,None]).astype(np.float32))
+    return np.concatenate(output,axis=1)
+
+
+@torch.inference_mode()
+def cache_forward_context(cache,destination):
+    import inspect,hashlib
+    destination.mkdir(parents=True,exist_ok=True)
+    host = interface_host('lite')
+    for i,record in enumerate(p.stu_normal_split()[0].records[:350]):
+        if i%50==0:
+            p.disk_check((350-i)*2_500_000,destination)
+        path = destination/f'fit-{i:04}.npz'
+        with np.load(cache/path.name) as sh:
+            if sh['producer']!=forward_source() or sh['scan']!=record['scan_sha256']:
+                raise ValueError('Native observation producer changed')
+            source = hashlib.sha256(inspect.getsource(context_features).encode()).hexdigest()
+            identity = dict(source=source,scan=record['scan_sha256'],slots=sh['slots'],host=sh['host'])
+            if path.exists():
+                with np.load(path) as old:
+                    if any(not np.array_equal(old[k],v) for k,v in identity.items()):
+                        raise ValueError('Context identities changed')
+                continue
+            raw = p.read_normal_record(record)
+            rows = np.searchsorted(raw['slots'],sh['slots'])
+            sample = p.to_device(p.voxelize(raw['xyzi']),'cuda')
+            a = host.semantic.backbone_features(sample).cpu().numpy()
+            if not np.array_equal(sh['a'],a[rows]):
+                raise ValueError('Context and cached center features disagree')
+            publish_shard(path,dict(**identity,context=context_features(raw['xyzi'],a,rows)))
+        if i%50==0:
+            print('Forward context scan',i,flush=True)
+
+
+class ContextTemplates(nn.Module):
+    """Multiple normal modes per class with a fixed observed-coordinate residual.
+
+    Angular feature normalization precedes pooled within-class whitening. A local
+    set of normal templates competes with raw physical and contextual semantic tokens.
+    Positive query-template distances can add across modalities without an upper cap.
+    """
+    def __init__(self,inputs,classes,mode,width=64):
+        super().__init__()
+        self.mode = mode
+        self.native = inputs//3
+        self.classes = classes
+        self.components = 8
+        self.register_buffer('center',torch.zeros(inputs))
+        self.register_buffer('scale',torch.ones(inputs))
+        self.register_buffer('whiten',torch.eye(self.native))
+        self.keys = nn.Parameter(torch.zeros(classes*self.components,self.native))
+        self.descriptor = network(self.native,width*2,width)
+        self.physical = network(4,width,width)
+        self.geometry = network(2*width,width,width)
+        self.attention = nn.MultiheadAttention(width,4,batch_first=True)
+        self.update = network(width,width*2,width)
+        self.physical_key = nn.Linear(width,width)
+        self.semantic_key = nn.Linear(width,width)
+
+    @torch.no_grad()
+    def initialize(self,a,g,y,classes):
+        z = F.normalize(a[:,:self.native]).double()
+        cov = z.new_zeros((self.native,self.native))
+        for c in classes:
+            values = z[y==c]
+            residual = values-values.mean(0)
+            cov += residual.T@residual
+        cov /= (y>=0).sum()
+        eig,vec = torch.linalg.eigh(cov)
+        self.whiten.copy_((vec*(.98*eig+.02*eig.mean()).rsqrt())@vec.T)
+        z = z.float()@self.whiten
+        for j,c in enumerate(classes):
+            values = z[y==c]
+            indices = torch.linspace(0,len(values)-1,self.components,device=z.device).long()
+            centers = values[indices]
+            for _ in range(8):
+                assignment = torch.cdist(values,centers).argmin(1)
+                centers = torch.stack([values[assignment==k].mean(0) if (assignment==k).any() else center
+                                       for k,center in enumerate(centers)])
+            self.keys[j*self.components:(j+1)*self.components].copy_(centers)
+
+    def forward(self,a,g,disrupt=False):
+        native = F.normalize(a.reshape(len(a),3,self.native),dim=-1)@self.whiten
+        center = native[:,0]
+        raw = torch.cdist(center,self.keys).square()/self.native
+        selected = raw.topk(6,largest=False).indices
+        desc = self.descriptor(self.keys)
+        tokens = self.descriptor(native)
+        if self.mode=='center-modes':
+            tokens = tokens[:,:1]
+        point = self.physical(g)
+        geometry = self.geometry(torch.cat((point[:,:6].amax(1),point[:,6:].amax(1)),1))
+        # All selected template, semantic and physical tokens share the attention block.
+        observations = torch.cat((tokens,geometry[:,None]),1)
+        joined = torch.cat((observations,desc[selected]),1)
+        state = joined+self.attention(joined,joined,joined,need_weights=False)[0]
+        state = state+self.update(state)
+        da = (F.normalize(self.semantic_key(state[:,0]),dim=-1)@F.normalize(desc,dim=-1).T)
+        dg = (F.normalize(self.physical_key(state[:,observations.shape[1]-1]),dim=-1)@F.normalize(desc,dim=-1).T)
+        if disrupt:
+            dg = dg.roll(self.components,-1)
+        # Preserve the absolute residual to real normal descriptors at every update.
+        energy = raw + (1-da) + (1-dg)
+        return energy.reshape(len(a),self.classes,self.components).amin(-1)
+
+
 def make_forward(inputs,classes,mode):
+    if mode in ('context-modes','center-modes'):
+        return ContextTemplates(inputs,classes,mode)
     if mode=='conditional':
         return ConditionalTemplates(inputs,classes,mode)
     return ForwardTemplates(inputs,classes,mode)
 
 
-def fit_forward(cache, destination, mode, seed, steps, compact, classification):
+def fit_forward(cache, destination, mode, seed, steps, compact, classification, context=None):
     import time, json
     start = time.perf_counter()
     p.seed_all(seed)
@@ -6765,7 +6892,15 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification):
             if (sh['scan'] != records[i]['scan_sha256'] or sh['labels'] != records[i]['label_sha256']
                     or sh['producer'] != forward_source() or sh['host'] != p.paper_config()['model_sha256']):
                 raise ValueError('Forward input producer or normal population changed')
-            groups[int(i%10 == 9)].append(tuple(sh[k] for k in ('a','g','y')))
+            a = sh['a']
+            if mode in ('context-modes','center-modes'):
+                import inspect,hashlib
+                with np.load(context/f'fit-{i:04}.npz') as extra:
+                    if (not np.array_equal(sh['slots'],extra['slots']) or sh['host']!=extra['host']
+                            or sh['scan']!=extra['scan'] or extra['source']!=hashlib.sha256(inspect.getsource(context_features).encode()).hexdigest()):
+                        raise ValueError('Context cache and normal queries differ')
+                    a = np.concatenate((a,extra['context']),axis=1)
+            groups[int(i%10 == 9)].append((a,sh['g'],sh['y']))
     train, probe = [tuple(torch.from_numpy(np.concatenate(v)).cuda() for v in zip(*group)) for group in groups]
     del groups
     a,g,y = train
@@ -6773,7 +6908,7 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification):
     model = make_forward(a.shape[1], len(classes), mode).cuda()
     model.center.copy_(a.mean(0))
     model.scale.copy_(a.std(0).clamp_min(1e-5))
-    if mode=="conditional":
+    if hasattr(model,"initialize"):
         model.initialize(a,g,y,classes)
     opt = torch.optim.AdamW(model.parameters(), lr=.001)
     def labeled(data):
@@ -6826,6 +6961,16 @@ def forward_score(model,a,g,disrupt=False):
     return distances
 
 
+def forward_observation_batch(host,xyzi,rows,model):
+    if isinstance(model,ContextTemplates):
+        a,g = forward_inputs(host,xyzi,np.arange(len(xyzi)))
+        context = context_features(xyzi,a,rows)
+        a,g = np.concatenate((a[rows],context),axis=1),g[rows]
+    else:
+        a,g = forward_inputs(host,xyzi,rows)
+    return torch.from_numpy(a).cuda(),torch.from_numpy(g).cuda()
+
+
 @torch.inference_mode()
 def evaluate_forward(paths,destination):
     import time, resource
@@ -6850,7 +6995,7 @@ def evaluate_forward(paths,destination):
     seconds = []
     def measure(raw,rows):
         t = time.perf_counter()
-        a,g = (torch.from_numpy(v).cuda() for v in forward_inputs(host,raw['xyzi'],rows))
+        a,g = forward_observation_batch(host,raw['xyzi'],rows,models[primary])
         d = forward_score(models[primary],a,g)
         torch.cuda.synchronize()
         seconds.append(time.perf_counter()-t)
@@ -7051,11 +7196,15 @@ if __name__ == "__main__":
     forward_fit = tasks.add_parser("forward-fit")
     forward_fit.add_argument("cache",type=Path)
     forward_fit.add_argument("destination",type=Path)
-    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional"))
+    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes"))
     forward_fit.add_argument("--steps",type=int,default=2048)
+    forward_fit.add_argument("--context",type=Path)
     forward_fit.add_argument("--classification",type=float,default=1.)
     forward_fit.add_argument("--compact",type=float,default=1.)
     forward_fit.add_argument("--seed",type=int,default=206)
+    ctx = tasks.add_parser("forward-context")
+    ctx.add_argument("cache",type=Path)
+    ctx.add_argument("destination",type=Path)
     forward_eval = tasks.add_parser("forward-evaluate")
     forward_eval.add_argument("destination",type=Path)
     forward_eval.add_argument("fits",type=Path,nargs="+")
@@ -7063,10 +7212,12 @@ if __name__ == "__main__":
     with threadpool_limits(limits=p.THREADS):
         if args.task == "forward-cache":
             forward_data(args.destination)
+        elif args.task == "forward-context":
+            cache_forward_context(args.cache,args.destination)
         elif args.task == "forward-evaluate":
             evaluate_forward(args.fits,args.destination)
         elif args.task == "forward-fit":
-            fit_forward(args.cache,args.destination,args.mode,args.seed,args.steps,args.compact,args.classification)
+            fit_forward(args.cache,args.destination,args.mode,args.seed,args.steps,args.compact,args.classification,args.context)
         elif args.task == "interface-cache":
             interface_cache(args.destination)
         elif args.task == "interface-cost":
@@ -7121,9 +7272,9 @@ if __name__ == "__main__":
                     scores = np.zeros(len(points),np.float32)
                     if observed.any():
                         rows = np.arange(observed.sum())
-                        inputs = forward_inputs(interface_host('lite'),points[observed],rows)
-                        a,g = (torch.from_numpy(v).cuda() for v in inputs)
-                        scores[observed] = forward_score(restore_forward(args.forward_core),a,g).amin(1).cpu().numpy()
+                        model = restore_forward(args.forward_core)
+                        a,g = forward_observation_batch(interface_host('lite'),points[observed],rows,model)
+                        scores[observed] = forward_score(model,a,g).amin(1).cpu().numpy()
                 else:
                     scores=predict_interface(args.interface_core,args.scan)
                 with args.output.open("xb") as handle:
