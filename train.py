@@ -7375,7 +7375,7 @@ class LatentSupport(RelationalTemplates):
         rg = torch.log1p(self.distance(vg,self.latent_keys_g)/self.latent_radius[1])
         native = (a[:,:self.native]-self.center[:self.native])/self.scale[:self.native]
         rn = torch.log1p(self.distance(native,self.latent_native_keys)/self.latent_radius[2])
-        ea = (ra+rn)*.5
+        ea = rn if self.mode=='strong-latent-native' else (ra+rn)*.5
         eg = -(-8*rg).log_softmax(1)/8
         cost = (ea+(eg.roll(self.components,1) if disrupt else eg))*.5
         result = cost.reshape(len(a),self.classes,self.components).amin(2)
@@ -7398,7 +7398,7 @@ def strong_observed_inputs(obs,rows):
 
 
 def make_forward(inputs,classes,mode,native_width=None):
-    if mode in ('strong-latent','strong-latent-blind'):
+    if mode in ('strong-latent','strong-latent-blind','strong-latent-native'):
         return LatentSupport(inputs,classes,mode,native_width)
     if mode.startswith('strong-relation'):
         return RelationalTemplates(inputs,classes,mode,native_width)
@@ -7471,7 +7471,8 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
     if parent is not None:
         saved = torch.load(parent/'core.pt',map_location='cpu',weights_only=True)
         enroll = (mode,saved['mode']) in (('strong-latent','strong-relation'),('strong-latent-blind','strong-relation-blind'))
-        if ((saved['mode']!=mode and not enroll) or saved['host']!=host_id or saved['inputs']!=a.shape[1]
+        native_readout = mode=='strong-latent-native' and saved['mode']=='strong-latent'
+        if ((saved['mode']!=mode and not (enroll or native_readout)) or saved['host']!=host_id or saved['inputs']!=a.shape[1]
                 or not torch.equal(classes.cpu(),saved['classes'])):
             raise ValueError('Parent model, vocabulary or host differs')
         missing,unexpected = model.load_state_dict(saved['state'],strict=not enroll)
@@ -7480,7 +7481,7 @@ def fit_forward(cache, destination, mode, seed, steps, compact, classification, 
                 raise ValueError('Incomplete relational parent')
             model.eval().initialize_latent(a,g,y,classes)
             model.train()
-    elif mode in ('strong-latent','strong-latent-blind'):
+    elif mode in ('strong-latent','strong-latent-blind','strong-latent-native'):
         raise ValueError('Latent support requires a normal-trained relational initialization')
     elif hasattr(model,"initialize"):
         model.initialize(a,g,y,classes)
@@ -8006,7 +8007,7 @@ if __name__ == "__main__":
     forward_fit = tasks.add_parser("forward-fit")
     forward_fit.add_argument("cache",type=Path)
     forward_fit.add_argument("destination",type=Path)
-    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional","public-wide","public-modes-wide","strong-joint","strong-unguided","strong-appearance","strong-geometry","strong-relation","strong-relation-blind","strong-relation-prior","strong-latent","strong-latent-blind"))
+    forward_fit.add_argument("mode",choices=("joint","appearance","geometry","unguided","conditional","context-modes","center-modes","unguided-modes","public-joint","public-appearance","public-geometry","public-unguided","public-metadata","public-modes","public-mode-unguided","public-mode-center","public-conditional","public-wide","public-modes-wide","strong-joint","strong-unguided","strong-appearance","strong-geometry","strong-relation","strong-relation-blind","strong-relation-prior","strong-latent","strong-latent-blind","strong-latent-native"))
     forward_fit.add_argument("--steps",type=int,default=2048)
     forward_fit.add_argument("--context",type=Path)
     forward_fit.add_argument("--parent",type=Path)
