@@ -6299,24 +6299,34 @@ def load_interface(path):
 
 
 
+class LiteHost(nn.Module):
+    """Return point-aligned decoded features and unchanged two-view class logits."""
+    def __init__(self):
+        super().__init__()
+        path=p.ROOT/'model.pt'
+        if p.digest(path)!=p.paper_config()['model_sha256']:
+            raise ValueError('Frozen LitePT weights changed')
+        self.semantic=NormalHypothesis('semantic')
+        state=torch.load(path,map_location='cpu',weights_only=True)
+        self.semantic.load_state_dict({k.removeprefix('appearance.'):v for k,v in state.items() if k.startswith('appearance.')})
+        self.semantic.configure_backbone(frozen=True,eval_mode=True)
+        self.cuda().eval().requires_grad_(False)
+
+    def forward(self,xyzi):
+        return lite_interface(self.semantic,xyzi)
+
+
 def interface_host(name):
     torch.set_num_threads(p.THREADS)
     torch.backends.cuda.matmul.allow_tf32=False
     torch.backends.cudnn.allow_tf32=False
-    if name=='lite':
-        path=p.ROOT/'model.pt'
-        if p.digest(path)!=p.paper_config()['model_sha256']:
-            raise ValueError('Frozen LitePT weights changed')
-        host=NormalHypothesis('semantic')
-        state=torch.load(path,map_location='cpu',weights_only=True)
-        host.load_state_dict({k.removeprefix('appearance.'):v for k,v in state.items() if k.startswith('appearance.')})
-        host.configure_backbone(frozen=True,eval_mode=True)
-        return host.cuda().eval().requires_grad_(False)
-    return SqueezeHost()
+    return {'lite':LiteHost,'squeeze':SqueezeHost}[name]()
 
 
 def live_interface_inputs(host,xyzi):
-    a,logits=host(xyzi) if isinstance(host,SqueezeHost) else lite_interface(host,xyzi)
+    a,logits=host(xyzi)
+    if a.ndim!=2 or logits.ndim!=2 or len(a)!=len(xyzi) or len(logits)!=len(xyzi):
+        raise ValueError('Host features and native logits must follow the original observed return order')
     patch=torch.from_numpy(raw_patch(xyzi,np.arange(len(xyzi)))).cuda()
     return a,patch,logits
 
