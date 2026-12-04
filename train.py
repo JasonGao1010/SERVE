@@ -4515,6 +4515,11 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
         raise ValueError('Incomplete Dev-192')
     a,g=[v>fpr_cutoff(v,labels) for v in ag.values()]
     masks.update(appearance=a&~g,geometry=g&~a,both=a&g,neither=~a&~g)
+    if component=='interface':
+        # Define modality cohorts with their own independently fitted alarms,
+        # at the same empirical inlier budget as the historical A/G cohorts.
+        a,g=[scores[k]>fpr_cutoff(scores[k],labels,10000) for k in ('appearance-206','geometry-206')]
+        masks.update(host_appearance_only=a&~g,host_geometry_only=g&~a,host_both=a&g,host_neither=~a&~g)
     verification_report(destination,anchor,scores,labels,offsets,dataset.records,calibration,masks,instances,
                         dict(**(meta or {}),checkpoint=p.paper_config()['model_sha256'],
                              producer_source=p.producer_source(),live=verified,revision=(meta or {}).get('launch_revision',revision)),start)
