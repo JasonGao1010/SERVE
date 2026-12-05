@@ -486,6 +486,16 @@ def normal_populations():
     )
 
 
+def normal_queries(frame_index, raw):
+    """Select the fixed 4,096 binary inlier queries in observed-return order.
+
+    raw["allowed"][rows] separately supplies any mapped fine-class targets.
+    Keep unmapped rows in normal support losses, with no fine-class target.
+    """
+    eligible = np.flatnonzero(raw["normal"])
+    return np.sort(np.random.default_rng([SEED, frame_index]).choice(eligible, 4096, replace=False))
+
+
 @dataclass(frozen=True)
 class SensorSpec:
     beam_count: int | None = None
@@ -505,6 +515,15 @@ class PointObservations:
     vocabulary: tuple[str, ...]
     intensity: np.ndarray | None = None
     sensor: SensorSpec = field(default_factory=SensorSpec)
+
+    def metric_returns(self):
+        """Raw metric XYZ and remission for an independent physical encoder.
+
+        XYZ, slot order and native outputs are unchanged. A missing remission
+        channel is represented by zero and remains identifiable via intensity.
+        """
+        remission = self.intensity if self.intensity is not None else np.zeros(len(self.ids), np.float32)
+        return np.column_stack((self.xyz, remission))
 
     def __post_init__(self):
         n = len(self.xyz)

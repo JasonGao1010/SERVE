@@ -1,4 +1,17 @@
-"""Native R3 pointwise enhancement and normal-only learning."""
+"""Unified normal template learning and the accepted Native R3 reference.
+
+The physical encoder attends to actual returns at three resolutions. PointNet++
+motivates the density-aware multiscale sets (arXiv:1706.02413). PTv3 motivates
+attention over spatially organized returns (arXiv:2312.10035v2). Here the
+neighborhoods are explicit metric neighbors with measured offsets. Appearance
+context and physical tokens exchange information with learned normal templates
+through three attention blocks. Affine coupling layers (Real NVP, arXiv:1605.08803)
+model absolute support with a tractable Jacobian. Component centers and widths
+are shared across queries, while context learns which explanations to favor.
+Native host receptive fields can overlap the target region even when explicit
+neighbor indices are disjoint. Likelihood describes the chosen measurements.
+Its relationship to STU anomaly ranking requires the full paired evaluation.
+"""
 
 import argparse
 import math
@@ -637,6 +650,10 @@ def load_model(path=ACCEPTED, *, init_seed=SEED):
     p.configure_runtime()
     p.seed_all(init_seed)
     saved = torch.load(path, map_location="cpu", weights_only=True)
+    if saved.get("kind") == "unified-atg":
+        model = UnifiedATG(saved["native_width"], saved["classes"]).cuda()
+        model.load_state_dict(saved["model"])
+        return model.eval()
     state = saved["model"]
     classes = state["input_mean"].numel() - 48 - 8
     model = NativeR3(saved["native_width"], classes).cuda().eval()
@@ -662,97 +679,344 @@ def load_model(path=ACCEPTED, *, init_seed=SEED):
     return model
 
 
-def native_learning(parent, destination, steps, seed):
-    """Learn how much a connected surface predicts about a repeated normal measurement."""
+class MetricNeighborhoods:
+    """Three spatial resolutions of real returns, with disjoint geometry targets."""
+
+    def __init__(self, obs):
+        self.xyzi = obs.metric_returns()
+        self.remission_present = float(obs.intensity is not None)
+        xyz = self.xyzi[:, :3]
+        self.references = [np.arange(len(xyz))]
+        for width in (0.35, 1.4):
+            cells = np.floor(xyz / width).astype(np.int64)
+            _, ids = np.unique(cells, axis=0, return_index=True)
+            self.references.append(ids)
+        self.trees = [cKDTree(xyz[ids]) for ids in self.references]
+        self.native = torch.cat((obs.features, obs.logits), 1)
+
+    def measurements(self, rows):
+        xyz = self.xyzi[:, :3]
+        center = xyz[rows]
+        contexts, patches = [], []
+        # The twelve nearest other returns supply the measured physical target.
+        # All explicit context neighborhoods exclude those returns and the query.
+        for level, (tree, refs) in enumerate(zip(self.trees, self.references)):
+            _, indices = tree.query(center, k=list(range(1, min(40, len(refs)) + 1)), workers=4)
+            ids = refs[indices]
+            if level == 0:
+                is_other = ids != rows[:, None]
+                first = np.argsort(~is_other, axis=1, kind="stable")[:, :min(12, len(refs) - 1)]
+                near = np.take_along_axis(ids, first, axis=1)
+                blocked = np.column_stack((rows, near))
+                delta = xyz[near] - center[:, None]
+                if not delta.shape[1]:
+                    delta = np.zeros((len(rows), 1, 3), dtype=np.float32)
+                shape = []
+                for count in (4, 8, 12):
+                    patch = delta[:, :count]
+                    # Orthogonal spreads in meters plus signed vertical asymmetry.
+                    horizontal = patch[:, :, :2]
+                    cov = horizontal.transpose(0, 2, 1) @ horizontal / patch.shape[1]
+                    eig = np.linalg.eigvalsh(cov).clip(min=0)
+                    z = patch[:, :, 2]
+                    shape.extend((np.log1p(np.sqrt(eig[:, 0])), np.log1p(np.sqrt(eig[:, 1])),
+                                  np.log1p(np.sqrt((z*z).mean(1))), np.arcsinh(z.mean(1))))
+                shape = np.stack(shape, axis=1).astype(np.float32)
+            valid = ~(ids[:, :, None] == blocked[:, None]).any(2)
+            select = np.argsort(~valid, axis=1, kind="stable")[:, :24]
+            chosen = np.take_along_axis(ids, select, axis=1)
+            mask = np.take_along_axis(valid, select, axis=1)
+            pad = 24 - chosen.shape[1]
+            if pad:
+                chosen = np.pad(chosen, ((0, 0), (0, pad)), mode="edge")
+                mask = np.pad(mask, ((0, 0), (0, pad)))
+            points = self.xyzi[chosen].copy()
+            points[:, :, :3] -= center[:, None]
+            token = np.concatenate((points, np.full_like(points[:, :, :1], self.remission_present),
+                                    mask[:, :, None]), axis=2).astype(np.float32)
+            patches.append(token * mask[:, :, None])
+            weights = self.native.new_tensor(mask, dtype=self.native.dtype)
+            contexts.append((self.native[chosen] * weights[:, :, None]).sum(1) /
+                            weights.sum(1, keepdim=True).clamp_min(1))
+        dev = self.native.device
+        return (self.native[rows], torch.as_tensor(shape, device=dev), torch.stack(contexts, 1),
+                torch.as_tensor(np.stack(patches, axis=1), device=dev))
+
+
+def attention_block(width, heads):
+    return nn.TransformerEncoderLayer(width, heads, 3 * width, dropout=0., activation="gelu",
+                                      batch_first=True, norm_first=True)
+
+
+class UnifiedATG(nn.Module):
+    """Conditional normal density of a center's semantic and physical measurements."""
+
+    def __init__(self, native_width, classes):
+        super().__init__()
+        self.native_width, self.classes = native_width, classes
+        inputs = native_width + classes
+        self.appearance_dims = min(24, inputs)
+        # An even latent width permits alternating invertible coordinate splits.
+        self.appearance_dims -= self.appearance_dims % 2
+        dims = self.appearance_dims + 12
+        width, modes = 192, 96
+        self.register_buffer("native_mean", torch.zeros(inputs))
+        self.register_buffer("native_scale", torch.ones(inputs))
+        self.register_buffer("basis", torch.eye(inputs)[:, :self.appearance_dims].clone())
+        self.register_buffer("shape_mean", torch.zeros(12))
+        self.register_buffer("shape_scale", torch.ones(12))
+        self.appearance = nn.Sequential(nn.Linear(inputs, width), nn.LayerNorm(width), nn.GELU(),
+                                        nn.Linear(width, width))
+        self.appearance_residual = network(width, 2 * width, width)
+        self.physical = network(5, 96, 96)
+        self.physical_pool = nn.Parameter(torch.randn(3, 1, 96) * 0.02)
+        self.surface_blocks = nn.ModuleList(attention_block(96, 4) for _ in range(2))
+        self.physical_project = nn.Linear(96, width)
+        self.roles = nn.Parameter(torch.randn(6, width) * 0.02)
+        self.templates = nn.Parameter(torch.randn(modes, width) * 0.02)
+        self.centers = nn.Parameter(torch.randn(modes, dims) * 0.02)
+        self.log_width = nn.Parameter(torch.zeros(modes, dims))
+        self.template_project = nn.Linear(dims, width)
+        self.interaction = nn.ModuleList(attention_block(width, 6) for _ in range(3))
+        self.context_norm = nn.LayerNorm(width)
+        self.template_prior = nn.Linear(width, 1)
+        self.couplings = nn.ModuleList(network(width + dims // 2, 256, dims) for _ in range(4))
+        for layer in self.couplings:
+            nn.init.zeros_(layer[-1].weight)
+            nn.init.zeros_(layer[-1].bias)
+
+    def observed(self, native, shape):
+        appearance = ((native - self.native_mean) / self.native_scale) @ self.basis
+        return torch.cat((appearance, (shape - self.shape_mean) / self.shape_scale), dim=1)
+
+    def context(self, semantic, physical):
+        batch = len(semantic)
+        a = self.appearance((semantic - self.native_mean) / self.native_scale)
+        a = a + self.appearance_residual(a)
+        points = self.physical(physical[:, :, :, :5])
+        cls = self.physical_pool.expand(batch, -1, -1, -1)
+        g = torch.cat((cls, points), dim=2).flatten(0, 1)
+        valid = F.pad(physical[:, :, :, 5].bool(), (1, 0), value=True).flatten(0, 1)
+        for block in self.surface_blocks:
+            g = block(g, src_key_padding_mask=~valid)
+        g = self.physical_project(g[:, 0].reshape(batch, 3, -1))
+        obs = torch.cat((a, g), dim=1) + self.roles
+        keys = self.templates + self.template_project(self.centers)
+        routing = obs.mean(1) @ keys.T / math.sqrt(keys.shape[1])
+        ids = routing.topk(12, dim=1).indices
+        tokens = torch.cat((obs, keys[ids]), dim=1)
+        for block in self.interaction:
+            tokens = block(tokens)
+        ctx = self.context_norm(tokens[:, :6].mean(1))
+        logits = routing.scatter_add(1, ids, self.template_prior(tokens[:, 6:]).squeeze(-1))
+        return ctx, logits.log_softmax(1)
+
+    def energy(self, native, shape, semantic, physical, *, template_donor=False):
+        y = self.observed(native, shape)
+        ctx, log_prior = self.context(semantic, physical)
+        log_det = y.new_zeros(len(y))
+        for layer in self.couplings:
+            left, right = y.chunk(2, dim=1)
+            log_scale, offset = layer(torch.cat((ctx, left), dim=1)).chunk(2, dim=1)
+            log_scale = log_scale.tanh()
+            y = torch.cat((right * log_scale.exp() + offset, left), dim=1)
+            log_det = log_det + log_scale.sum(1)
+        # Independent Student-t coordinates conditional on a shared template.
+        # Four swaps restore coordinate order. The fixed t3 normalization
+        # constant cancels from every score and training gradient.
+        scale = F.softplus(self.log_width) + 0.03
+        residual = (y[:, None] - self.centers) / scale
+        component = (2 * torch.log1p(residual.square() / 3) + scale.log()).sum(2)
+        if template_donor:
+            log_prior = log_prior.roll(1, dims=1)
+        logits = log_prior - component
+        return -logits.logsumexp(1) - log_det, logits.detach().argmax(1)
+
+    def predict(self, observations):
+        patches = MetricNeighborhoods(observations)
+        scores = []
+        for rows in np.array_split(np.arange(len(observations.ids)), max(1, math.ceil(len(observations.ids)/512))):
+            scores.append(self.energy(*patches.measurements(rows))[0])
+        return dict(score=torch.cat(scores), logits=observations.logits,
+                    semantic=observations.logits.argmax(1), slots=observations.ids)
+
+
+@torch.no_grad()
+def normal_measurements(records, host):
+    # Preallocate once. Cached arrays are raw observations and frozen host
+    # outputs, so every optimizer step recomputes all learned representations.
+    data = None
+    for j, (frame, record) in enumerate(records):
+        raw = p.read_normal_record(record)
+        obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
+        queries = p.normal_queries(frame, raw)
+        patches = MetricNeighborhoods(obs)
+        for k, rows in enumerate(np.array_split(queries, 8)):
+            batch = patches.measurements(rows)
+            if data is None:
+                data = [np.empty((len(records)*4096, *v.shape[1:]), np.float32) for v in batch]
+                widths = (obs.features.shape[1], len(obs.vocabulary))
+            start = j*4096 + k*512
+            for col, value in zip(data, batch):
+                col[start:start+len(rows)] = value.cpu().numpy()
+        if (j+1) % 50 == 0:
+            print(f"Frozen normal scans {j+1}/{len(records)}", flush=True)
+    return data, widths
+
+
+@torch.no_grad()
+def enroll_normal_modes(model, data, rng):
+    rows = rng.choice(len(data[0]), min(65536, len(data[0])), replace=False)
+    native, shape = (torch.from_numpy(col[rows]).cuda() for col in data[:2])
+    model.native_mean.copy_(native.mean(0))
+    model.native_scale.copy_(native.std(0).clamp_min(1e-4))
+    x = (native - model.native_mean) / model.native_scale
+    values, axes = torch.linalg.eigh(x.double().T @ x.double() / len(x))
+    keep = min(model.appearance_dims, len(values))
+    model.basis.copy_(axes[:, -keep:] / values[-keep:].clamp_min(1e-4).sqrt())
+    model.shape_mean.copy_(shape.mean(0))
+    model.shape_scale.copy_(shape.std(0).clamp_min(1e-3))
+    y = model.observed(native, shape)
+    centers = y[:len(model.centers)].clone()
+    for _ in range(8):
+        ids = torch.cdist(y, centers).argmin(1)
+        for i in range(len(centers)):
+            group = y[ids == i]
+            if len(group):
+                centers[i] = group.mean(0)
+    ids = torch.cdist(y, centers).argmin(1)
+    scales = torch.ones_like(centers)
+    for i in range(len(centers)):
+        group = y[ids == i]
+        if len(group) > 1:
+            scales[i] = group.std(0).clamp_min(0.1)
+    model.centers.copy_(centers)
+    positive = scales - 0.03
+    model.log_width.copy_(positive + torch.log(-torch.expm1(-positive)))
+    return dict(sampled=len(rows), occupied=int(ids.unique().numel()),
+                retained_native_variance=float(values[-keep:].sum()/values.sum()))
+
+
+def fit_unified(destination, seed, steps, seconds, resume=None):
     import resource
     import time
-    if destination.exists() or steps < 1:
-        raise ValueError("Training needs a fresh destination and positive update count")
+
+    if destination.exists() or min(steps, seconds) <= 0:
+        raise ValueError("Use a fresh destination and a positive fit allocation")
+    p.seed_all(seed)
     start = time.perf_counter()
-    model = load_model(parent, init_seed=seed)
-    host = p.FrozenHost()
     fit, probe, _ = p.normal_populations()
+    host = p.FrozenHost()
+    fit_data, widths = normal_measurements(fit, host)
+    probe_data, probe_widths = normal_measurements(probe, host)
+    if widths != probe_widths:
+        raise ValueError("Native interface changed across splits")
+    del host
+    rng = np.random.default_rng(seed)
+    model = UnifiedATG(*widths).cuda()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.00025, weight_decay=0.01)
+    previous_steps = 0
+    if resume:
+        saved = torch.load(resume, map_location="cpu", weights_only=True)
+        if saved.get("kind") != "unified-atg" or saved["seed"] != seed or "optimizer" not in saved:
+            raise ValueError("Resume requires a unified training checkpoint from the same seed")
+        model.load_state_dict(saved["model"])
+        optimizer.load_state_dict(saved["optimizer"])
+        previous_steps = saved["steps"]
+        rng.bit_generator.state = saved["rng"]
+        enrollment = saved["enrollment"]
+    else:
+        enrollment = enroll_normal_modes(model, fit_data, rng)
+
+    def batch(data, rows):
+        return tuple(torch.from_numpy(col[rows]).cuda() for col in data)
 
     @torch.no_grad()
-    def collect(records, *, donors=False):
-        samples = []
-        for i, record in records:
-            raw = p.read_normal_record(record)
-            rows = np.sort(np.random.default_rng([SEED,i]).choice(np.flatnonzero(raw["normal"]),4096,replace=False))
-            obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
-            details = {}
-            out = model.predict(obs,evidence=details)
-            point = details["point_before_region"][rows].cpu().numpy()
-            region = details["region"][rows].cpu().numpy()
-            semantic = out["semantic"].cpu().numpy()
-            voxels = region_measurements(obs.xyz, semantic, details["point_before_region"][:, 0].cpu().numpy(), voxel=True)[rows]
-            pose = raw["pose"]
-            world = obs.xyz[rows] @ pose[:3,:3].T + pose[:3,3]
-            samples.append((point,region,world,raw["allowed"][rows],semantic[rows],voxels))
-            if len(samples)%50==0:
-                print(f"Normal regions {len(samples)}/{len(records)}", flush=True)
-        batches = []
-        for j,(point,region,world,allowed,sem,voxels) in enumerate(samples):
-            k = j+1 if j%2==0 and j+1<len(samples) else j-1
-            other,_,coords,labels,_,_ = samples[k]
-            d,idx=cKDTree(coords).query(world)
-            mapped=allowed.any(1)&labels[idx].any(1)
-            matched=(d<=0.15)&(~mapped|(allowed&labels[idx]).any(1))
-            target=np.where(matched,other[idx,0],point[:,0])
-            values = (point, region, voxels, target, matched)
-            if donors:
-                donor = np.arange(len(point))
-                for c in np.unique(sem):
-                    group = np.flatnonzero(sem == c)
-                    donor[group] = np.roll(group, len(group)//2)
-                values += (region[donor], voxels[donor])
-            batches.append(values)
-        return tuple(torch.from_numpy(np.concatenate(col)).cuda() for col in zip(*batches))
+    def diagnose(stride, interventions=False):
+        model.eval()
+        rows = np.arange(0, len(probe_data[0]), stride)
+        modes = torch.zeros(len(model.centers), device="cuda", dtype=torch.long)
+        totals = {}
+        for block in np.array_split(rows, math.ceil(len(rows)/256)):
+            args = batch(probe_data, block)
+            value, ids = model.energy(*args)
+            totals["genuine"] = totals.get("genuine", 0.) + value.double().sum().item()
+            modes += ids.bincount(minlength=len(modes))
+            if interventions:
+                donor = block//4096*4096 + (block%4096 + 2048)%4096
+                for index, name in ((2, "appearance_context_donor"), (3, "physical_context_donor")):
+                    alternate = list(args)
+                    alternate[index] = torch.from_numpy(probe_data[index][donor]).cuda()
+                    val = model.energy(*alternate)[0]
+                    totals[name] = totals.get(name, 0.) + val.double().sum().item()
+                val = model.energy(*args, template_donor=True)[0]
+                totals["template_donor"] = totals.get("template_donor", 0.) + val.double().sum().item()
+        model.train()
+        probs = modes[modes>0].float()/len(rows)
+        return dict(nll={k: v/len(rows) for k,v in totals.items()}, points=len(rows),
+                    occupied=int(len(probs)), effective_modes=float((-probs*probs.log()).sum().exp()))
 
-    model.use_region=True
-    x, reg, voxel, y, mask = collect(fit)
-    px, pr, pv, py, pm, reg_donor, voxel_donor = collect(probe, donors=True)
-    del host
+    def group(name):
+        return name.split(".")[0]
+
+    before = {n: v.detach().cpu().clone() for n,v in model.named_parameters()}
+    groups = sorted({group(n) for n in before})
+    grads = dict.fromkeys(groups, 0.)
+    destination.mkdir(parents=True)
+    def save(path, step):
+        tmp = path.with_suffix(".tmp")
+        torch.save(dict(kind="unified-atg", native_width=widths[0], classes=widths[1], seed=seed,
+                        steps=step, model=model.state_dict(), optimizer=optimizer.state_dict(),
+                        rng=rng.bit_generator.state, enrollment=enrollment), tmp)
+        tmp.replace(path)
+
+    # Held-out query identities remain fixed over all learning curve measurements.
+    history = [dict(step=previous_steps, optimizer_seconds=0., probe=diagnose(64))]
     prep = time.perf_counter() - start
-    initial_state = {k: v.detach().clone() for k,v in model.region_readout.state_dict().items()}
-    destination.mkdir()
-    reports = {}
-    for kind, fit_region, probe_region, donor, filename in (
-        ("connected", reg, pr, reg_donor, "model.pt"), ("voxel", voxel, pv, voxel_donor, "voxel.pt")
-    ):
-        model.region_readout.load_state_dict(initial_state)
-        rng = torch.Generator(device="cuda").manual_seed(seed)
-        opt = torch.optim.AdamW(model.region_readout.parameters(), lr=0.0003)
-
-        @torch.no_grad()
-        def errors(regions):
-            out = torch.cat([model.region_readout(a, b) for a,b in zip(px.split(8192), regions.split(8192))])
-            return [float((out[pm]-py[pm]).abs().mean()), float((out-py).abs().mean())]
-
-        initial = errors(probe_region)
+    elapsed = 0.
+    last_report = 0.
+    model.train()
+    for local_step in range(1, steps+1):
+        step = previous_steps + local_step
         begin = time.perf_counter()
-        history = []
-        limit = steps if kind == "connected" else reports["connected"]["steps"]
-        for step in range(1, limit+1):
-            rows = torch.randint(len(y), (1024,), device="cuda", generator=rng)
-            loss = F.smooth_l1_loss(model.region_readout(x[rows],fit_region[rows]), y[rows], beta=0.25)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
-            if step == 1 or step % 250 == 0 or step == limit:
-                history.append([step,loss.detach().item()])
-                if kind == "connected" and time.perf_counter()-begin >= 300:
-                    break
+        rows = rng.integers(len(fit_data[0]), size=256)
+        optimizer.param_groups[0]["lr"] = 0.00025 * min(step/128, 1.)
+        optimizer.zero_grad(set_to_none=True)
+        nll, _ = model.energy(*batch(fit_data, rows))
+        loss = nll.mean() / model.centers.shape[1]
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 5., error_if_nonfinite=True)
+        if local_step in (1, 8, 32, 128) or local_step % 512 == 0:
+            for name, param in model.named_parameters():
+                if param.grad is not None:
+                    g = group(name)
+                    grads[g] = max(grads[g], param.grad.detach().norm().item())
+        optimizer.step()
         torch.cuda.synchronize()
-        elapsed = time.perf_counter()-begin
-        updates = {k:float((v-initial_state[k]).norm()) for k,v in model.region_readout.state_dict().items()}
-        reports[kind] = dict(steps=step, probe_initial=initial, probe_trained=errors(probe_region),
-                             probe_donor=errors(donor), updates=updates, curve=history, optimizer_seconds=elapsed)
-        torch.save(dict(native_width=model.native_width,model=model.state_dict(),region_pooling=kind),destination/filename)
-    p.write_json(destination/"fit.json", dict(seed=seed,batch=1024,steps=reports["connected"]["steps"],
-        parent_checkpoint=p.digest(parent),normal_fit=len(x),normal_probe=len(px),
-        matched_fit=int(mask.sum()),matched_probe=int(pm.sum()),variants=reports,prep_seconds=prep,
-        wall_seconds=time.perf_counter()-start,peak_cuda_bytes=torch.cuda.max_memory_allocated(),
+        elapsed += time.perf_counter() - begin
+        if local_step == 1 or elapsed-last_report >= 60 or elapsed >= seconds or local_step == steps:
+            diagnostic = diagnose(64)
+            history.append(dict(step=step, optimizer_seconds=elapsed,
+                                batch_nll=float(nll.detach().mean()), probe=diagnostic))
+            print(f"Unified update {step}, optimizer {elapsed:.1f}s, probe NLL {diagnostic['nll']['genuine']:.4f}", flush=True)
+            save(destination/"training.pt", step)
+            last_report = elapsed
+        if elapsed >= seconds:
+            break
+    final = diagnose(1, interventions=True)
+    changes = dict.fromkeys(groups, 0.)
+    for name, param in model.named_parameters():
+        changes[group(name)] += float((param.detach().cpu()-before[name]).square().sum())
+    changes = {k: math.sqrt(v) for k,v in changes.items()}
+    torch.save(dict(kind="unified-atg", native_width=widths[0], classes=widths[1],
+                    model=model.state_dict()), destination/"model.pt")
+    p.write_json(destination/"fit.json", dict(seed=seed, steps=local_step, cumulative_steps=step,
+        batch=256, normal_fit=len(fit_data[0]), normal_probe=len(probe_data[0]),
+        examples=local_step*256, equivalent_passes=local_step*256/len(fit_data[0]),
+        initialization=enrollment, resume=str(resume) if resume else None,
+        parameters=sum(v.numel() for v in model.parameters()), gradients=grads, updates=changes,
+        curve=history, final=final, prep_seconds=prep, optimizer_seconds=elapsed,
+        wall_seconds=time.perf_counter()-start, peak_cuda_bytes=torch.cuda.max_memory_allocated(),
         peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
 
 
@@ -792,10 +1056,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     train = commands.add_parser(
-        "train", help="Continue normal-only learning from the accepted initialization"
+        "train", help="Fit the unified A/T/G density on real STU inliers"
     )
     train.add_argument("destination", nargs="?", type=Path, default=p.ROOT / "assets/runs/candidate")
-    train.add_argument("--steps", type=int, default=8192)
+    train.add_argument("--steps", type=int, default=65536)
+    train.add_argument("--seconds", type=float, default=1800)
+    train.add_argument("--checkpoint", type=Path, help="Resume a unified training.pt")
     train.add_argument("--seed", type=int, default=SEED)
     score = commands.add_parser("evaluate", help="Evaluate on fixed Dev-192 with sampled normal calibration")
     score.add_argument("destination", nargs="?", type=Path, default=p.ROOT / "assets/runs/evaluation")
@@ -804,12 +1070,12 @@ if __name__ == "__main__":
     predict.add_argument("scan", type=Path)
     predict.add_argument("output", type=Path)
     predict.add_argument("--native-output", type=Path)
-    for command in (train, score, predict):
+    for command in (score, predict):
         command.add_argument("--checkpoint", type=Path, default=ACCEPTED)
     args = parser.parse_args()
     p.configure_runtime()
     if args.command == "train":
-        native_learning(args.checkpoint, args.destination, args.steps, args.seed)
+        fit_unified(args.destination, args.seed, args.steps, args.seconds, args.checkpoint)
     elif args.command == "evaluate":
         p.evaluate(load_model(args.checkpoint), args.checkpoint, args.destination, args.parent)
     else:
