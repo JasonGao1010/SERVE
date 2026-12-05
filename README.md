@@ -23,14 +23,14 @@ Use the CUDA environment in `requirements.txt`, the frozen host and current enha
 source ~/Study/CVPR/.venv/bin/activate
 python prepare.py
 python train.py predict SCAN.bin OUTPUT.scores --native-output OUTPUT.npz
-python train.py train assets/runs/candidate --checkpoint assets/runs/spatial-attention/model.pt --steps 8192 --seed 206
-python prepare.py evaluate assets/runs/candidate-evaluation \
-    --checkpoint assets/runs/candidate/model.pt --parent assets/runs/spatial-attention-dev
+python train.py train assets/runs/unified-density --seed 206 --seconds 1800
+python prepare.py evaluate assets/runs/unified-density-dev \
+    --checkpoint assets/runs/unified-density/model.pt --parent assets/runs/region-repeat-dev
 ```
 
 Use fresh output paths. Prediction reads little-endian float32 XYZI, writes a float32 score per input slot and fills empty slots with zero. The optional NPZ stores observed slot IDs, logits, semantic classes and scores. With point-aligned observations from an existing host, call `load_model().predict(observations)` under `torch.inference_mode()` for independent enhancement inference.
 
-Training continues from accepted normal-only initialization, samples the 315 fit scans, monitors the 35 probe scans and saves the fitted weights and fit summary. Evaluation runs the sampled normal calibration and complete Dev-192, retaining eligible scores for paired comparisons. Large assets stay local.
+Training builds the unified A/T/G candidate from official STU inliers. Its checkpoint is independent of the accepted detector. A saved `training.pt` resumes the same optimizer, templates and sampling stream with `train --checkpoint` and the original seed. The earlier connected-surface training recipe is available at revision `1c81a1c`. Prediction defaults to the accepted checkpoint. Evaluation runs the sampled normal calibration and complete Dev-192, retaining eligible scores for paired comparisons. Large assets stay local.
 
 ## Workspace
 
