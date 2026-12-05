@@ -6,6 +6,8 @@ This workspace contains the retained SERVE LiDAR anomaly detector from source re
 
 The active campaign initializes a unified learnable detector from full additive SERVE on the frozen STU-adapted LitePT. Original SERVE and both R3 matching checkpoints are permanent controls. Initial parity, normal-only optimization and dependency reduction use the fixed Dev-192 protocol in [program.md](program.md). The [rule-inclusive report](docs/rule-learning.md) records exact initialization and the dependency inventory. Use `python train.py predict SCAN OUTPUT --verification rules` for the initial model, or `--rules FIT/model.pt` for a fitted checkpoint. Add `--native-output OUTPUT.npz` to save aligned frozen logits and original slot IDs. The completed campaigns below provide historical evidence.
 
+To train an exported native enhancement, use `python train.py native-learn PARENT NEW_FIT --anchored`. It reads raw normal scans and known labels and obtains point-aligned observations from the frozen host. The unanchored control uses the same initial state, normal data and random batches when supplied with `--control NEW_CONTROL`. For optional full-scan knowledge transfer, `python train.py rule-targets NORMAL_TARGETS.npz` prepares normal-only spatial targets from R3 seed 206. Then `python train.py rule-joint PARENT NORMAL_TARGETS.npz NEW_FIT joint` differentiates the final spatial score and independent support terms through the model. A fixed-development comparison uses `python train.py geometry-compare NEW_COMPARISON FIT [OTHER_FIT ...]`. All destination paths must be fresh.
+
 ## Program
 
 | File | Purpose |
