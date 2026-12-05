@@ -22,3 +22,19 @@ The full live verification at f6d185b read the 192 fixed scans and compared the 
 | Sensor interface | Optional general metadata, fixed host, one observed acquisition | Same. Beam count has no effect in this family |
 
 The first contrast tests whether measured neighboring geometry improves the normal template posterior and target-excluded center prediction. The posterior-weighted normal template value, centered by its range prior, corrects the affine conditional mean. Jointly optimize template values, posterior and affine predictor on the fixed 315 normal scans. Measure on the other 35. The physical and semantic-only fits share the same training queries. A third fit gives half the batch to class-stratified native predictions. A within-scan native-class/range donor tests use of actual physical context after fitting. E+C isolates the effect of dropping shape alone. Each candidate is scored against additive and both R3 controls. Cached fitting inputs contain host-specific normal representations. Portability remains an empirical question.
+
+The gradient check on all 123,181 observed returns of normal fit scan 0 reproduced both appearance views, geometry, both shallow representations, contextual taps and native semantic energies elementwise. Independent FP64 dense sorting agreed with all 5,356 sampled appearance and geometry assignments. Backpropagating the mean squared final score gave finite nonzero gradient norms for the appearance adapter (25.22), geometry encoder (2.65), orbit correction (4.81), appearance/geometry/joint memories (0.584/0.015/0.036), contextual prediction, fine predictor, readout and spatial operators. The native semantic path had no gradients. Allocated GPU peak was 3.04 GB.
+
+## First comparison
+
+| Candidate | Normal probe squared center error | AP (%) | Hits at 1,889 false alarms | Instances |
+| --- | ---: | ---: | ---: | ---: |
+| Full additive initialization | 0.15264 | 48.2351 | 3,783 | 117 |
+| E+C shape-free control | 0.15264 | 48.1291 | 3,769 | 117 |
+| Learned semantic context | 0.10655 | 48.0960 | 3,757 | 117 |
+| Learned semantic and physical context | 0.09586 | 48.0441 | 3,651 | 114 |
+| Same physical fit, matched-class/range donor | — | 48.1860 | 3,757 | 117 |
+| Half class-stratified sampling | 0.10080 | 45.9016 | 3,582 | 114 |
+| R3 seed 206 / 207 | — | 49.9835 / 49.8795 | 3,878 / 3,863 | 121 / 120 |
+
+Each fit used 8,192 batches of 512 normal queries, or 3.25 equivalent passes over the 315 fit scans. Timings including preparation were 18.38, 15.83 and 20.45 seconds for physical, semantic and balanced. The common evaluation took 242.06 seconds. All three checkpoints reproduced the cache-based scores exactly during independent live inference on development indices 0, 96 and 191. Paired sequence AP intervals versus additive were [−1.15, +1.70], [−0.91, +1.30] and [−4.24, +2.38] respectively. They do not establish equivalence. Actual physical context predicted normal centers and shortlist identities more accurately, yet its donor recovered 106 more strict hits. Class balancing shifted the objective and further reduced measured strict recovery. Keep the additive parent. Use the shape-free semantic fit as a controlled starting point for testing physical representation transfer.
