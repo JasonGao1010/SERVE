@@ -290,6 +290,7 @@ def read_normal_record(record):
     actual = np.any(raw[:, :3] != 0, axis=1)
     xyzi = raw[actual, :4].copy()
     label = label[actual]
+    # Only annotated classes with a host mapping provide fine-class supervision.
     allowed = np.zeros((len(label), 19), dtype=bool)
     mapping = {k: (v,) for k, v in STU_NORMAL_SEMANTICS.items()}
     for key, values in mapping.items():
@@ -297,7 +298,8 @@ def read_normal_record(record):
     distance = np.linalg.norm(xyzi[:, :3], axis=1)
     allowed[(distance < 2.5) | (distance > 50)] = False
     result = dict(xyzi=xyzi, allowed=allowed, slots=np.flatnonzero(actual), slot_count=len(raw), pose=pose)
-    # A trusted STU inlier can calibrate anomaly scores even if it has no fine class.
+    # Binary STU inliers may support learning and calibration even with no host class
+    # (e.g. other-object). Explicit anomalies were rejected before this mask.
     result["normal"] = (label != 0) & (distance >= 2.5) & (distance <= 50)
     return result
 
