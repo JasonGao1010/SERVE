@@ -4148,6 +4148,62 @@ def load_rules(path=None):
     return model
 
 
+@torch.inference_mode()
+def rule_parity(destination):
+    import time
+    start = time.perf_counter()
+    model = load_rules()
+    anchor = p.ROOT/'assets/runs/anchor-192'
+    population = p.screen_population()
+    dataset = p.Scans(population)
+    checkpoint = p.digest(p.ROOT/'model.pt')
+    scores, parents, labels = [], [], []
+    errors = {}
+    for i,record in enumerate(dataset.records):
+        raw = dataset[i]
+        inputs = p.to_device(p.voxelize(raw['xyzi']),'cuda')
+        evidence = {}
+        result = model.predict(inputs,evidence=evidence)
+        path = anchor/f'{i:04}.npz'
+        with np.load(path) as sh, np.load(anchor/'support'/path.name) as sp:
+            if (sh['scan_sha256'] != record['scan_sha256'] or sh['checkpoint'] != checkpoint
+                or sp['anchor_sha256'] != p.digest(path) or sh['producer_source'] != p.producer_source()
+                or not np.array_equal(sh['slots'],raw['slots'])
+                or not np.array_equal(sh['semantic'],result['semantic'].cpu().numpy())):
+                raise ValueError(f'Parent identity changed at frame {i}')
+            for name,value in evidence.items():
+                x,y = value.cpu().numpy(),sh[name]
+                delta = float(np.abs(x-y).max())
+                errors[name] = max(delta,errors.get(name,0))
+                if not np.allclose(x,y,rtol=2e-6,atol=1e-7) or (name=='reference_ids' and delta):
+                    raise ValueError(f'Parent {name} changed at frame {i}: {delta}')
+            ref = (sh['A']+sh['G']+spatial_median(sh['D']+additive_verifier(sh),sp['support'])).astype(np.float32)
+            score = result['score'].cpu().numpy()
+            ids = sp['eligible']
+            if not np.array_equal(ids,np.flatnonzero(raw['targets']>=0)):
+                raise ValueError('Eligible point identities changed')
+            delta = float(np.max(np.abs(ref-score)))
+            errors['score'] = max(delta,errors.get('score',0))
+            if not np.allclose(score,ref,rtol=2e-6,atol=1e-7):
+                raise ValueError(f'Point score changed at frame {i}: {delta}')
+            scores.append(score[ids])
+            parents.append(ref[ids])
+            labels.append(raw['targets'][ids])
+        if i%16==0:
+            print('Live parity',i+1,'seconds',round(time.perf_counter()-start,1),errors,flush=True)
+    pred,ref,y = map(np.concatenate,(scores,parents,labels))
+    budgets = {}
+    for cost in (10000,1000,100):
+        alarm = pred>fpr_cutoff(pred,y,cost)
+        if not np.array_equal(alarm,ref>fpr_cutoff(ref,y,cost)):
+            raise ValueError(f'Operating identities changed at 1/{cost}')
+        budgets[cost] = [int(alarm[y==label].sum()) for label in (0,1)]
+    p.write_json(destination,dict(errors=errors,metrics=p.rank_metrics(pred[y==0],pred[y==1]),
+        parent=p.rank_metrics(ref[y==0],ref[y==1]),budgets=budgets,eligible=len(y),anomalies=int(y.sum()),
+        different_float32=int((ref!=pred).sum()),seconds=time.perf_counter()-start,
+        gpu_peak=torch.cuda.max_memory_allocated()))
+
+
 def load_scoring_model(checkpoint, verification, core_path=None):
     if verification == 'rules':
         return load_rules()
@@ -8176,9 +8232,12 @@ if __name__ == "__main__":
     forward_eval = tasks.add_parser("forward-evaluate")
     forward_eval.add_argument("destination",type=Path)
     forward_eval.add_argument("fits",type=Path,nargs="+")
+    tasks.add_parser("rule-parity").add_argument("destination",type=Path)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "strong-cache":
+        if args.task == "rule-parity":
+            rule_parity(args.destination)
+        elif args.task == "strong-cache":
             strong_cache(args.destination)
         elif args.task == "public-wide-cache":
             cache_wide(args.destination)
