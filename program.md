@@ -2,6 +2,12 @@
 
 Can a jointly learned enhancement recover unfamiliar obstacles by interpreting complementary semantic appearance and physical geometry against learned normal templates? The practical target is detection at affordable false alarm rates with the deployed semantic output preserved. The frozen host includes its original semantic head. A new host may use lightweight adapters and normal-only adaptation. Architecture reuse requires the same learning principle, core and decision mechanism across structurally different hosts.
 
+## Active campaign · Rule-inclusive architecture evolution
+
+Start at 35c1309 with full additive SERVE as the exact initialization. Preserve both R3 matching checkpoints and original SERVE. The previous stage restrictions below describe completed campaigns. Build one differentiable detector around the independent appearance, geometry and joint normal memories, two-view host, conditional neighborhood verification and calibrated spatial readout. Inherited internal features, shallow shape modes, fitted relations and normal statistics are permitted transitional inputs. Keep the general point and sensor contract as the deployment target. Ordinary inference must compute one anomaly score without executing a teacher.
+
+Verify live feature, identity, score and alarm parity before fitting. Use fixed Dev-192 and the existing normal splits, thresholds and paired sequence protocol. Give the campaign 90 minutes of measured single-job execution including preparation, verification, training and evaluation. Historical warm additive inference took 1.5–1.8 seconds per frame and fixed-development comparisons took 181–461 seconds. Measure new costs before allocating repeats. Compare matched normal-only objectives or dependency reductions, checkpoint candidates separately, and retain the strongest supported model. Record sampling, gradient paths, normal probe behavior and strict-budget exchanges. Stop at the measured allocation, a competitive supported solution or an obstacle requiring an author decision.
+
 ## Completed finite campaign · Strong initialization on the adapted host
 
 Restore the frozen original STU-adapted LitePT and its native semantic decision. The enhancement consumes aligned decoded features, ordinary native semantic logits and raw multiscale neighborhoods. It cannot consume legacy verifier scores, enrolled reference IDs, internal geometry taps or a teacher. Use the same point and sensor contract. Preserve the public-host campaign as separate evidence.

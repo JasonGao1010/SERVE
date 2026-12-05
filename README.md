@@ -2,6 +2,10 @@
 
 This workspace contains the retained SERVE LiDAR anomaly detector from source revision `3af591b`. It scored 51.734072% pooled point AP on the 320-frame development subset. The archived full STU validation run scored 50.512385% AP over 1,960 scans, including those 320 development scans. See `reference/result.json` for the original full-run metrics and checkpoint identity.
 
+## Active research
+
+The active campaign initializes a unified learnable detector from full additive SERVE on the frozen STU-adapted LitePT. Original SERVE and both R3 matching checkpoints are permanent controls. Initial parity, normal-only optimization and dependency reduction use the fixed Dev-192 protocol in [program.md](program.md). The completed campaigns below provide historical evidence.
+
 ## Program
 
 | File | Purpose |
