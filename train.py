@@ -652,10 +652,16 @@ def load_model(path=ACCEPTED, *, init_seed=SEED):
     saved = torch.load(path, map_location="cpu", weights_only=True)
     if saved.get("kind") == "unified-atg":
         model = UnifiedATG(saved["native_width"], saved["classes"]).cuda()
+        if saved.get("region_support"):
+            model.enable_region()
         model.load_state_dict(saved["model"])
         model.readout = saved.get("readout", "density")
-        if model.readout not in {"density", "standardized"}:
+        if model.readout not in {"density", "standardized", "conditional"}:
             raise ValueError("Unknown unified model readout")
+        if model.readout == "standardized" and model.region is not None:
+            raise ValueError("Standardized control requires the original point-conditional model")
+        if model.readout == "conditional" and model.region is None:
+            raise ValueError("Conditional ablation requires regional support weights")
         return model.eval()
     state = saved["model"]
     classes = state["input_mean"].numel() - 48 - 8
@@ -751,6 +757,51 @@ def attention_block(width, heads):
                                       batch_first=True, norm_first=True)
 
 
+class RegionSupport(nn.Module):
+    """Marginal normal density of the finest region's observed native appearance."""
+
+    def __init__(self, modes, dims):
+        super().__init__()
+        self.mean = nn.Parameter(torch.zeros(modes, dims))
+        self.log_diag = nn.Parameter(torch.zeros(modes, dims))
+        self.upper = nn.Parameter(torch.zeros(modes, dims * (dims - 1) // 2))
+        self.prior = nn.Parameter(torch.zeros(modes))
+        self.register_buffer("indices", torch.triu_indices(dims, dims, offset=1), persistent=False)
+
+    def forward(self, value):
+        # For a query row x, x @ W whitens using the upper precision factor W.
+        # Each component is a multivariate Student-t with three degrees of freedom.
+        precision = self.log_diag.exp().diag_embed()
+        precision[:, self.indices[0], self.indices[1]] = self.upper
+        delta = value[:, None] - self.mean
+        white = torch.einsum("bmd,mdj->bmj", delta, precision)
+        radial = 0.5 * (3 + value.shape[1]) * torch.log1p(white.square().sum(2) / 3)
+        logits = self.prior.log_softmax(0) + self.log_diag.sum(1) - radial
+        return -logits.logsumexp(1), logits.log_softmax(1)
+
+    @torch.no_grad()
+    def enroll(self, values, assignments):
+        # Start each regional component from normals assigned to its shared
+        # point template. Shrink the covariance with D+1 pooled pseudo-observations
+        # so rare or initially empty modes have a nonsingular scale estimate.
+        x = values.double()
+        dims = x.shape[1]
+        identity = torch.eye(dims, device=x.device, dtype=x.dtype)
+        pooled = torch.cov(x.T) + 1e-4 * identity
+        for k in range(len(self.mean)):
+            group = x[assignments == k]
+            n = len(group)
+            self.prior[k] = math.log(n + 1)
+            mean = group.mean(0) if n else x.mean(0)
+            centered = group - mean
+            covariance = (centered.T @ centered + (dims + 1) * pooled) / (max(n - 1, 0) + dims + 1)
+            scale = torch.linalg.cholesky(covariance / 3)
+            precision = torch.linalg.solve_triangular(scale.T, identity, upper=True)
+            self.mean[k].copy_(mean)
+            self.log_diag[k].copy_(precision.diagonal().log())
+            self.upper[k].copy_(precision[self.indices[0], self.indices[1]])
+
+
 class UnifiedATG(nn.Module):
     """Conditional normal density of a center's semantic and physical measurements."""
 
@@ -758,6 +809,7 @@ class UnifiedATG(nn.Module):
         super().__init__()
         self.native_width, self.classes = native_width, classes
         self.readout = "density"
+        self.region = None
         inputs = native_width + classes
         self.appearance_dims = min(24, inputs)
         # An even latent width permits alternating invertible coordinate splits.
@@ -789,8 +841,14 @@ class UnifiedATG(nn.Module):
             nn.init.zeros_(layer[-1].weight)
             nn.init.zeros_(layer[-1].bias)
 
+    def enable_region(self):
+        self.region = RegionSupport(len(self.centers), self.appearance_dims).to(self.centers.device)
+
+    def native_observation(self, native):
+        return ((native - self.native_mean) / self.native_scale) @ self.basis
+
     def observed(self, native, shape):
-        appearance = ((native - self.native_mean) / self.native_scale) @ self.basis
+        appearance = self.native_observation(native)
         return torch.cat((appearance, (shape - self.shape_mean) / self.shape_scale), dim=1)
 
     def context(self, semantic, physical):
@@ -818,6 +876,12 @@ class UnifiedATG(nn.Module):
     def energy(self, native, shape, semantic, physical, *, template_donor=False, evidence=None):
         y = self.observed(native, shape)
         ctx, log_prior = self.context(semantic, physical)
+        region_nll = None
+        if self.region is not None:
+            # The regional marginal anchors template responsibility to fit-time
+            # normal support, even if nearby observed returns agree with each other.
+            region_nll, region_prior = self.region(self.native_observation(semantic[:, 0]))
+            log_prior = (log_prior + region_prior).log_softmax(1)
         log_det = y.new_zeros(len(y))
         for layer in self.couplings:
             left, right = y.chunk(2, dim=1)
@@ -847,7 +911,13 @@ class UnifiedATG(nn.Module):
                     assignment=(q * (log_q - log_prior.double())).sum(1),
                     negative_log_det=-log_det.double(),
                 )
-        return -logits.logsumexp(1) - log_det, logits.detach().argmax(1)
+        score = -logits.logsumexp(1) - log_det
+        if region_nll is not None:
+            if evidence is not None:
+                evidence["region_nll"] = region_nll.detach()
+            if self.readout != "conditional":
+                score = score + region_nll
+        return score, logits.detach().argmax(1)
 
     def predict(self, observations):
         patches = MetricNeighborhoods(observations)
@@ -920,7 +990,25 @@ def enroll_normal_modes(model, data, rng):
                 retained_native_variance=float(values[-keep:].sum()/values.sum()))
 
 
-def fit_unified(destination, seed, steps, seconds, resume=None):
+@torch.no_grad()
+def enroll_regions(model, data, seed):
+    # Independent enrollment RNG preserves the original query stream for the
+    # matched continuation. Only fit queries contribute to regional initialization.
+    rng = np.random.default_rng([seed, 1])
+    rows = rng.choice(len(data[0]), min(65536, len(data[0])), replace=False)
+    values, assignments = [], []
+    model.eval()
+    for block in np.array_split(rows, math.ceil(len(rows) / 256)):
+        args = tuple(torch.from_numpy(col[block]).cuda() for col in data)
+        values.append(model.native_observation(args[2][:, 0]))
+        assignments.append(model.energy(*args)[1])
+    ids = torch.cat(assignments)
+    model.enable_region()
+    model.region.enroll(torch.cat(values), ids)
+    return dict(sampled=len(rows), occupied=int(ids.unique().numel()))
+
+
+def fit_unified(destination, seed, steps, seconds, resume=None, region_support=False):
     import resource
     import time
 
@@ -943,6 +1031,9 @@ def fit_unified(destination, seed, steps, seconds, resume=None):
         saved = torch.load(resume, map_location="cpu", weights_only=True)
         if saved.get("kind") != "unified-atg" or saved["seed"] != seed or "optimizer" not in saved:
             raise ValueError("Resume requires a unified training checkpoint from the same seed")
+        if saved.get("region_support"):
+            model.enable_region()
+            optimizer.add_param_group({"params": model.region.parameters()})
         model.load_state_dict(saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
         previous_steps = saved["steps"]
@@ -950,6 +1041,11 @@ def fit_unified(destination, seed, steps, seconds, resume=None):
         enrollment = saved["enrollment"]
     else:
         enrollment = enroll_normal_modes(model, fit_data, rng)
+    if region_support and model.region is None:
+        regional = enroll_regions(model, fit_data, seed)
+        enrollment = dict(enrollment, region=regional)
+        optimizer.add_param_group({"params": model.region.parameters()})
+    target_dims = model.centers.shape[1] + (model.appearance_dims if model.region is not None else 0)
 
     def batch(data, rows):
         return tuple(torch.from_numpy(col[rows]).cuda() for col in data)
@@ -962,7 +1058,12 @@ def fit_unified(destination, seed, steps, seconds, resume=None):
         totals = {}
         for block in np.array_split(rows, math.ceil(len(rows)/256)):
             args = batch(probe_data, block)
-            value, ids = model.energy(*args)
+            evidence = {} if interventions and model.region is not None else None
+            value, ids = model.energy(*args, evidence=evidence)
+            if evidence is not None:
+                marginal = evidence["region_nll"].double()
+                for key, term in (("region_marginal", marginal), ("center_conditional", value.double() - marginal)):
+                    totals[key] = totals.get(key, 0.) + term.sum().item()
             totals["genuine"] = totals.get("genuine", 0.) + value.double().sum().item()
             modes += ids.bincount(minlength=len(modes))
             if interventions:
@@ -989,7 +1090,8 @@ def fit_unified(destination, seed, steps, seconds, resume=None):
     def save(path, step):
         tmp = path.with_suffix(".tmp")
         torch.save(dict(kind="unified-atg", native_width=widths[0], classes=widths[1], seed=seed,
-                        steps=step, model=model.state_dict(), optimizer=optimizer.state_dict(),
+                        steps=step, region_support=model.region is not None,
+                        model=model.state_dict(), optimizer=optimizer.state_dict(),
                         rng=rng.bit_generator.state, enrollment=enrollment), tmp)
         tmp.replace(path)
 
@@ -1003,10 +1105,11 @@ def fit_unified(destination, seed, steps, seconds, resume=None):
         step = previous_steps + local_step
         begin = time.perf_counter()
         rows = rng.integers(len(fit_data[0]), size=256)
-        optimizer.param_groups[0]["lr"] = 0.00025 * min(step/128, 1.)
+        for param_group in optimizer.param_groups:
+            param_group["lr"] = 0.00025 * min(step/128, 1.)
         optimizer.zero_grad(set_to_none=True)
         nll, _ = model.energy(*batch(fit_data, rows))
-        loss = nll.mean() / model.centers.shape[1]
+        loss = nll.mean() / target_dims
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 5., error_if_nonfinite=True)
         if local_step in (1, 8, 32, 128) or local_step % 512 == 0:
@@ -1032,9 +1135,10 @@ def fit_unified(destination, seed, steps, seconds, resume=None):
         changes[group(name)] += float((param.detach().cpu()-before[name]).square().sum())
     changes = {k: math.sqrt(v) for k,v in changes.items()}
     torch.save(dict(kind="unified-atg", native_width=widths[0], classes=widths[1],
-                    model=model.state_dict()), destination/"model.pt")
+                    region_support=model.region is not None, model=model.state_dict()), destination/"model.pt")
     p.write_json(destination/"fit.json", dict(seed=seed, steps=local_step, cumulative_steps=step,
-        batch=256, normal_fit=len(fit_data[0]), normal_probe=len(probe_data[0]),
+        batch=256, region_support=model.region is not None, target_dims=target_dims,
+        normal_fit=len(fit_data[0]), normal_probe=len(probe_data[0]),
         examples=local_step*256, equivalent_passes=local_step*256/len(fit_data[0]),
         initialization=enrollment, resume=str(resume) if resume else None,
         parameters=sum(v.numel() for v in model.parameters()), gradients=grads, updates=changes,
@@ -1085,6 +1189,8 @@ if __name__ == "__main__":
     train.add_argument("--steps", type=int, default=65536)
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Resume a unified training.pt")
+    train.add_argument("--region-support", action="store_true",
+                       help="Learn the normal regional marginal and shared template responsibilities")
     train.add_argument("--seed", type=int, default=SEED)
     score = commands.add_parser("evaluate", help="Evaluate on fixed Dev-192 with sampled normal calibration")
     score.add_argument("destination", nargs="?", type=Path, default=p.ROOT / "assets/runs/evaluation")
@@ -1098,7 +1204,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     p.configure_runtime()
     if args.command == "train":
-        fit_unified(args.destination, args.seed, args.steps, args.seconds, args.checkpoint)
+        fit_unified(args.destination, args.seed, args.steps, args.seconds, args.checkpoint, args.region_support)
     elif args.command == "evaluate":
         p.evaluate(load_model(args.checkpoint), args.checkpoint, args.destination, args.parent)
     else:
