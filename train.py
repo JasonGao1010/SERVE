@@ -376,12 +376,32 @@ class NativeR3(nn.Module):
             ("neighbor_quantiles", (4,)),
         ]:
             self.register_buffer(name, torch.empty(shape, dtype=torch.float64))
-        self.neighborhood = nn.ModuleList(OrderedNeighborhood() for _ in range(3))
+        self.neighborhood = nn.ModuleList(OrderedNeighborhood() for _ in range(2))
+        self.edge_attention = network(7, 32, 1)
+        nn.init.zeros_(self.edge_attention[-1].weight)
+        nn.init.zeros_(self.edge_attention[-1].bias)
         self.calibration_shift = nn.Parameter(torch.zeros(6, dtype=torch.float64))
         self.calibration_log_scale = nn.Parameter(torch.zeros(6, dtype=torch.float64))
         self.appearance_log_weight = nn.Parameter(torch.zeros(2, dtype=torch.float64))
         self.support_gain = nn.Parameter(torch.ones(6, dtype=torch.float64))
         self.support_offset = nn.Parameter(torch.zeros(6, dtype=torch.float64))
+
+    @staticmethod
+    def edge_features(points, probs, rows, neighbors):
+        # Pairwise cues are observed at deployment. The target local verifier
+        # score never enters the affinity network.
+        delta = points[neighbors] - points[rows, None]
+        query, surrounding = probs[rows, None], probs[neighbors]
+        overlap = torch.minimum(query, surrounding).sum(-1)
+        return torch.stack((
+            delta[:, :, :2].norm(dim=2).log1p(), delta[:, :, 2].abs().log1p(),
+            delta[:, :, 3].abs(), overlap, query.amax(-1).expand_as(overlap),
+            surrounding.amax(-1), points[rows, :3].norm(dim=1)[:, None].expand_as(overlap) / 50,
+        ), -1)
+
+    def spatial_prediction(self, edges, scores):
+        weights = self.edge_attention(edges).squeeze(-1).softmax(-1)
+        return (weights * scores).sum(-1)
 
     def other_view(self, a, logits, physical):
         unit = F.normalize(a, dim=1)
@@ -519,9 +539,16 @@ class NativeR3(nn.Module):
         a = appearance * self.support_gain[0] + self.support_offset[0]
         g = geom * self.support_gain[1] + self.support_offset[1]
         semantic = energy.argmin(1)
-        classes = semantic.cpu().numpy()
-        local = self.neighborhood[2](local_score, near, (dist <= 1.0) & (classes[near] == classes[:, None]))
+        neighbors = torch.as_tensor(near, device=device, dtype=torch.long)
+        probs = (-energy).softmax(1)
+        blocks = []
+        for rows in torch.arange(len(xyz), device=device).split(8192):
+            ids_near = neighbors[rows]
+            edges = self.edge_features(sample["xyzi"], probs, rows, ids_near)
+            blocks.append(self.spatial_prediction(edges, local_score[ids_near]))
+        local = torch.cat(blocks)
         if evidence is not None:
+            evidence["neighbors"] = neighbors
             evidence.update(A=appearance, G=geom, local_score=local_score, spatial=local)
             evidence.update(
                 reference_ids=ids, appearance_radius=radius, geometry_distance=geo, joint_distance=joint
@@ -545,182 +572,79 @@ def load_model(path=ACCEPTED):
         "shared_scene.reliability.weight",
         "shared_scene.reliability.bias",
     }
-    model.load_state_dict({k: v for k, v in state.items() if k not in retired})
+    weights = {k: v for k, v in state.items() if k not in retired}
+    if "edge_attention.0.weight" not in weights and p.digest(path) == "3275fe114dbc0a026f08abc93432f5635da2e9bca73f6a2323413deb3fd4ead0":
+        weights.pop("neighborhood.2.mean_shift")
+        weights.update({k: v for k, v in model.state_dict().items() if k.startswith("edge_attention.")})
+    model.load_state_dict(weights)
     return model
 
 
-def native_learning(parent, destination, anchored, steps, seed):
-    """Normal-only learning on native observations and known classes without a SERVE teacher."""
+def native_learning(parent, destination, steps, seed):
+    """Predict the local compatibility of a held-out center from surrounding returns."""
     import time
 
-    start = time.perf_counter()
     if destination.exists() or steps < 1:
         raise ValueError("Training needs a fresh destination and positive update count")
-    host = p.FrozenHost()
-    p.seed_all(seed)
-    rows, probe = [], []
-    fit_records, probe_records, _ = p.normal_populations()
-    probe_indices = {i for i, _ in probe_records}
-    for i, record in sorted(fit_records + probe_records):
-        raw = p.read_normal_record(record)
-        selected = np.sort(
-            np.random.default_rng([SEED, i]).choice(np.flatnonzero(raw["normal"]), 4096, replace=False)
-        )
-        with torch.no_grad():
-            obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
-            x, patch, _ = native_measurements(obs, selected, context=True)
-        allowed = raw["allowed"][selected]
-        if np.any(allowed.sum(1) > 1):
-            raise ValueError("Expected singleton supervision or a normal point of unknown fine class")
-        labels = np.where(allowed.any(1), allowed.argmax(1), -1)
-        (probe if i in probe_indices else rows).append((x.cpu(), patch.cpu(), torch.from_numpy(labels)))
-
-    def pack(data):
-        return [torch.cat(v).cuda() for v in zip(*data)]
-
-    x, patch, y = pack(rows)
-    h, hp, hy = pack(probe)
-    del rows, probe, host
-    data_seconds = time.perf_counter() - start
-    train_native_objective(
-        parent, destination, anchored, steps, seed, (x, patch, y), (h, hp, hy), data_seconds
-    )
-
-
-def train_native_objective(parent, destination, anchored, steps, seed, fit, probe, data_seconds):
-    import time
-
     start = time.perf_counter()
-    x, patch, y = fit
-    h, hp, hy = probe
-    model = load_model(parent).train()
-    p.seed_all(seed)
-    memories = (model.appearance_memory, model.geometry_memory)
-    membership = [F.one_hot(m.classes, model.classes).double() for m in memories]
-    scales = [(q[2] - q[0]).float() for q in model.score_quantiles]
+    model = load_model(parent)
+    host = p.FrozenHost()
+    fit_records, probe_records, _ = p.normal_populations()
 
-    def losses(x, patch, y):
-        a, b, g, shape, v = native_components(model, x, patch)
-        ua, ub, ug = (F.normalize(z.double(), dim=1) for z in (a, b, g))
-        classification, absolute = [], []
-        radii = []
-        geometric_support = None
-        for j, (q, m, labels) in enumerate(zip(((ua + ub) * 0.5, ug), memories, membership)):
-            metric = m.metric
-            d = torch.cdist(q @ metric, m.bank)
-            if j == 0:
-                square = (((ua - ub) * 0.5) @ metric).square().sum(1)
-                d = (d.square() + square[:, None] + (0 if v is None else v[:, None])).clamp_min(1e-12).sqrt()
-            radius = d.topk(4 if j == 0 else 1, largest=False).values[:, -1]
-            radii.append(radius / scales[j + 1])
-            if j == 1:
-                geometric_support = torch.maximum(
-                    model.excess(radius, model.score_quantiles[2], 0), shape.clamp(0, 1)
-                )
-            counts = labels.sum(0)
-            # Equal class prior across the existing occupied references.
-            z = -d / scales[j + 1] - counts[m.classes].log()
-            prob = z.softmax(1) @ labels
-            valid = (y >= 0) & (counts[y.clamp_min(0)] > 0)
-            correct = prob.gather(1, y.clamp_min(0)[:, None]).flatten()
-            classification.append((-correct.clamp_min(1e-12).log() * valid).sum() / valid.sum().clamp_min(1))
-            absolute.append(radius.mean() / scales[j + 1])
-        memory = model.joint_memory
-        query = ((model.joint_features(a, g).double() - memory.center) / memory.scale) @ memory.transform
-        d = torch.cdist(query, memory.bank)
-        joint, ids = d.topk(4, largest=False)
-        radii.append(joint[:, 0] / scales[3])
-        width = model.native_width
-        context = x[:, width + 15 + model.classes :]
-        physical = x[:, width + 7 + model.classes : width + 15 + model.classes]
-        ranges = patch[:, 0, -1] * 50
-        center = torch.cat((F.normalize(a, dim=1), F.normalize(g, dim=1)), 1)
-        inputs = torch.cat((context, physical, ranges[:, None], torch.log1p(joint).float()), 1)
-        ranking = model.shortlist.verifier.normal_rank_logits(inputs, ids)
-        ce = -F.log_softmax(ranking, 1)[:, 0]
-        error = model.neighbor_residual(context, center)
-        q, e = model.score_quantiles[3], model.neighbor_quantiles
-        d = (joint[:, 0] - q[3]) / (q[2] - q[0])
-        z = torch.stack(
-            (torch.zeros_like(d), torch.zeros_like(d), d, (error - e[3]) / (e[2] - e[0])), 1
-        ).float()
-        local = model.shortlist(inputs, ids, z)
-        # Normal target prediction constrains joint keys through absolute distance
-        # and constrains selection through the observed four-identity event.
-        objective = (
-            sum(classification) + 0.02 * (sum(absolute) + radii[-1].mean()) + error.mean() + 0.1 * ce.mean()
-        )
-        return objective, torch.stack([*radii, geometric_support, local], 1)
+    @torch.no_grad()
+    def collect(records):
+        features, scores, targets = [], [], []
+        for i, record in records:
+            raw = p.read_normal_record(record)
+            selected = np.sort(np.random.default_rng([SEED, i]).choice(
+                np.flatnonzero(raw["normal"]), 4096, replace=False))
+            obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
+            inputs = native_measurements(obs, np.arange(len(obs.ids)))
+            parts = {}
+            model.predict_measurements(obs, inputs, evidence=parts)
+            rows = torch.as_tensor(selected, device=obs.logits.device)
+            near = parts["neighbors"][rows]
+            local = parts["local_score"]
+            features.append(model.edge_features(inputs[2], obs.logits.softmax(1), rows, near))
+            scores.append(local[near])
+            targets.append(local[rows])
+            if (len(features) % 50) == 0:
+                print(f"Normal observations {len(features)}/{len(records)}", flush=True)
+        return tuple(torch.cat(v) for v in (features, scores, targets))
 
-    reference = None
-    if anchored:
-        with torch.no_grad():
-            reference = torch.cat(
-                [losses(x[z], patch[z], y[z])[1] for z in torch.arange(len(x), device="cuda").split(1024)]
-            )
+    features, scores, target = collect(fit_records)
+    probe = collect(probe_records)
+    del host
+    prep = time.perf_counter() - start
 
     @torch.no_grad()
     def diagnose():
-        values = [losses(h[z], hp[z], hy[z]) for z in torch.arange(len(h), device="cuda").split(1024)]
-        return dict(
-            objective=float(torch.stack([v[0] for v in values]).mean()),
-            mean_normal_coordinates=torch.cat([v[1] for v in values]).mean(0).tolist(),
-        )
+        total = 0.
+        for x, v, t in zip(*(col.split(8192) for col in probe)):
+            total += float((model.spatial_prediction(x, v) - t).abs().sum())
+        return total / len(probe[0])
 
-    initial = {k: v.detach().cpu().clone() for k, v in model.named_parameters() if v.requires_grad}
-    history = [diagnose()]
-    prep = time.perf_counter() - start
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5, weight_decay=0.0)
+    p.seed_all(seed)
+    optimizer = torch.optim.AdamW(model.edge_attention.parameters(), lr=0.0003)
     rng = torch.Generator(device="cuda").manual_seed(seed)
+    history = [diagnose()]
     for step in range(steps):
-        idx = torch.randint(len(x), (512,), generator=rng, device="cuda")
-        loss, radii = losses(x[idx], patch[idx], y[idx])
-        if anchored:
-            loss = loss + F.mse_loss(radii, reference[idx])
+        rows = torch.randint(len(target), (512,), device="cuda", generator=rng)
         optimizer.zero_grad(set_to_none=True)
+        estimate = model.spatial_prediction(features[rows], scores[rows])
+        loss = (estimate - target[rows]).abs().mean()
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 4.0, error_if_nonfinite=True)
         optimizer.step()
         if step + 1 in (steps // 2, steps):
             history.append(diagnose())
-    destination.mkdir(parents=True)
-    config = dict(native_width=model.native_width, model=model.state_dict())
-    torch.save(config, destination / "model.pt")
-    changes = {}
-    for name, value in model.named_parameters():
-        if name in initial:
-            root = name.split(".")[0]
-            changes[root] = changes.get(root, 0.0) + float(
-                (value.detach().cpu() - initial[name]).double().square().sum()
-            )
 
-    p.write_json(
-        destination / "fit.json",
-        dict(
-            parent=parent.name,
-            parent_checkpoint=p.digest(parent),
-            seed=seed,
-            steps=steps,
-            batch=512,
-            normal_fit=len(x),
-            normal_probe=len(h),
-            anchor_normal_support=anchored,
-            normal_learning=history,
-            coordinates=[
-                "appearance_radius_iqr",
-                "geometry_radius_iqr",
-                "joint_radius_iqr",
-                "G",
-                "local_interaction",
-            ],
-            fit_class_counts=torch.bincount(y[y >= 0], minlength=model.classes).tolist(),
-            changes={k: math.sqrt(v) for k, v in changes.items()},
-            occupied_classes=[torch.where(k.sum(0) > 0)[0].tolist() for k in membership],
-            shared_data_seconds=data_seconds,
-            preparation_seconds=prep,
-            seconds=time.perf_counter() - start,
-        ),
-    )
+    destination.mkdir(parents=True)
+    torch.save(dict(native_width=model.native_width, model=model.state_dict()), destination / "model.pt")
+    p.write_json(destination / "fit.json", dict(
+        parent_checkpoint=p.digest(parent), seed=seed, steps=steps, batch=512,
+        normal_fit=len(target), normal_probe=len(probe[2]), probe_local_mae=history,
+        shared_data_seconds=prep, seconds=time.perf_counter()-start-prep,
+        peak_cuda_bytes=torch.cuda.max_memory_allocated()))
 
 
 @torch.inference_mode()
@@ -776,7 +700,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     p.configure_runtime()
     if args.command == "train":
-        native_learning(args.checkpoint, args.destination, True, args.steps, args.seed)
+        native_learning(args.checkpoint, args.destination, args.steps, args.seed)
     elif args.command == "evaluate":
         p.evaluate(load_model(args.checkpoint), args.checkpoint, args.destination, args.parent)
     else:
