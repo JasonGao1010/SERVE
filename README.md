@@ -11,7 +11,9 @@ The initial detector is **Native R3**, a pointwise LiDAR anomaly enhancement of 
 
 ## Accepted architecture
 
-The active enhancement is **Native R3 with learned spatial attention**, implemented at candidate revision `1c28ce5` and fitted from the initial Native R3 checkpoint. It learns attention over eight neighboring verifier scores from geometric and semantic agreement cues on normal returns. Its weights are `assets/runs/spatial-attention/model.pt` (SHA-256 `c0944f4cec8e7a5cc4b84d081b25cd26941eca8bb762beb7fb21be52e93169a4`). The paired evaluation is `assets/runs/spatial-attention-dev/result.json`. Dev-192 AP is 47.7020%, AUROC is 98.7705% and FPR95 is 5.8568%. At the 0.01% inlier FPR ceiling it recovered 3,666 anomaly returns across 130 scan-instances at 1,889 false alarms.
+The accepted model adds a learned connected-surface readout to Native R3 with spatial attention. Touching 0.3 m voxels with the same native prediction form a component. A point's appearance, geometry and local verification interact with component extent and the distribution of point scores. Training uses repeated observations of official STU inliers. At inference it scores a single scan. The prior attention checkpoint remains available at `assets/runs/spatial-attention/model.pt`.
+
+The accepted checkpoint is `assets/runs/region-repeat/model.pt` (SHA-256 `d7e523eca37570d3ed4e103fe74e72d10e69badaf0480aec725e25b0e8cc9c33`, candidate source `1c81a1c`). Complete Dev-192 AP is 48.0015%, AUROC is 98.7898% and FPR95 is 5.8106%. At 1,889 false alarms the model recovered 3,728 anomaly returns across 133 scan-instances. The paired AP change from spatial attention was +0.2995 percentage points (95% sequence interval +0.0691 to +0.4077). The development target is 70.0%.
 
 ## Run
 
@@ -21,9 +23,8 @@ Use the CUDA environment in `requirements.txt`, the frozen host and current enha
 source ~/Study/CVPR/.venv/bin/activate
 python prepare.py
 python train.py predict SCAN.bin OUTPUT.scores --native-output OUTPUT.npz
-python train.py evaluate assets/runs/evaluation
-python train.py train assets/runs/candidate --steps 8192 --seed 206
-python train.py evaluate assets/runs/candidate-evaluation \
+python train.py train assets/runs/candidate --checkpoint assets/runs/spatial-attention/model.pt --steps 8192 --seed 206
+python prepare.py evaluate assets/runs/candidate-evaluation \
     --checkpoint assets/runs/candidate/model.pt --parent assets/runs/spatial-attention-dev
 ```
 

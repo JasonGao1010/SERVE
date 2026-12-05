@@ -13,7 +13,7 @@ from scipy.spatial.distance import cdist
 import prepare as p
 from prepare import GRID_SIZE, SEED
 
-ACCEPTED = p.ROOT / "assets/runs/spatial-attention/model.pt"
+ACCEPTED = p.ROOT / "assets/runs/region-repeat/model.pt"
 
 
 def network(inputs, hidden, outputs):
