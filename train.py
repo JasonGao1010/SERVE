@@ -3733,7 +3733,7 @@ def resampled_strict_recall(scores,labels,slices,weights):
     return 100*(detected.T*weights).sum(1)/(weights@np.asarray([len(v) for v in positives]))
 
 
-def verification_report(destination,anchor,scores,labels,offsets,records,cal_scores,masks,instances,meta,start):
+def verification_report(destination,anchor,scores,labels,offsets,records,cal_scores,masks,instances,meta,start,semantic=None):
     import resource,time
     metric_start = time.perf_counter()
     pos = labels==1
@@ -3768,6 +3768,8 @@ def verification_report(destination,anchor,scores,labels,offsets,records,cal_sco
                           instances=int(len(np.unique(instances[alarm&pos&(instances!=0)]))),
                           boundary_alarms=int((alarm&~pos&masks['boundary']).sum()),
                           cohorts={n:int((alarm&pos&m).sum()) for n,m in masks.items() if n!='boundary'})
+            if semantic is not None:
+                counts['native_class_alarms'] = np.bincount(semantic[alarm&~pos],minlength=19).tolist()
             if 'projection_clipped' in masks:
                 counts['projection_alarms']={m:int((alarm&~pos&masks[m]).sum())
                     for m in ('projection_clipped','projection_occluded')}
@@ -4672,7 +4674,7 @@ def geometry_compare(destination,paths,donor=False):
             print('Geometry transfer development',i,round(time.perf_counter()-start),flush=True)
         return output
     confirm_ec(runs/'anchor-192',runs/'normal-192',destination,contributions=scores,
-        meta=dict(mode='interface',primary=primary,fits=list(models),strict_comparators=names,
+        meta=dict(mode='interface',primary=primary,fits=list(models),class_alarms=True,strict_comparators=names,
                   operating_comparators=names),start=start,component='interface',names=names)
 
 
@@ -5681,6 +5683,7 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
                 calibration[k].append(x[sh['eligible']])
     if meta is not None and component in ('local','interface'):
         meta['calibration_seconds']=time.perf_counter()-cal_start
+    semantics = np.empty(len(labels),np.uint8) if meta and meta.get('class_alarms') else None
     offsets=[0]
     masks={k:np.empty(len(labels),bool) for k in ('multiple','confident','boundary')}
     ag={k:np.empty(len(labels)) for k in ('A','G')}
@@ -5711,6 +5714,8 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
             for k,x in full.items():
                 scores[k][sl]=x[rows]
             cls=sh['semantic']
+            if semantics is not None:
+                semantics[sl] = cls[rows]
             masks['boundary'][sl]=((cls[near]!=cls[:,None])&(dist<=1.)).any(1)[rows]
             masks['multiple'][sl]=sum((sh[k][rows]>0).astype(int) for k in ('E','C','L'))>=2
             masks['confident'][sl]=sh['confidence'][rows]>=.9
@@ -5745,7 +5750,7 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
         masks.update(host_appearance_only=a&~g,host_geometry_only=g&~a,host_both=a&g,host_neither=~a&~g)
     verification_report(destination,anchor,scores,labels,offsets,dataset.records,calibration,masks,instances,
                         dict(**(meta or {}),checkpoint=p.paper_config()['model_sha256'],
-                             producer_source=p.producer_source(),live=verified,revision=(meta or {}).get('launch_revision',revision)),start)
+                             producer_source=p.producer_source(),live=verified,revision=(meta or {}).get('launch_revision',revision)),start,semantics)
 
 
 

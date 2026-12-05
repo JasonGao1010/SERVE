@@ -46,7 +46,7 @@ python train.py reference-evaluate "$runs/anchor-192" "$normal" "$cache" "$runs/
 python train.py predict SCAN OUTPUT --reference-core "$runs/my-matcher"
 ```
 
-The retained R3 checkpoints are `assets/runs/r3-matching-206` and `assets/runs/r3-matching-207`. Pass either directory to `predict --reference-core`. The fixed-key fine-tunes are their matched simplicity controls. Full additive remains the permanent performance reference. R4 has not started.
+The retained R3 checkpoints are `assets/runs/r3-matching-206` and `assets/runs/r3-matching-207`. Pass either directory to `predict --reference-core`. The fixed-key fine-tunes are their matched simplicity controls. Full additive remains the permanent performance reference. The subsequent R4 campaign is documented below.
 
 The [R2 reference-learning report](docs/reference-learning.md) explains the information interface, normal targets and matched controls. The commands below show the expressive four-reference transfer comparison. Reuse the observation cache and choose fresh destinations for new fits.
 
