@@ -4601,7 +4601,7 @@ def geometry_fit(parent,destination,objective,steps,seed):
 
 
 @torch.inference_mode()
-def geometry_compare(destination,paths):
+def geometry_compare(destination,paths,donor=False):
     import time
     start = time.perf_counter()
     if destination.exists():
@@ -4610,6 +4610,9 @@ def geometry_compare(destination,paths):
     models = {path.name:load_rules(path/'model.pt') for path in paths}
     primary = paths[0].name
     host = interface_host('lite') if any(isinstance(m,NativeRules) for m in models.values()) else None
+    if donor and not isinstance(models[primary],NativeRules):
+        raise ValueError('Physical donor requires the native observation graph')
+    names = [*models,*([primary+'-donor'] if donor else [])]
     cal = p.stu_normal_split()[1].records
     def scores(role,i,raw,sh):
         if role=='calibration':
@@ -4638,12 +4641,24 @@ def geometry_compare(destination,paths):
             if role=='dev' and not np.array_equal(pred['semantic'].cpu(),sh['semantic']):
                 raise ValueError('Geometry transfer changed native semantics')
             output[name] = pred['score'].cpu().numpy()
+        if donor:
+            x,patch,points = measurements
+            cls = native.logits.argmax(1)
+            bands = ConditionalReferences.range_band(patch[:,0,-1]*50)
+            perm = paired_context_permutation(torch.zeros_like(cls),cls,bands)
+            altered,local = x.clone(),patch.clone()
+            altered[:,-8:] = x[perm,-8:]
+            # Keep the center and metric query location. Exchange only observed
+            # neighbors and the two surrounding physical summaries in the same stratum.
+            local[:,1:,:4] = patch[perm,1:,:4]
+            pred = models[primary].predict_measurements(native,(altered,local,points),neighbors)
+            output[primary+'-donor'] = pred['score'].cpu().numpy()
         if role=='dev' and i%32==0:
             print('Geometry transfer development',i,round(time.perf_counter()-start),flush=True)
         return output
     confirm_ec(runs/'anchor-192',runs/'normal-192',destination,contributions=scores,
-        meta=dict(mode='interface',primary=primary,fits=list(models),strict_comparators=list(models),
-                  operating_comparators=list(models)),start=start,component='interface',names=list(models))
+        meta=dict(mode='interface',primary=primary,fits=list(models),strict_comparators=names,
+                  operating_comparators=names),start=start,component='interface',names=names)
 
 
 @torch.inference_mode()
@@ -4935,7 +4950,14 @@ def native_learning(parent,destination,anchored,steps,seed):
         context = x[:,width+34:]
         physical = x[:,width+26:width+34]
         ranges = patch[:,0,-1]*50
-        error,_,ce = contextual_terms(model,context,physical,ranges,ids,torch.cat((a,g),1))
+        center = torch.cat((a,g),1)
+        if hasattr(model,'shortlist'):
+            inputs = torch.cat((context,physical,ranges[:,None],torch.log1p(joint)),1)
+            ranking = model.shortlist.verifier.normal_rank_logits(inputs,ids)
+            ce = -F.log_softmax(ranking,1)[:,0]
+            error = model.neighbor_residual(context,center)
+        else:
+            error,_,ce = contextual_terms(model,context,physical,ranges,ids,center)
         # Normal target prediction constrains joint keys through absolute distance
         # and constrains selection through the observed four-identity event.
         objective = sum(classification)+.02*(sum(absolute)+radii[-1].mean())+error.mean()+.1*ce.mean()
@@ -4947,6 +4969,7 @@ def native_learning(parent,destination,anchored,steps,seed):
         values = [losses(h[z],hp[z],hy[z]) for z in torch.arange(len(h),device='cuda').split(1024)]
         return dict(objective=float(torch.stack([v[0] for v in values]).mean()),
                     mean_radii=torch.cat([v[1] for v in values]).mean(0).tolist())
+    initial = {k:v.detach().cpu().clone() for k,v in model.named_parameters() if v.requires_grad}
     history = [diagnose()]
     prep = time.perf_counter()-start
     optimizer = torch.optim.AdamW(model.parameters(),lr=1e-5,weight_decay=0.)
@@ -4963,11 +4986,18 @@ def native_learning(parent,destination,anchored,steps,seed):
         if step+1 in (steps//2,steps):
             history.append(diagnose())
     destination.mkdir(parents=True)
-    torch.save(dict(native_width=model.native_width,use_physical=model.use_physical,view=model.view,
-                    model=model.state_dict()),destination/'model.pt')
+    config = torch.load(parent/'model.pt',map_location='cpu',weights_only=True)
+    config['model'] = model.state_dict()
+    torch.save(config,destination/'model.pt')
+    changes = {}
+    for name,value in model.named_parameters():
+        if name in initial:
+            root = name.split('.')[0]
+            changes[root] = changes.get(root,0.)+float((value.detach().cpu()-initial[name]).double().square().sum())
+
     p.write_json(destination/'fit.json',dict(parent=parent.name,seed=seed,steps=steps,batch=512,
         normal_fit=len(x),normal_probe=len(h),anchor_radius=anchored,normal_learning=history,
-        occupied_classes=[torch.where(k.sum(0)>0)[0].tolist() for k in membership],
+        changes={k:math.sqrt(v) for k,v in changes.items()},occupied_classes=[torch.where(k.sum(0)>0)[0].tolist() for k in membership],
         preparation_seconds=prep,seconds=time.perf_counter()-start))
 
 
@@ -9219,6 +9249,7 @@ if __name__ == "__main__":
     compare_geometry = tasks.add_parser("geometry-compare")
     compare_geometry.add_argument("destination",type=Path)
     compare_geometry.add_argument("paths",type=Path,nargs="+")
+    compare_geometry.add_argument("--physical-donor",action="store_true")
     tasks.add_parser("rule-targets").add_argument("destination",type=Path)
     joint_rules = tasks.add_parser("rule-joint")
     joint_rules.add_argument("parent",type=Path)
@@ -9264,7 +9295,7 @@ if __name__ == "__main__":
         elif args.task == "geometry-transfer":
             geometry_fit(args.parent,args.destination,args.objective,args.steps,args.seed)
         elif args.task == "geometry-compare":
-            geometry_compare(args.destination,args.paths)
+            geometry_compare(args.destination,args.paths,args.physical_donor)
         elif args.task == "rule-gradients":
             rule_gradients(args.destination)
         elif args.task == "rule-fit":
