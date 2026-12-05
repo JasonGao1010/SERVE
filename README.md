@@ -6,7 +6,7 @@ The active detector is **Native R3**, a pointwise LiDAR anomaly enhancement of f
 | --- | --- |
 | Enhancement | `assets/runs/rules/native-r3/model.pt` · SHA-256 `3275fe114dbc0a026f08abc93432f5635da2e9bca73f6a2323413deb3fd4ead0` |
 | Frozen host | `assets/host.pt` · extracted from the adapted semantic weights of `64e0d3a97a625627c3d55308f35ef30676e21dfdf8f24becde8c663821d22b41` |
-| Source lineage | Native R3 at Git revision `6cfbe34aac42451e3b42b5af60fb4739c86adc63`; the consolidation commit carries its extracted implementation. |
+| Source lineage | Native R3 at Git revision `6cfbe34aac42451e3b42b5af60fb4739c86adc63`; accepted extracted source at `c40999f6934e4e10761e2cc9777df808d7e690fe`. |
 | Fixed development result | AP 47.6619%, AUROC 98.7561%, FPR95 5.8080%. At 0.01% inlier FPR, 1,889 false alarms, 3,693 anomaly returns and 125 scan-instances. |
 
 ## Run
