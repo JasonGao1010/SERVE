@@ -4841,10 +4841,7 @@ def rule_joint(parent,targets,destination,scope,epochs,seed):
         a = model.support_gain[0]*evidence['A'][rows]+model.support_offset[0]
         g = model.support_gain[1]*evidence['G'][rows]+model.support_offset[1]
         return torch.stack((residual.square().mean(),(a-a0).square().mean(),(g-g0).square().mean()))
-    names = ('appearance_adapter','geometry','geometry_transfer','orbit_adapter','joint_memory','geometry_memory',
-             'appearance_memory','template_context','conditional','neighbor_weight','support_gain','neighborhood')
-    before = {n:v.detach().cpu().clone() for n,v in model.named_parameters()
-              if v.requires_grad and n.split('.')[0] in names}
+    before = {n:v.detach().cpu().clone() for n,v in model.named_parameters() if v.requires_grad}
     fit = np.asarray([i for i in range(350) if i%10!=9])
     probe = np.arange(9,350,10)
     @torch.no_grad()
@@ -5080,8 +5077,10 @@ def train_native_objective(parent,destination,anchored,steps,seed,fit,probe,data
         # and constrains selection through the observed four-identity event.
         objective = sum(classification)+.02*(sum(absolute)+radii[-1].mean())+error.mean()+.1*ce.mean()
         return objective,torch.stack([*radii,geometric_support,local],1)
-    with torch.no_grad():
-        reference = torch.cat([losses(x[z],patch[z],y[z])[1] for z in torch.arange(len(x),device='cuda').split(1024)])
+    reference = None
+    if anchored:
+        with torch.no_grad():
+            reference = torch.cat([losses(x[z],patch[z],y[z])[1] for z in torch.arange(len(x),device='cuda').split(1024)])
     @torch.no_grad()
     def diagnose():
         values = [losses(h[z],hp[z],hy[z]) for z in torch.arange(len(h),device='cuda').split(1024)]
@@ -5116,6 +5115,7 @@ def train_native_objective(parent,destination,anchored,steps,seed,fit,probe,data
     p.write_json(destination/'fit.json',dict(parent=parent.name,seed=seed,steps=steps,batch=512,
         normal_fit=len(x),normal_probe=len(h),anchor_normal_support=anchored,normal_learning=history,
         coordinates=["appearance_radius_iqr","geometry_radius_iqr","joint_radius_iqr","G","local_interaction"],
+        fit_class_counts=torch.bincount(y[y>=0],minlength=19).tolist(),
         changes={k:math.sqrt(v) for k,v in changes.items()},occupied_classes=[torch.where(k.sum(0)>0)[0].tolist() for k in membership],
         shared_data_seconds=data_seconds,preparation_seconds=prep,seconds=time.perf_counter()-start))
 
