@@ -5288,6 +5288,31 @@ def rule_cost(paths,destination):
                         if (not np.array_equal(score,np.fromfile(output,'<f4')) or not np.array_equal(original['slots'],raw['slots'])
                             or not np.array_equal(original['logits'],pred['logits'].cpu().numpy())):
                             raise ValueError('CLI changed scores or native logits')
+                    if native:
+                        import shutil
+                        isolated = Path(temp)/'source'
+                        isolated.mkdir()
+                        for source in ('train.py','prepare.py'):
+                            shutil.copyfile(p.ROOT/source,isolated/source)
+                        (isolated/'vendor').symlink_to(p.ROOT/'vendor',target_is_directory=True)
+                        packet = Path(temp)/'observations.npz'
+                        np.savez(packet,xyz=obs.xyz,ids=obs.ids,features=obs.features.cpu().numpy(),
+                            logits=obs.logits.cpu().numpy(),vocabulary=obs.vocabulary,intensity=obs.intensity,
+                            expected=pred['score'].cpu().numpy())
+                        # This source tree has no bootstrap checkpoint, dataset,
+                        # teacher, historical normal bank or separate host model.
+                        script = """import sys,numpy as np,torch,train
+with torch.inference_mode(),np.load(sys.argv[2]) as sh,train.threadpool_limits(limits=train.p.THREADS):
+    model=train.load_rules(sys.argv[1])
+    obs=train.p.PointObservations(sh['xyz'],sh['ids'],torch.from_numpy(sh['features']).cuda(),
+        torch.from_numpy(sh['logits']).cuda(),tuple(sh['vocabulary']),sh['intensity'])
+    out=model.predict(obs)
+    if not np.array_equal(out['score'].cpu(),sh['expected']) or not np.array_equal(out['slots'],obs.ids):
+        raise ValueError('Isolated native enhancement differs')
+"""
+                        subprocess.run([sys.executable,'-c',script,str((path/'model.pt').resolve()),str(packet)],
+                                       cwd=isolated,check=True)
+                        results[path.name]['standalone_points'] = len(obs.ids)
                 results[path.name]['cli_slots'] = raw['slot_count']
     p.write_json(destination,results)
 
