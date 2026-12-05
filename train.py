@@ -4130,32 +4130,43 @@ class RuleTemplates(Model):
         context = torch.as_tensor(design,device=device,dtype=energy.dtype)
         target = torch.cat([F.normalize(enc[k],dim=1) for k in ('appearance','geometry')],1)
         ranges = torch.linalg.vector_norm(sample['xyzi'][:,:3],dim=1)
-        if hasattr(self,'template_context'):
+        if hasattr(self,'shortlist'):
             physical = enc.get('physical')
             if physical is None:
-                physical = rule_physical(sample['xyzi']) if self.template_context.use_physical else context[:,:8]
-            responses = [contextual_terms(self,*parts) for parts in zip(*(v.split(8192) for v in
-                         (context,physical,ranges,ids,target)))]
-            error,scene,_ = map(torch.cat,zip(*responses))
-            shape = torch.zeros_like(error)
+                physical = rule_physical(sample['xyzi'])
+            local_score = shortlist_local(self,enc,context,ranges,ids,joint,self.neighbor_residual(context,target),physical)
         else:
-            error = self.neighbor_residual(context,target)
-            modes = self.fine_support.local_id(enc['shallow'],enc['alternate_shallow'])
-            scenes, shapes = [], []
-            for c,r,j,k in zip(context.split(8192),ranges.split(8192),ids.split(8192),modes.split(8192)):
-                scene,weights = self.conditional.surprise(c,r,j,weights=True)
-                scenes.append(scene)
-                shapes.append(self.fine_support.pairing_surprise(k,j,weights,self.conditional.range_band(r)))
-            scene = torch.cat(scenes)
-            shape = normal_excess(torch.cat(shapes),self.fine_support.quantiles)
-        terms = (appearance,geom,normal_excess(joint,q[3]),normal_excess(error,self.neighbor_quantiles),
-                 normal_excess(scene,self.conditional.quantiles),shape)
-        a,g,d,e,c,l = (x.double()*gain+offset for x,gain,offset in zip(terms,self.support_gain,self.support_offset))
+            if hasattr(self,'template_context'):
+                physical = enc.get('physical')
+                if physical is None:
+                    physical = rule_physical(sample['xyzi']) if self.template_context.use_physical else context[:,:8]
+                responses = [contextual_terms(self,*parts) for parts in zip(*(v.split(8192) for v in
+                             (context,physical,ranges,ids,target)))]
+                error,scene,_ = map(torch.cat,zip(*responses))
+                shape = torch.zeros_like(error)
+            else:
+                error = self.neighbor_residual(context,target)
+                modes = self.fine_support.local_id(enc['shallow'],enc['alternate_shallow'])
+                scenes, shapes = [], []
+                for c,r,j,k in zip(context.split(8192),ranges.split(8192),ids.split(8192),modes.split(8192)):
+                    scene,weights = self.conditional.surprise(c,r,j,weights=True)
+                    scenes.append(scene)
+                    shapes.append(self.fine_support.pairing_surprise(k,j,weights,self.conditional.range_band(r)))
+                scene = torch.cat(scenes)
+                shape = normal_excess(torch.cat(shapes),self.fine_support.quantiles)
+            terms = (normal_excess(joint,q[3]),normal_excess(error,self.neighbor_quantiles),
+                     normal_excess(scene,self.conditional.quantiles),shape)
+            d,e,c,l = (x.double()*gain+offset for x,gain,offset in zip(terms,self.support_gain[2:],self.support_offset[2:]))
+            local_score = d+(e+c+l)
+            if evidence is not None:
+                evidence.update(zip(('D','E','C','L'),terms))
+        a = appearance*self.support_gain[0]+self.support_offset[0]
+        g = geom*self.support_gain[1]+self.support_offset[1]
         semantic = energy.argmin(1)
         classes = semantic.cpu().numpy()
-        local = self.neighborhood[2](d+(e+c+l),near,(dist<=1.) & (classes[near]==classes[:,None]))
+        local = self.neighborhood[2](local_score,near,(dist<=1.) & (classes[near]==classes[:,None]))
         if evidence is not None:
-            evidence.update(zip(('A','G','D','E','C','L'),terms))
+            evidence.update(A=appearance,G=geom,local_score=local_score,spatial=local)
             evidence.update(reference_ids=ids,appearance_radius=radius,geometry_distance=geo,joint_distance=joint)
         return dict(score=(a+g+local).float(),semantic=semantic,logits=-energy)
 
@@ -4168,13 +4179,16 @@ def load_rules(path=None,*,parent=None):
     saved = torch.load(path,map_location='cpu',weights_only=True) if path else None
     if saved and 'native_width' in saved:
         model = NativeRules(saved['native_width'],saved['use_physical'],saved['view']).cuda().eval()
-        model.load_state_dict(saved['model'],strict=True)
-        return model
-    model = RuleTemplates().cuda().eval()
-    if saved:
-        enable_context(model,saved['mode'])
-        if 'geometry_width' in saved:
+    else:
+        model = RuleTemplates().cuda().eval()
+        if saved and 'mode' in saved:
+            enable_context(model,saved['mode'])
+        if saved and 'geometry_width' in saved:
             enable_geometry_transfer(model,saved['geometry_width'])
+    if saved:
+        if 'shortlist' in saved:
+            state = {k.removeprefix('shortlist.'):v for k,v in saved['model'].items() if k.startswith('shortlist.')}
+            install_shortlist(model,reference_from_config(dict(**saved['shortlist'],state=state)))
         model.load_state_dict(saved['model'],strict=True)
         return model
     state = torch.load(parent or p.ROOT/'model.pt',map_location='cpu',weights_only=True)
@@ -4210,6 +4224,8 @@ def rule_parity(destination):
                 or not np.array_equal(sh['semantic'],result['semantic'].cpu().numpy())):
                 raise ValueError(f'Parent identity changed at frame {i}')
             for name,value in evidence.items():
+                if name in ('local_score','spatial'):
+                    continue
                 x,y = value.cpu().numpy(),sh[name]
                 delta = float(np.abs(x-y).max())
                 errors[name] = max(delta,errors.get(name,0))
@@ -5022,6 +5038,58 @@ def native_fit(parent,targets,destination,view,steps,seed):
     p.write_json(destination/'fit.json',dict(parent=parent.name,parent_checkpoint=p.digest(parent/'model.pt'),
         view=view,seed=seed,steps=steps if view=='moment' else 0,batch=512,probe_view_metric_and_radius=history,
         preparation_seconds=prep,seconds=time.perf_counter()-start))
+
+
+def shortlist_local(model,enc,context,ranges,ids,joint,error,physical):
+    """Verify the four current joint templates with separate appearance and physical queries."""
+    memory = model.joint_memory
+    features = model.joint_features(enc['appearance'],enc['geometry']).double().cpu()
+    query = ((features-memory.center.cpu())/memory.scale.cpu())@memory.transform.cpu()
+    distances = torch.cat([(x[:,None]-memory.bank.cpu()[j.cpu()]).norm(dim=2)
+                           for x,j in zip(query.split(4096),ids.split(4096))]).to(context.device)
+    x = torch.cat((context,physical,ranges[:,None],torch.log1p(distances).float()),1)
+    q = model.score_quantiles[3]
+    e = model.neighbor_quantiles
+    d = (joint-q[3])/(q[2]-q[0])
+    residual = (error-e[3])/(e[2]-e[0])
+    z = torch.stack((torch.zeros_like(d),torch.zeros_like(d),d,residual),1).float()
+    return torch.cat([model.shortlist(a,j,c) for a,j,c in zip(x.split(4096),ids.split(4096),z.split(4096))]).double()
+
+
+def install_shortlist(model,core):
+    for name in ('fine_support','conditional','template_context'):
+        if hasattr(model,name):
+            delattr(model,name)
+    model.shortlist = core
+
+
+def shortlist_init(parent,reference,destination):
+    import time
+    start = time.perf_counter()
+    if destination.exists():
+        raise FileExistsError(destination)
+    if parent.name=='additive':
+        model,config = load_rules(),{}
+    else:
+        ck = parent/'model.pt'
+        metadata = torch.load(ck,map_location='cpu',weights_only=True)
+        config = {k:v for k,v in metadata.items() if k!='model'}
+        del metadata
+        model = load_rules(ck)
+    core,definition = restore_reference(reference)
+    if not isinstance(core,JointVerifier) or not isinstance(core.verifier,TemplateVerifier):
+        raise ValueError('Expected an R3 template initializer')
+    install_shortlist(model,core)
+    # R3 was fitted with the inherited affine E measurement on both modalities.
+    state = torch.load(p.ROOT/'model.pt',map_location='cpu',weights_only=True)
+    with torch.no_grad():
+        for name in ('neighbor_weight','neighbor_bias'):
+            getattr(model,name).copy_(state[name])
+    config['shortlist'] = {k:v for k,v in definition.items() if k!='state'}
+    destination.mkdir(parents=True)
+    torch.save(dict(**config,model=model.state_dict()),destination/'model.pt')
+    p.write_json(destination/'fit.json',dict(parent=parent.name,initialization=reference.name,
+        core_sha256=p.digest(reference/'core.pt'),seconds=time.perf_counter()-start))
 
 
 def load_scoring_model(checkpoint, verification, core_path=None):
@@ -6412,6 +6480,10 @@ def reference_network(state,mode):
 
 def restore_reference(path):
     cfg=torch.load(path/'core.pt',map_location='cuda',weights_only=True)
+    return reference_from_config(cfg,path),cfg
+
+
+def reference_from_config(cfg,path=None):
     state,mode=cfg['state'],cfg['mode']
     if mode in ('cross','independent'):
         core=CrossModalVerifier(state['appearance'],state['geometry'],state['bandwidth'],state['context_mean'],
@@ -6437,7 +6509,7 @@ def restore_reference(path):
         core=reference_network(state,mode)
     core=core.cuda()
     core.load_state_dict(state)
-    return core,cfg
+    return core
 
 
 def fit_joint_reference(normal,cache,parent,destination,mode,steps,batch,seed,lr_scale=1.):
@@ -9092,9 +9164,15 @@ if __name__ == "__main__":
     learn_native.add_argument("--anchored",action="store_true")
     learn_native.add_argument("--steps",type=int,default=8192)
     learn_native.add_argument("--seed",type=int,default=206)
+    shortlist = tasks.add_parser("rule-shortlist")
+    shortlist.add_argument("parent",type=Path)
+    shortlist.add_argument("reference",type=Path)
+    shortlist.add_argument("destination",type=Path)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "native-learn":
+        if args.task == "rule-shortlist":
+            shortlist_init(args.parent,args.reference,args.destination)
+        elif args.task == "native-learn":
             native_learning(args.parent,args.destination,args.anchored,args.steps,args.seed)
         elif args.task == "native-rules":
             native_fit(args.parent,args.targets,args.destination,args.view,args.steps,args.seed)
