@@ -15,6 +15,8 @@ The accepted model adds a learned connected-surface readout to Native R3 with sp
 
 The accepted checkpoint is `assets/runs/region-repeat/model.pt` (SHA-256 `d7e523eca37570d3ed4e103fe74e72d10e69badaf0480aec725e25b0e8cc9c33`, candidate source `1c81a1c`). Complete Dev-192 AP is 48.0015%, AUROC is 98.7898% and FPR95 is 5.8106%. At 1,889 false alarms the model recovered 3,728 anomaly returns across 133 scan-instances. The paired AP change from spatial attention was +0.2995 percentage points (95% sequence interval +0.0691 to +0.4077). The development target is 70.0%.
 
+The active design discussion is [learning complementary evidence for category support](docs/category-support.md). Density training commands below reproduce the archived experiment.
+
 ## Run
 
 Use the CUDA environment in `requirements.txt`, the frozen host and current enhancement weights above and STU under `~/Data/STU` (override with `STU_ROOT`). From the project root on this machine:
