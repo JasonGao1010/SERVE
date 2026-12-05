@@ -1,0 +1,24 @@
+# Rule-inclusive template learning
+
+## Strong initialization
+
+The parent is the deployed STU-adapted LitePT with full additive verification. Both orientations use the original inverse map and the native lower-ambiguity semantic decision. The appearance adapter begins at zero residual. Independent normal banks have 512 appearance, 512 geometry and 512 joint templates. The first compares both views to the same appearance reference under the fitted FP64 metric and takes the fourth distance. The second takes its own nearest physical reference. The third supplies an absolute joint distance and four bank-order identities. Reference selection is discrete. Gradients pass through the selected coordinates, bank values and metric transforms.
+
+The inherited contextual predictor E compares the normal semantic and physical center against surrounding cells. C compares prior with conditional probability of the retrieved joint identities. L measures support for the observed shallow shape mode under the range-conditioned pairing table. Their separately clipped values add in FP64. The neighborhood operators include the center explicitly, preserve the original 32-neighbor search and radius masks, and interpolate the original order statistic toward the masked mean with initial coefficient zero. Appearance retains range scaling, median, maximum and within-frame IQR. The interaction retains same-semantic spatial median. Six trainable gains and offsets start at identity. The output is one FP32 score per observed point.
+
+The full live verification at f6d185b read the 192 fixed scans and compared the complete observed-point forward pass with the corresponding parent evidence. All semantic predictions, slots and joint IDs matched. The largest absolute appearance-radius and geometry-distance differences were 1.43e-14 and 3.18e-14. Joint distance and E/C/L were identical. The maximum final-score difference was zero on every observed point. On 18,904,679 eligible returns, AP was 48.235063%, AUROC 98.806938% and FPR95 5.356132%. All alarm identities agreed at the three empirical ceilings, with 3,783, 5,404 and 7,463 detections at 1,889, 18,896 and 188,962 false alarms. Verification took 297.13 seconds and peaked at 1.64 GB allocated GPU memory. The fixed controls remain original SERVE (45.6691 AP) and both R3 checkpoints (49.9835 and 49.8795 AP).
+
+## Dependency inventory and first learning contrast
+
+| Component | Additive initialization | Template-conditioned prediction candidate |
+| --- | --- | --- |
+| Host and point mapping | Adapted LitePT, frozen native two-view semantic decision and inverse maps | Same |
+| Appearance | Two inherited 48-channel return embeddings and trainable residual adapter | Same |
+| Geometry | Two-view internal taps, spatial encoder, orbit correction and cross-scale residual | Same |
+| Normal references | Separate marginal and joint banks, fitted transforms, conditional priors and fixed inherited calibration | Same, with trainable template values initialized by undoing the joint transform |
+| Verification | E affine map, C reference network, shallow shape encoder, mode centers and L pairing table | Jointly fitted E predictor and C posterior. Shape encoder, shallow capture hooks and shape lookup are removed |
+| Physical conditioning | Backbone taps and geometric support | Optionally also uses raw height and remission moments in occupied face-adjacent cells at 0.75 and 2.25 m |
+| Normal learning | Inherited normal fitting and calibration | Normal center coordinates and four retrieved normal identities. No anomaly target. Inherited retrieval supplies the shortlist target |
+| Sensor interface | Optional general metadata, fixed host, one observed acquisition | Same. Beam count has no effect in this family |
+
+The first contrast tests whether measured neighboring geometry improves the normal template posterior and target-excluded center prediction. The posterior-weighted normal template value, centered by its range prior, corrects the affine conditional mean. Jointly optimize template values, posterior and affine predictor on the fixed 315 normal scans. Measure on the other 35. The physical and semantic-only fits share the same training queries. A third fit gives half the batch to class-stratified native predictions. A within-scan native-class/range donor tests use of actual physical context after fitting. E+C isolates the effect of dropping shape alone. Each candidate is scored against additive and both R3 controls. Cached fitting inputs contain host-specific normal representations. Portability remains an empirical question.
