@@ -4072,6 +4072,13 @@ class RuleTemplates(Model):
             delta = torch.cat((delta,displacement),1)
         return torch.linalg.vector_norm(delta,dim=1),ids
 
+    def encode_view(self,sample,positions):
+        if hasattr(self,'fine_support'):
+            return super().encode_view(sample,positions)
+        enc = SERVE.encode(self,sample,positions)
+        enc['shallow'] = None
+        return enc
+
     def encode(self,sample,positions=None):
         encoded = super().encode(sample,positions)
         for key in ('appearance','alternate_appearance'):
@@ -4110,17 +4117,25 @@ class RuleTemplates(Model):
         design = neighbor_design(sample,enc,np.arange(len(xyz)))
         context = torch.as_tensor(design,device=device,dtype=energy.dtype)
         target = torch.cat([F.normalize(enc[k],dim=1) for k in ('appearance','geometry')],1)
-        error = self.neighbor_residual(context,target)
         ranges = torch.linalg.vector_norm(sample['xyzi'][:,:3],dim=1)
-        modes = self.fine_support.local_id(enc['shallow'],enc['alternate_shallow'])
-        scenes, shapes = [], []
-        for c,r,j,k in zip(context.split(8192),ranges.split(8192),ids.split(8192),modes.split(8192)):
-            scene,weights = self.conditional.surprise(c,r,j,weights=True)
-            scenes.append(scene)
-            shapes.append(self.fine_support.pairing_surprise(k,j,weights,self.conditional.range_band(r)))
+        if hasattr(self,'template_context'):
+            physical = rule_physical(sample['xyzi']) if self.template_context.use_physical else context[:,:8]
+            responses = [contextual_terms(self,*parts) for parts in zip(*(v.split(8192) for v in
+                         (context,physical,ranges,ids,target)))]
+            error,scene,_ = map(torch.cat,zip(*responses))
+            shape = torch.zeros_like(error)
+        else:
+            error = self.neighbor_residual(context,target)
+            modes = self.fine_support.local_id(enc['shallow'],enc['alternate_shallow'])
+            scenes, shapes = [], []
+            for c,r,j,k in zip(context.split(8192),ranges.split(8192),ids.split(8192),modes.split(8192)):
+                scene,weights = self.conditional.surprise(c,r,j,weights=True)
+                scenes.append(scene)
+                shapes.append(self.fine_support.pairing_surprise(k,j,weights,self.conditional.range_band(r)))
+            scene = torch.cat(scenes)
+            shape = normal_excess(torch.cat(shapes),self.fine_support.quantiles)
         terms = (appearance,geom,normal_excess(joint,q[3]),normal_excess(error,self.neighbor_quantiles),
-                 normal_excess(torch.cat(scenes),self.conditional.quantiles),
-                 normal_excess(torch.cat(shapes),self.fine_support.quantiles))
+                 normal_excess(scene,self.conditional.quantiles),shape)
         a,g,d,e,c,l = (x.double()*gain+offset for x,gain,offset in zip(terms,self.support_gain,self.support_offset))
         semantic = energy.argmin(1)
         classes = semantic.cpu().numpy()
@@ -4144,7 +4159,9 @@ def load_rules(path=None):
     if set(missing)!=expected or extra:
         raise ValueError('Additive parent differs from expected architecture')
     if path:
-        model.load_state_dict(torch.load(path,map_location='cpu',weights_only=True),strict=True)
+        saved = torch.load(path,map_location='cpu',weights_only=True)
+        enable_context(model,saved['mode'])
+        model.load_state_dict(saved['model'],strict=True)
     return model
 
 
@@ -4202,6 +4219,178 @@ def rule_parity(destination):
         parent=p.rank_metrics(ref[y==0],ref[y==1]),budgets=budgets,eligible=len(y),anomalies=int(y.sum()),
         different_float32=int((ref!=pred).sum()),seconds=time.perf_counter()-start,
         gpu_peak=torch.cuda.max_memory_allocated()))
+
+
+def rule_gradients(destination):
+    """Use actual normal returns to check frozen semantics, both view taps and score gradients."""
+    raw,_ = p.evidence_frame('fit',0)
+    sample = p.to_device(p.voxelize(raw['xyzi']),'cuda')
+    model = load_rules()
+    parent = load_scoring_model(p.ROOT/'model.pt','additive')
+    with torch.no_grad():
+        actual,reference = model.encode(sample),parent.encode(sample)
+        checked = {}
+        for key in ('appearance','geometry','alternate_appearance','shallow','alternate_shallow','context','semantic_full'):
+            if not torch.equal(actual[key],reference[key]):
+                raise ValueError(f'Live representation changed: {key}')
+            checked[key] = list(actual[key].shape)
+        rows = torch.arange(0,len(raw['xyzi']),23,device='cuda')
+        for name in ('appearance','geometry'):
+            source = actual[name][rows]
+            memory = getattr(parent,name+'_memory')
+            query = unit_numpy(source.cpu().numpy())
+            alt = actual['alternate_appearance'][rows] if name=='appearance' else None
+            if alt is not None:
+                query = .5*(query+unit_numpy(alt.cpu().numpy()))
+            distance = cdist(query @ memory.metric.cpu().numpy(),memory.bank.cpu().numpy())
+            _,ids = model.marginal(source,getattr(model,name+'_memory'),alt)
+            expected = np.argsort(distance,axis=1,kind='stable')[:,:ids.shape[1]]
+            if not np.array_equal(expected,ids.numpy()):
+                raise ValueError(f'Independent {name} assignments changed')
+            checked[name+'_ids'] = list(ids.shape)
+    del actual,reference,parent
+    # Differentiate the complete score, including global frame quantiles, on a normal scan.
+    score = model.predict(sample)['score']
+    score.square().mean().backward()
+    groups = ('appearance_adapter','geometry','orbit_adapter','shared_scene','conditional','neighbor_weight',
+              'appearance_memory','geometry_memory','joint_memory','support_gain','neighborhood','fine_predictor')
+    norms = {k:sum(float(v.grad.detach().double().square().sum()) for n,v in model.named_parameters()
+                   if n.split('.')[0]==k and v.grad is not None)**.5 for k in groups}
+    if any(not math.isfinite(v) or v<=0 for v in norms.values()) or any(v.grad is not None for v in model.appearance.parameters()):
+        raise ValueError(f'Invalid score gradients: {norms}')
+    p.write_json(destination,dict(frame=0,population='fit',points=len(score),representations=checked,
+                                 gradient_norms=norms,gpu_peak=torch.cuda.max_memory_allocated()))
+
+
+class TemplateContext(nn.Module):
+    """Predict normal modality coordinates from a distribution over normal templates."""
+    def __init__(self, memory, use_physical):
+        super().__init__()
+        self.use_physical = use_physical
+        # Undo the inherited joint metric to initialize each value in actual A/G coordinates.
+        with torch.no_grad():
+            values = torch.linalg.solve(memory.transform.cpu().T,memory.bank.cpu().T).T
+            values = values*memory.scale.cpu()+memory.center.cpu()
+        self.values = nn.Parameter(values[:,:112].float().contiguous())
+        self.physical = network(8,48,512)
+        nn.init.zeros_(self.physical[-1].weight)
+        nn.init.zeros_(self.physical[-1].bias)
+        self.amplitude = nn.Parameter(torch.zeros(112))
+        self.register_buffer('mean',torch.zeros(8))
+        self.register_buffer('scale',torch.ones(8))
+
+    def forward(self, conditional, context, ranges, physical):
+        logits,prior = conditional.logits(context,ranges)
+        if self.use_physical:
+            logits = logits+self.physical(((physical-self.mean)/self.scale).clamp(-12,12))
+        posterior = F.log_softmax(logits,1)
+        delta = (posterior.exp()-prior.softmax(1)) @ self.values
+        return posterior,prior,delta*self.amplitude
+
+
+def rule_physical(xyzi):
+    raw = xyzi.detach().cpu().numpy()
+    moments = np.column_stack((raw[:,2:4],raw[:,2:4]**2))
+    rows = np.arange(len(raw))
+    return torch.as_tensor(np.column_stack([surrounding_context(raw[:,:3],moments,width,rows)[0]
+                            for width in (.75,2.25)]),device=xyzi.device,dtype=xyzi.dtype)
+
+
+def contextual_terms(model,context,physical,ranges,ids,target):
+    posterior,prior,delta = model.template_context(model.conditional,context,ranges,physical)
+    error = (target-(context@model.neighbor_weight+model.neighbor_bias+delta)).square().sum(1)
+    assigned = posterior.gather(1,ids)
+    surprise = prior.gather(1,ids).logsumexp(1)-assigned.logsumexp(1)
+    return error,surprise,-assigned.mean(1)
+
+
+def enable_context(model,mode):
+    model.template_context = TemplateContext(model.joint_memory,mode!='semantic').to(model.neighbor_bias.device)
+    del model.fine_support
+    return model
+
+
+def rule_observations(rich):
+    return np.column_stack((rich['context'],rich['physical'],rich['ranges'],rich['center'])).astype(np.float32)
+
+
+def rule_batch(model,x,ids):
+    return contextual_terms(model,x[:,:40],x[:,40:48],x[:,48],ids,x[:,49:])
+
+
+def rule_fit(destination,mode,steps,seed):
+    import time
+    start = time.perf_counter()
+    if destination.exists():
+        raise FileExistsError(destination)
+    runs = p.ROOT/'assets/runs'
+    model = enable_context(load_rules(),mode)
+    p.seed_all(seed)
+    rows, probe = [],[]
+    for i in range(350):
+        with np.load(runs/'normal-192'/f'fit-{i:04}.npz') as sh, checked_reference(runs/'r2-observations','fit',i,sh) as rich:
+            (probe if i%10==9 else rows).append((rule_observations(rich),rich['ids'],rich['semantic']))
+    def pack(dataset):
+        return [torch.from_numpy(np.concatenate(v)).cuda() for v in zip(*dataset)]
+    x,ids,classes = pack(rows)
+    h,j,_ = pack(probe)
+    del rows,probe
+    model.template_context.mean.copy_(x[:,40:48].mean(0))
+    model.template_context.scale.copy_(x[:,40:48].std(0).clamp_min(1e-5))
+    params = [model.neighbor_weight,model.neighbor_bias,*model.template_context.parameters(),
+              *model.conditional.network.parameters()]
+    optimizer = torch.optim.AdamW(params,lr=.0003,weight_decay=0.)
+    rng = torch.Generator(device='cuda').manual_seed(seed)
+    def diagnostic():
+        with torch.no_grad():
+            return (torch.stack([torch.stack([v.double().sum() for v in rule_batch(model,h[z],j[z].long())])
+                for z in torch.arange(len(h),device='cuda').split(1024)]).sum(0)/len(h)).tolist()
+    history = [diagnostic()]
+    if mode=='balanced':
+        groups = [torch.where(classes==k)[0] for k in classes.unique()]
+    prep = time.perf_counter()-start
+    for step in range(steps):
+        idx = torch.randint(len(x),(512,),generator=rng,device='cuda')
+        if mode=='balanced':
+            # Retain empirical normals in half the batch and share half among native classes.
+            n = 256//len(groups)
+            idx[:n*len(groups)] = torch.cat([g[torch.randint(len(g),(n,),generator=rng,device='cuda')] for g in groups])
+        error,_,ce = rule_batch(model,x[idx],ids[idx].long())
+        loss = error.mean()+.1*ce.mean()
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+        if step+1 in (steps//2,steps):
+            history.append(diagnostic())
+    destination.mkdir(parents=True)
+    torch.save(dict(mode=mode,model=model.state_dict()),destination/'model.pt')
+    p.write_json(destination/'fit.json',dict(mode=mode,seed=seed,steps=steps,batch=512,fit=len(x),
+        probe=len(h),probe_error_surprise_crossentropy=history,amplitude_norm=float(model.template_context.amplitude.detach().norm()),
+        preparation_seconds=prep,seconds=time.perf_counter()-start))
+
+
+@torch.inference_mode()
+def rule_compare(destination,paths):
+    import time
+    start = time.perf_counter()
+    runs = p.ROOT/'assets/runs'
+    models = {path.name:load_rules(path/'model.pt') for path in paths}
+    def contributions(role,i,raw,sh):
+        with checked_reference(runs/'r2-observations',role,i,sh) as rich:
+            inputs = torch.from_numpy(rule_observations(rich)).cuda()
+            ids = torch.from_numpy(rich['ids'].astype(np.int64)).cuda()
+        out = {}
+        for name,model in models.items():
+            chunks = []
+            for x,j in zip(inputs.split(8192),ids.split(8192)):
+                err,surprise,_ = rule_batch(model,x,j)
+                chunks.append((normal_excess(err,model.neighbor_quantiles).double()
+                               +normal_excess(surprise,model.conditional.quantiles)).cpu().numpy())
+            out[name] = sh['D']+np.concatenate(chunks)
+        return out
+    confirm_ec(runs/'anchor-192',runs/'normal-192',destination,contributions=contributions,
+        meta=dict(mode='interface',primary=paths[0].name,fits=list(models),operating_comparators=list(models),
+                  strict_comparators=list(models)),start=start,component='local',names=list(models))
 
 
 def load_scoring_model(checkpoint, verification, core_path=None):
@@ -8233,9 +8422,24 @@ if __name__ == "__main__":
     forward_eval.add_argument("destination",type=Path)
     forward_eval.add_argument("fits",type=Path,nargs="+")
     tasks.add_parser("rule-parity").add_argument("destination",type=Path)
+    tasks.add_parser("rule-gradients").add_argument("destination",type=Path)
+    fit_rules = tasks.add_parser("rule-fit")
+    fit_rules.add_argument("destination",type=Path)
+    fit_rules.add_argument("mode",choices=("physical","semantic","balanced"))
+    fit_rules.add_argument("--steps",type=int,default=8192)
+    fit_rules.add_argument("--seed",type=int,default=206)
+    compare_rules = tasks.add_parser("rule-compare")
+    compare_rules.add_argument("destination",type=Path)
+    compare_rules.add_argument("paths",type=Path,nargs="+")
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "rule-parity":
+        if args.task == "rule-gradients":
+            rule_gradients(args.destination)
+        elif args.task == "rule-fit":
+            rule_fit(args.destination,args.mode,args.steps,args.seed)
+        elif args.task == "rule-compare":
+            rule_compare(args.destination,args.paths)
+        elif args.task == "rule-parity":
             rule_parity(args.destination)
         elif args.task == "strong-cache":
             strong_cache(args.destination)
