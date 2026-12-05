@@ -4080,6 +4080,10 @@ class RuleTemplates(Model):
         return enc
 
     def encode(self,sample,positions=None):
+        if hasattr(self,'geometry_transfer'):
+            if positions is not None:
+                raise ValueError('Geometry transfer uses full scans for spatial support')
+            return transfer_features(self,geometry_observation(self,sample))
         encoded = super().encode(sample,positions)
         for key in ('appearance','alternate_appearance'):
             encoded[key] = encoded[key]+self.appearance_adapter(encoded[key])
@@ -4107,7 +4111,7 @@ class RuleTemplates(Model):
         q = self.score_quantiles
         raw = ((values[:,:2]-q[:2,1])/(q[:2,2]-q[:2,0])).sum(1)
         distance = np.linalg.norm(xyz.astype(np.float64),axis=1)
-        near, dist = other_neighbors(xyz,32)
+        near, dist = sample['_spatial_neighbors'] if '_spatial_neighbors' in sample else other_neighbors(xyz,32)
         near, dist = near[:,:8], dist[:,:8]
         scale = np.interp(distance,self.range_centers.cpu().numpy(),self.range_scales.cpu().numpy())
         smooth = self.neighborhood[0](raw/torch.as_tensor(scale,device=device),near,dist<=1.)
@@ -4116,13 +4120,16 @@ class RuleTemplates(Model):
         if high-low <= 1e-12:
             raise ValueError('Degenerate scan scale')
         appearance = (composed-mid)/(high-low)
-        geom = self.geometry_scores(geo,sample,enc)
+        geom = (torch.maximum(normal_excess(geo,q[2]),enc['estimated_support']) if 'estimated_support' in enc
+                else self.geometry_scores(geo,sample,enc))
         design = neighbor_design(sample,enc,np.arange(len(xyz)))
         context = torch.as_tensor(design,device=device,dtype=energy.dtype)
         target = torch.cat([F.normalize(enc[k],dim=1) for k in ('appearance','geometry')],1)
         ranges = torch.linalg.vector_norm(sample['xyzi'][:,:3],dim=1)
         if hasattr(self,'template_context'):
-            physical = rule_physical(sample['xyzi']) if self.template_context.use_physical else context[:,:8]
+            physical = enc.get('physical')
+            if physical is None:
+                physical = rule_physical(sample['xyzi']) if self.template_context.use_physical else context[:,:8]
             responses = [contextual_terms(self,*parts) for parts in zip(*(v.split(8192) for v in
                          (context,physical,ranges,ids,target)))]
             error,scene,_ = map(torch.cat,zip(*responses))
@@ -4158,6 +4165,8 @@ def load_rules(path=None,*,parent=None):
     if path:
         saved = torch.load(path,map_location='cpu',weights_only=True)
         enable_context(model,saved['mode'])
+        if 'geometry_width' in saved:
+            enable_geometry_transfer(model,saved['geometry_width'])
         model.load_state_dict(saved['model'],strict=True)
         return model
     state = torch.load(parent or p.ROOT/'model.pt',map_location='cpu',weights_only=True)
@@ -4427,6 +4436,176 @@ def rule_compare(destination,paths):
     confirm_ec(runs/'anchor-192',runs/'normal-192',destination,contributions=contributions,
         meta=dict(mode='interface',primary=primary,fits=list(models),operating_comparators=names,
                   file_parity=live,strict_comparators=names),start=start,component='local',names=names)
+
+
+class GeometryTransfer(nn.Module):
+    """Recover independent physical support coordinates from native features and raw returns."""
+    def __init__(self,width):
+        super().__init__()
+        self.point = network(6,48,48)
+        self.register_buffer('location',torch.zeros(width+8))
+        self.register_buffer('scale',torch.ones(width+8))
+        self.affine = nn.Linear(width+8,64)
+        self.hidden = nn.Sequential(nn.Linear(width+8+96,192),nn.LayerNorm(192),nn.GELU(),
+                                    nn.Linear(192,192),nn.LayerNorm(192),nn.GELU())
+        self.direction = nn.Linear(192,64)
+        self.excess = nn.Linear(192,1)
+        nn.init.zeros_(self.direction.weight)
+        nn.init.zeros_(self.direction.bias)
+        nn.init.zeros_(self.excess.weight)
+        nn.init.zeros_(self.excess.bias)
+
+    def forward(self,x,patch):
+        x = ((x-self.location)/self.scale).clamp(-16,16)
+        tokens = self.point(patch)
+        h = self.hidden(torch.cat((x,tokens.mean(1),tokens.amax(1)),1))
+        return F.normalize(self.affine(x)+self.direction(h),dim=1),self.excess(h).flatten()
+
+
+def enable_geometry_transfer(model,width):
+    model.geometry_transfer = GeometryTransfer(width).to(model.neighbor_weight.device)
+    for name in ('geometry','orbit_adapter','fine_predictor','fine_centers','fine_bandwidth_squared',
+                 'fine_local_weight','fine_geometry_scale','fine_density','fine_quantiles'):
+        delattr(model,name)
+
+
+def geometry_observation(model,sample):
+    """The native head still evaluates its two deployed views. No encoder tap is captured."""
+    xyzi = sample['xyzi']
+    decoded = model.appearance.backbone_features(sample)
+    a = model.appearance.appearance_features(sample,decoded)
+    alternate = model.appearance.features(complementary_view(sample))
+    left,right = (model.appearance.feature_energy(x) for x in (a,alternate))
+    energy = torch.where((model.semantic_ambiguity(right)<model.semantic_ambiguity(left))[:,None],right,left)
+    rows = np.arange(len(xyzi))
+    patch = torch.as_tensor(raw_patch(xyzi.detach().cpu().numpy(),rows),device=xyzi.device)
+    physical = rule_physical(xyzi)
+    return dict(appearance=a,alternate_appearance=alternate,semantic=energy,semantic_full=energy,
+                physical=physical,coordinates=torch.cat((decoded,physical),1),patch=patch)
+
+
+def transfer_features(model,obs):
+    parts = [model.geometry_transfer(x,h) for x,h in zip(obs['coordinates'].split(8192),obs['patch'].split(8192))]
+    g,s = map(torch.cat,zip(*parts))
+    return dict(obs,appearance=obs['appearance']+model.appearance_adapter(obs['appearance']),
+                alternate_appearance=obs['alternate_appearance']+model.appearance_adapter(obs['alternate_appearance']),
+                geometry=g,estimated_support=s.clamp(0,1))
+
+
+def geometry_fit(parent,destination,objective,steps,seed):
+    import time
+    start = time.perf_counter()
+    if destination.exists():
+        raise FileExistsError(destination)
+    runs = p.ROOT/'assets/runs'
+    ck = parent/'model.pt'
+    saved = torch.load(ck,map_location='cpu',weights_only=True)
+    mode = saved['mode']
+    del saved
+    model = load_rules(ck).requires_grad_(False)
+    p.seed_all(seed)
+    rows,probe = [],[]
+    for i in range(350):
+        name = f'fit-{i:04}.npz'
+        norm = runs/'normal-192'/name
+        richpath = runs/'r2-observations'/name
+        with np.load(norm) as sh,checked_reference(runs/'r2-observations','fit',i,sh) as rich,np.load(runs/'r4-interface'/name) as interface:
+            if (interface['normal']!=p.digest(norm) or interface['rich']!=p.digest(richpath)
+                or interface['checkpoint']!=sh['checkpoint'] or not np.array_equal(interface['slots'],sh['slots'])):
+                raise ValueError('Changed geometry-transfer queries')
+            x = np.column_stack((interface['lite'],rich['physical'])).astype(np.float32)
+            (probe if i%10==9 else rows).append((x,interface['patch'],rich['center'],sh['G'].astype(np.float32)))
+    def pack(data):
+        return [torch.from_numpy(np.concatenate(v)).cuda() for v in zip(*data)]
+    x,patch,target,excess = pack(rows)
+    hold = pack(probe)
+    del rows,probe
+    width = x.shape[1]-8
+    enable_geometry_transfer(model,width)
+    head = model.geometry_transfer
+    head.location.copy_(x.mean(0))
+    head.scale.copy_(x.std(0).clamp_min(1e-5))
+    # Fit the affine starting direction on normal rows of the training split only.
+    design = ((x[::8]-head.location)/head.scale).clamp(-16,16).double()
+    design = torch.cat((design,torch.ones_like(design[:,:1])),1)
+    ridge = torch.eye(design.shape[1],dtype=design.dtype,device=design.device)*(.001*len(design))
+    coefficient = torch.linalg.solve(design.T@design+ridge,design.T@target[::8,48:].double())
+    with torch.no_grad():
+        head.affine.weight.copy_(coefficient[:-1].T)
+        head.affine.bias.copy_(coefficient[-1])
+    gm = model.geometry_memory
+    metric,bank = gm.metric.float(),gm.bank.float()
+    jm = model.joint_memory
+    joint_metric = jm.transform.float()/jm.scale.float()[:,None]
+    def losses(x,patch,target,excess):
+        pred,s = head(x,patch)
+        a,g = target[:,:48],target[:,48:]
+        error = pred-g
+        direction = error.square().sum(1)
+        physical = (error@metric).square().mean(1)
+        joint = ((model.joint_features(a,pred)-model.joint_features(a,g)) @ joint_metric).square().mean(1)
+        radius = torch.cdist(pred@metric,bank).amin(1)
+        q = model.score_quantiles[2].float()
+        support = torch.maximum(((radius-q[3])/(q[2]-q[0])).clamp(0,1),s)
+        # Positive calibrated normal tails receive greater weight, including boundary errors.
+        excess_loss = (1+15*excess)*(support-excess).square()
+        return torch.stack((direction,physical,joint,excess_loss),1)
+    @torch.no_grad()
+    def diagnose():
+        return (torch.stack([losses(*(v[sl] for v in hold)).double().sum(0)
+             for sl in torch.arange(len(hold[0]),device='cuda').split(1024)]).sum(0)/len(hold[0])).tolist()
+    rng = torch.Generator(device='cuda').manual_seed(seed)
+    optimizer = torch.optim.AdamW(head.parameters(),lr=.0004,weight_decay=.0001)
+    history = [diagnose()]
+    prep = time.perf_counter()-start
+    for step in range(steps):
+        idx = torch.randint(len(x),(512,),generator=rng,device='cuda')
+        components = losses(x[idx],patch[idx],target[idx],excess[idx]).mean(0)
+        loss = components[0]+components[3]
+        if objective=='metric':
+            loss = loss+components[1]+components[2]
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+        if step+1 in (steps//2,steps):
+            history.append(diagnose())
+    destination.mkdir(parents=True)
+    torch.save(dict(mode=mode,geometry_width=width,model=model.state_dict()),destination/'model.pt')
+    p.write_json(destination/'fit.json',dict(parent=parent.name,parent_checkpoint=p.digest(ck),objective=objective,
+        steps=steps,batch=512,seed=seed,normal_fit=len(x),normal_probe=len(hold[0]),probe_losses=history,
+        preparation_seconds=prep,seconds=time.perf_counter()-start))
+
+
+@torch.inference_mode()
+def geometry_compare(destination,paths):
+    import time
+    start = time.perf_counter()
+    if destination.exists():
+        raise FileExistsError(destination)
+    runs = p.ROOT/'assets/runs'
+    models = {path.name:load_rules(path/'model.pt') for path in paths}
+    primary = paths[0].name
+    cal = p.stu_normal_split()[1].records
+    def scores(role,i,raw,sh):
+        if role=='calibration':
+            raw = p.read_normal_record(cal[i])
+        if not np.array_equal(raw['slots'],sh['slots']):
+            raise ValueError('Geometry transfer point mapping changed')
+        sample = p.to_device(p.voxelize(raw['xyzi']),'cuda')
+        obs = geometry_observation(models[primary],sample)
+        sample['_spatial_neighbors'] = other_neighbors(raw['xyzi'][:,:3],32)
+        output = {}
+        for name,model in models.items():
+            pred = model.score_encoded(sample,transfer_features(model,obs))
+            if role=='dev' and not np.array_equal(pred['semantic'].cpu(),sh['semantic']):
+                raise ValueError('Geometry transfer changed native semantics')
+            output[name] = pred['score'].cpu().numpy()
+        if role=='dev' and i%32==0:
+            print('Geometry transfer development',i,round(time.perf_counter()-start),flush=True)
+        return output
+    confirm_ec(runs/'anchor-192',runs/'normal-192',destination,contributions=scores,
+        meta=dict(mode='interface',primary=primary,fits=list(models),strict_comparators=list(models),
+                  operating_comparators=list(models)),start=start,component='interface',names=list(models))
 
 
 def load_scoring_model(checkpoint, verification, core_path=None):
@@ -8467,9 +8646,22 @@ if __name__ == "__main__":
     compare_rules = tasks.add_parser("rule-compare")
     compare_rules.add_argument("destination",type=Path)
     compare_rules.add_argument("paths",type=Path,nargs="+")
+    transfer = tasks.add_parser("geometry-transfer")
+    transfer.add_argument("parent",type=Path)
+    transfer.add_argument("destination",type=Path)
+    transfer.add_argument("objective",choices=("direction","metric"))
+    transfer.add_argument("--steps",type=int,default=16384)
+    transfer.add_argument("--seed",type=int,default=206)
+    compare_geometry = tasks.add_parser("geometry-compare")
+    compare_geometry.add_argument("destination",type=Path)
+    compare_geometry.add_argument("paths",type=Path,nargs="+")
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "rule-gradients":
+        if args.task == "geometry-transfer":
+            geometry_fit(args.parent,args.destination,args.objective,args.steps,args.seed)
+        elif args.task == "geometry-compare":
+            geometry_compare(args.destination,args.paths)
+        elif args.task == "rule-gradients":
             rule_gradients(args.destination)
         elif args.task == "rule-fit":
             rule_fit(args.destination,args.mode,args.steps,args.seed)
