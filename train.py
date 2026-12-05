@@ -4098,8 +4098,12 @@ class RuleTemplates(Model):
         energy = enc['semantic']
         device = energy.device
         parts, refs = [], []
+        start = 0
         for a,g,alt in zip(*(enc[k].split(8192) for k in ('appearance','geometry','alternate_appearance'))):
             radius, _ = self.marginal(a,self.appearance_memory,alt)
+            if 'view_variance' in enc:
+                radius = (radius.square()+enc['view_variance'][start:start+len(a)].double().cpu()).sqrt()
+            start += len(a)
             geo, _ = self.marginal(g,self.geometry_memory)
             joint, ids = self.joint_memory(self.joint_features(a,g),references=True)
             parts.append(torch.stack((radius.to(device)*self.view_affine[0]+self.view_affine[1],
@@ -4161,9 +4165,13 @@ def load_rules(path=None,*,parent=None):
     torch.set_num_threads(p.THREADS)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
+    saved = torch.load(path,map_location='cpu',weights_only=True) if path else None
+    if saved and 'native_width' in saved:
+        model = NativeRules(saved['native_width'],saved['use_physical'],saved['view']).cuda().eval()
+        model.load_state_dict(saved['model'],strict=True)
+        return model
     model = RuleTemplates().cuda().eval()
-    if path:
-        saved = torch.load(path,map_location='cpu',weights_only=True)
+    if saved:
         enable_context(model,saved['mode'])
         if 'geometry_width' in saved:
             enable_geometry_transfer(model,saved['geometry_width'])
@@ -4585,6 +4593,7 @@ def geometry_compare(destination,paths):
     runs = p.ROOT/'assets/runs'
     models = {path.name:load_rules(path/'model.pt') for path in paths}
     primary = paths[0].name
+    host = interface_host('lite') if any(isinstance(m,NativeRules) for m in models.values()) else None
     cal = p.stu_normal_split()[1].records
     def scores(role,i,raw,sh):
         if role=='calibration':
@@ -4592,12 +4601,18 @@ def geometry_compare(destination,paths):
         if not np.array_equal(raw['slots'],sh['slots']):
             raise ValueError('Geometry transfer point mapping changed')
         sample = p.to_device(p.voxelize(raw['xyzi']),'cuda')
-        obs = geometry_observation(models[primary],sample) if any(hasattr(m,'geometry_transfer') for m in models.values()) else None
+        provider = next((m for m in models.values() if hasattr(m,'geometry_transfer') and not isinstance(m,NativeRules)),None)
+        obs = geometry_observation(provider,sample) if provider else None
+        native = p.adapted_observations(host,raw['xyzi'],raw['slots']) if host else None
         sample['_spatial_neighbors'] = other_neighbors(raw['xyzi'][:,:3],32)
         output = {}
         for name,model in models.items():
-            pred = (model.score_encoded(sample,transfer_features(model,obs)) if hasattr(model,'geometry_transfer')
-                    else model.predict(sample))
+            if isinstance(model,NativeRules):
+                pred = model.predict(native)
+            elif hasattr(model,'geometry_transfer'):
+                pred = model.score_encoded(sample,transfer_features(model,obs))
+            else:
+                pred = model.predict(sample)
             if role=='dev' and not np.array_equal(pred['semantic'].cpu(),sh['semantic']):
                 raise ValueError('Geometry transfer changed native semantics')
             output[name] = pred['score'].cpu().numpy()
@@ -4669,6 +4684,7 @@ def rule_joint(parent,targets,destination,scope,epochs,seed):
     del saved
     model = load_rules(ck)
     p.seed_all(seed)
+    host = interface_host('lite') if isinstance(model,NativeRules) else None
     # Keep the native task and its point mapping immutable. Slow steps upstream
     # protect absolute support. Separate gains can adapt the units of each modality.
     groups = [[],[],[]]
@@ -4693,7 +4709,8 @@ def rule_joint(parent,targets,destination,scope,epochs,seed):
             if not np.array_equal(sh['slots'],slots[i]):
                 raise ValueError('Normal teacher and learner slots changed')
             a0,g0 = (torch.as_tensor(sh[k],device='cuda') for k in ('A','G'))
-        data = p.to_device(p.voxelize(raw['xyzi']),'cuda')
+        data = (p.adapted_observations(host,raw['xyzi'],raw['slots']) if host else
+                p.to_device(p.voxelize(raw['xyzi']),'cuda'))
         evidence = {}
         pred = model.predict(data,evidence=evidence)['score'][rows]
         residual = pred-torch.as_tensor(teacher[i],device='cuda')
@@ -4739,6 +4756,153 @@ def rule_joint(parent,targets,destination,scope,epochs,seed):
         normal_teacher='r3-matching-206',normal_probe_score_A_G=history,train_score_A_G=trace,
         changes={k:math.sqrt(v) for k,v in delta.items()},peak_gpu=torch.cuda.max_memory_allocated(),
         seconds=time.perf_counter()-start))
+
+
+class NativeRules(RuleTemplates):
+    """Independent enhancement over point-aligned native features, logits and raw returns."""
+    def __init__(self,width,physical,view):
+        nn.Module.__init__(self)
+        self.native_width,self.use_physical,self.view = width,physical,view
+        self.detail = mlp(7,32,32)
+        self.embedding = mlp(width+32,96,48)
+        self.appearance_adapter = nn.Linear(48,48,bias=False)
+        self.geometry_transfer = GeometryTransfer(width)
+        if view=='moment':
+            self.alternate = network(75,192,49)
+            nn.init.zeros_(self.alternate[-1].weight)
+            nn.init.zeros_(self.alternate[-1].bias)
+            self.register_buffer('input_mean',torch.zeros(75))
+            self.register_buffer('input_scale',torch.ones(75))
+        self.appearance_memory = NormalMemory(48,selection='uniform')
+        self.geometry_memory = NormalMemory(64,selection='class_range',retrieval='nearest')
+        self.joint_memory = MemoryHead(128)
+        self.shared_scene = SharedScene()
+        self.conditional = ConditionalReferences(512)
+        self.template_context = TemplateContext(self.joint_memory,physical)
+        self.neighbor_weight = nn.Parameter(torch.empty(40,112))
+        self.neighbor_bias = nn.Parameter(torch.empty(112))
+        for name,shape in [('view_affine',(2,)),('range_centers',(4,)),('range_scales',(4,)),
+                           ('score_quantiles',(4,4)),('neighbor_quantiles',(4,))]:
+            self.register_buffer(name,torch.empty(shape,dtype=torch.float64))
+        self.neighborhood = nn.ModuleList(OrderedNeighborhood() for _ in range(3))
+        self.support_gain = nn.Parameter(torch.ones(6,dtype=torch.float64))
+        self.support_offset = nn.Parameter(torch.zeros(6,dtype=torch.float64))
+        for memory,fields in [(self.appearance_memory,('bank','metric')),(self.geometry_memory,('bank','metric')),
+                              (self.joint_memory,('bank','transform'))]:
+            for name in fields:
+                setattr(memory,name,nn.Parameter(getattr(memory,name)))
+
+    def other_view(self,a,logits,physical):
+        if self.view=='single':
+            return a,None
+        unit = F.normalize(a,dim=1)
+        x = torch.cat((unit,logits,physical),1)
+        correction = self.alternate(((x-self.input_mean)/self.input_scale).clamp(-16,16))
+        # The squared RMS radius can include positive conditional view variance.
+        return F.normalize(unit+correction[:,:48],dim=1),correction[:,48].clamp_min(0)
+
+    def predict(self,observations,*,evidence=None):
+        obs = observations
+        intensity = np.zeros(len(obs.ids),np.float32) if obs.intensity is None else obs.intensity
+        xyzi = np.column_stack((obs.xyz,intensity))
+        device = self.neighbor_bias.device
+        points = torch.as_tensor(xyzi,device=device)
+        xyz = obs.xyz.astype(np.float64)
+        offset = ((xyz-(np.floor(xyz/GRID_SIZE)+.5)*GRID_SIZE)/GRID_SIZE).astype(np.float32)
+        detail = self.detail(torch.cat((points[:,:3]/50,points[:,3:],torch.as_tensor(offset,device=device)),1))
+        native = obs.features.to(device)
+        logits = obs.logits.to(device)
+        a = self.embedding(torch.cat((native,detail),1))
+        physical = rule_physical(points)
+        alternate,variance = self.other_view(a,logits,physical)
+        patch = torch.as_tensor(raw_patch(xyzi,np.arange(len(xyzi))),device=device)
+        enc = dict(appearance=a,alternate_appearance=alternate,semantic=-logits,semantic_full=-logits,
+                   physical=physical,coordinates=torch.cat((native,physical),1),patch=patch)
+        if variance is not None:
+            enc['view_variance'] = variance
+        pred = self.score_encoded(dict(xyzi=points),transfer_features(self,enc),evidence=evidence)
+        pred['slots'] = obs.ids
+        return pred
+
+
+def native_fit(parent,targets,destination,view,steps,seed):
+    import time
+    start = time.perf_counter()
+    if destination.exists():
+        raise FileExistsError(destination)
+    runs = p.ROOT/'assets/runs'
+    original = load_rules(parent/'model.pt')
+    width = original.geometry_transfer.location.numel()-8
+    p.seed_all(seed)
+    model = NativeRules(width,original.template_context.use_physical,view).cuda()
+    inherited = original.state_dict()
+    for prefix in ('detail','embedding'):
+        inherited.update({prefix+'.'+k:v for k,v in getattr(original.appearance,prefix).state_dict().items()})
+    common = {k:v for k,v in inherited.items() if k in model.state_dict()}
+    missing,_ = model.load_state_dict(common,strict=False)
+    if any(not k.startswith(('alternate.','input_mean','input_scale')) for k in missing):
+        raise ValueError(f'Incomplete native enhancement initialization: {missing}')
+    del original,inherited,common
+    history = []
+    prep = time.perf_counter()-start
+    if view=='moment':
+        with np.load(targets) as t:
+            if t['source']!=p.producer_source() or t['checkpoint']!=p.adapted_host_digest():
+                raise ValueError('Unverified view targets')
+            alternates,slots,scans = t['alternate'],t['slots'],t['scans']
+        train,probe = [],[]
+        for i in range(350):
+            name = f'fit-{i:04}.npz'
+            with np.load(runs/'normal-192'/name) as sh,checked_reference(runs/'r2-observations','fit',i,sh) as rich,np.load(runs/'strong-inputs'/name) as native:
+                if (scans[i]!=sh['scan_sha256'] or native['scan']!=scans[i] or native['source']!=strong_source()
+                    or native['host']!=p.adapted_host_digest() or not np.array_equal(native['slots'],slots[i])
+                    or not np.array_equal(sh['slots'],slots[i])):
+                    raise ValueError('Changed native transfer query identities')
+                x = np.column_stack((rich['center'][:,:48],native['semantic'][:,:19],rich['physical'])).astype(np.float32)
+                (probe if i%10==9 else train).append((x,alternates[i]))
+        def pack(data):
+            return [torch.from_numpy(np.concatenate(v)).cuda() for v in zip(*data)]
+        x,y = pack(train)
+        h,t = pack(probe)
+        del train,probe,alternates
+        model.input_mean.copy_(x.mean(0))
+        model.input_scale.copy_(x.std(0).clamp_min(1e-5))
+        metric = model.appearance_memory.metric.detach().float()
+        bank = model.appearance_memory.bank.detach().float()
+        q = model.score_quantiles[1].float()
+        def radius(a,b,variance):
+            mid = ((a+b)*.5)@metric
+            diff = ((a-b)*.5)@metric
+            r = torch.cdist(mid,bank).topk(4,largest=False).values[:,3]
+            return (r.square()+diff.square().sum(1)+variance).sqrt()
+        def losses(x,y):
+            a = x[:,:48]
+            b = F.normalize(y,dim=1)
+            pred,v = model.other_view(a,x[:,48:67],x[:,67:])
+            err = ((pred-b)@metric).square().mean(1)
+            observed = radius(a,b,0)
+            discrepancy = (radius(a,pred,v)-observed)/(q[2]-q[0])
+            return torch.stack((err,discrepancy.square()),1)
+        @torch.no_grad()
+        def diagnostic():
+            return (torch.stack([losses(a,b).double().sum(0) for a,b in zip(h.split(1024),t.split(1024))]).sum(0)/len(h)).tolist()
+        history.append(diagnostic())
+        prep = time.perf_counter()-start
+        opt = torch.optim.AdamW(model.alternate.parameters(),lr=.0004,weight_decay=.0001)
+        rng = torch.Generator(device='cuda').manual_seed(seed)
+        for step in range(steps):
+            idx = torch.randint(len(x),(512,),generator=rng,device='cuda')
+            loss = losses(x[idx],y[idx]).mean(0).sum()
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            if step+1 in (steps//2,steps):
+                history.append(diagnostic())
+    destination.mkdir(parents=True)
+    torch.save(dict(native_width=width,use_physical=model.use_physical,view=view,model=model.state_dict()),destination/'model.pt')
+    p.write_json(destination/'fit.json',dict(parent=parent.name,parent_checkpoint=p.digest(parent/'model.pt'),
+        view=view,seed=seed,steps=steps if view=='moment' else 0,batch=512,probe_view_metric_and_radius=history,
+        preparation_seconds=prep,seconds=time.perf_counter()-start))
 
 
 def load_scoring_model(checkpoint, verification, core_path=None):
@@ -8796,9 +8960,18 @@ if __name__ == "__main__":
     joint_rules.add_argument("scope",choices=("joint","readout"))
     joint_rules.add_argument("--epochs",type=int,default=1)
     joint_rules.add_argument("--seed",type=int,default=206)
+    native_rules = tasks.add_parser("native-rules")
+    native_rules.add_argument("parent",type=Path)
+    native_rules.add_argument("targets",type=Path)
+    native_rules.add_argument("destination",type=Path)
+    native_rules.add_argument("view",choices=("single","moment"))
+    native_rules.add_argument("--steps",type=int,default=16384)
+    native_rules.add_argument("--seed",type=int,default=206)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "rule-targets":
+        if args.task == "native-rules":
+            native_fit(args.parent,args.targets,args.destination,args.view,args.steps,args.seed)
+        elif args.task == "rule-targets":
             rule_targets(args.destination)
         elif args.task == "rule-joint":
             rule_joint(args.parent,args.targets,args.destination,args.scope,args.epochs,args.seed)
@@ -8924,7 +9097,11 @@ if __name__ == "__main__":
                 if len(ids):
                     sample['sensor'] = p.SensorSpec(beam_count=args.beam_count)
                     with torch.inference_mode():
-                        pred = model.predict(sample)
+                        if isinstance(model,NativeRules):
+                            obs = p.adapted_observations(interface_host('lite'),sample['xyzi'].cpu().numpy(),ids,sample['sensor'])
+                            pred = model.predict(obs)
+                        else:
+                            pred = model.predict(sample)
                     logits = pred['logits'].cpu().numpy()
                     scores[ids] = pred['score'].cpu().numpy()
                 if not np.isfinite(scores).all():
