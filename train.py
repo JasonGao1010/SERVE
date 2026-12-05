@@ -85,49 +85,6 @@ def raw_patch(xyzi, rows):
     return np.concatenate((points, np.broadcast_to(loc[:, None], (*ids.shape, 2))), axis=2)
 
 
-def surface_shape(xyz, rows):
-    """Metric extent and orientation of 8- and 32-return neighborhoods.
-
-    Rotation around vertical leaves these descriptors unchanged. The spectrum
-    measures thickness in the two minor axes relative to the major axis.
-    """
-    near, _ = other_neighbors(xyz, 32)
-    chunks = []
-    for block in np.array_split(rows, max(1, math.ceil(len(rows) / 8192))):
-        delta = xyz[near[block]] - xyz[block, None]
-        values = []
-        for size in (8, 32):
-            patch = delta[:, :size].astype(np.float64)
-            patch -= patch.mean(1, keepdims=True)
-            cov = patch.transpose(0, 2, 1) @ patch / size
-            eig = np.maximum(np.linalg.eigvalsh(cov), 0)
-            major = eig[:, 2] + 1e-6
-            values.extend((np.log(major), np.log((eig[:, 1] + 1e-6) / major),
-                           np.log((eig[:, 0] + 1e-6) / major),
-                           cov[:, 2, 2] / (eig.sum(1) + 1e-6)))
-        chunks.append(np.stack(values, axis=1).astype(np.float32))
-    return np.concatenate(chunks)
-
-
-class SurfaceSupport(nn.Module):
-    """Conditional mixture over real normal surface measurements."""
-
-    def __init__(self, width):
-        super().__init__()
-        self.predictor = network(width + 1, 96, 4 * 17)
-        self.register_buffer("center", torch.zeros(8))
-        self.register_buffer("scale", torch.ones(8))
-        self.register_buffer("quantiles", torch.zeros(2))
-
-    def surprisal(self, context, shape):
-        params = self.predictor(context).reshape(-1, 4, 17)
-        log_prior = params[:, :, 0].log_softmax(1)
-        scale = F.softplus(params[:, :, 9:]) + 0.05
-        residual = ((shape - self.center) / self.scale)[:, None] - params[:, :, 1:9]
-        log_density = -((residual / scale).abs() + (2 * scale).log()).sum(-1)
-        return -torch.logsumexp(log_prior + log_density, 1)
-
-
 def rule_physical(xyzi, rows=None):
     raw = xyzi.detach().cpu().numpy()
     moments = np.column_stack((raw[:, 2:4], raw[:, 2:4] ** 2))
@@ -399,8 +356,6 @@ class NativeR3(nn.Module):
         self.embedding = network(width + 32, 96, 48)
         self.appearance_adapter = nn.Linear(48, 48, bias=False)
         self.geometry_transfer = GeometryTransfer(width)
-        self.surface = SurfaceSupport(width)
-        self.use_surface = False
         self.alternate = network(48 + classes + 8, 192, 49)
         nn.init.zeros_(self.alternate[-1].weight)
         nn.init.zeros_(self.alternate[-1].bias)
@@ -474,13 +429,6 @@ class NativeR3(nn.Module):
             semantic_full=-obs.logits,
             physical=x[:, -8:],
         )
-        if self.use_surface:
-            rows = np.arange(len(obs.ids))
-            shape = torch.as_tensor(surface_shape(obs.xyz, rows), device=x.device)
-            context = torch.cat((obs.features, points[:, :3].norm(dim=1, keepdim=True).log1p()), 1)
-            nll = self.surface.surprisal(context, shape)
-            low, high = self.surface.quantiles
-            enc["estimated_support"] = ((nll - low) / (high - low)).clamp(0, 1)
         enc["view_variance"] = torch.cat([r[4] for r in values])
         sample = dict(xyzi=points)
         return sample, enc
@@ -628,87 +576,75 @@ def load_model(path=ACCEPTED):
     if "edge_attention.0.weight" not in weights and p.digest(path) == "3275fe114dbc0a026f08abc93432f5635da2e9bca73f6a2323413deb3fd4ead0":
         weights.pop("neighborhood.2.mean_shift")
         weights.update({k: v for k, v in model.state_dict().items() if k.startswith("edge_attention.")})
-    model.use_surface = "surface.center" in weights
-    if not model.use_surface:
-        weights.update({k: v for k, v in model.state_dict().items() if k.startswith("surface.")})
     model.load_state_dict(weights)
     return model
 
 
 def native_learning(parent, destination, steps, seed):
-    """Fit conditional geometry likelihood exclusively on fixed normal fit slots."""
+    """Predict the local compatibility of a held-out center from surrounding returns."""
     import time
-    import resource
 
     if destination.exists() or steps < 1:
         raise ValueError("Training needs a fresh destination and positive update count")
-    p.seed_all(seed)
     start = time.perf_counter()
     model = load_model(parent)
-    surface = model.surface
     host = p.FrozenHost()
-    fit, probe, _ = p.normal_populations()
+    fit_records, probe_records, _ = p.normal_populations()
 
     @torch.no_grad()
     def collect(records):
-        contexts, shapes = [], []
+        features, scores, targets = [], [], []
         for i, record in records:
             raw = p.read_normal_record(record)
-            rows = np.sort(np.random.default_rng([SEED, i]).choice(
+            selected = np.sort(np.random.default_rng([SEED, i]).choice(
                 np.flatnonzero(raw["normal"]), 4096, replace=False))
             obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
-            xyz = torch.as_tensor(obs.xyz[rows], device="cuda")
-            contexts.append(torch.cat((obs.features[rows], xyz.norm(dim=1, keepdim=True).log1p()), 1))
-            shapes.append(torch.as_tensor(surface_shape(obs.xyz, rows), device="cuda"))
-        return torch.cat(contexts), torch.cat(shapes)
+            inputs = native_measurements(obs, np.arange(len(obs.ids)))
+            parts = {}
+            model.predict_measurements(obs, inputs, evidence=parts)
+            rows = torch.as_tensor(selected, device=obs.logits.device)
+            near = parts["neighbors"][rows]
+            local = parts["local_score"]
+            features.append(model.edge_features(inputs[2], obs.logits.softmax(1), rows, near))
+            scores.append(local[near])
+            targets.append(local[rows])
+            if (len(features) % 50) == 0:
+                print(f"Normal observations {len(features)}/{len(records)}", flush=True)
+        return tuple(torch.cat(v) for v in (features, scores, targets))
 
-    x, y = collect(fit)
-    px, py = collect(probe)
+    features, scores, target = collect(fit_records)
+    probe = collect(probe_records)
     del host
-    surface.center.copy_(y.mean(0))
-    surface.scale.copy_(y.std(0).clamp_min(1e-3))
+    prep = time.perf_counter() - start
 
     @torch.no_grad()
-    def losses(context, shape):
-        return torch.cat([surface.surprisal(a, b) for a, b in zip(context.split(8192), shape.split(8192))])
+    def diagnose():
+        total = 0.
+        for x, v, t in zip(*(col.split(8192) for col in probe)):
+            total += float((model.spatial_prediction(x, v) - t).abs().sum())
+        return total / len(probe[0])
 
-    initial = float(losses(px, py).mean())
-    before = [v.detach().clone() for v in surface.parameters()]
-    optimizer = torch.optim.AdamW(surface.parameters(), lr=0.0005)
+    p.seed_all(seed)
+    optimizer = torch.optim.AdamW(model.edge_attention.parameters(), lr=0.0003)
     rng = torch.Generator(device="cuda").manual_seed(seed)
-    history = []
-    prep = time.perf_counter() - start
-    begin = time.perf_counter()
-    for step in range(1, steps + 1):
-        rows = torch.randint(len(x), (1024,), generator=rng, device="cuda")
+    history = [diagnose()]
+    for step in range(steps):
+        rows = torch.randint(len(target), (512,), device="cuda", generator=rng)
         optimizer.zero_grad(set_to_none=True)
-        loss = surface.surprisal(x[rows], y[rows]).mean()
+        estimate = model.spatial_prediction(features[rows], scores[rows])
+        loss = (estimate - target[rows]).abs().mean()
         loss.backward()
         optimizer.step()
-        if step == 1 or step % 250 == 0 or step == steps:
-            history.append([step, float(loss)])
-            if time.perf_counter() - begin >= 300:
-                break
-    torch.cuda.synchronize()
-    elapsed = time.perf_counter() - begin
-    trained = float(losses(px, py).mean())
-    # Rotate context inside each probe scan to preserve the scene and its marginal distribution.
-    donor = px.reshape(len(probe), 4096, -1).roll(2048, 1).reshape_as(px)
-    shuffled = float(losses(donor, py).mean())
-    surface.quantiles.copy_(torch.quantile(losses(x, y), x.new_tensor([0.75, 0.99])))
-    updates = [float((v.detach() - old).norm()) for v, old in zip(surface.parameters(), before)]
-    if not all(np.isfinite([initial, trained, shuffled, *updates])) or not all(updates):
-        raise ValueError("Invalid normal likelihood or parameter update")
-    destination.mkdir()
-    p.write_json(destination / "fit.json", dict(
-        parent_checkpoint=p.digest(parent), seed=seed, steps=step, batch=1024, fit=len(x), probe=len(px),
-        probe_initial=initial, probe_trained=trained, probe_donor=shuffled, updates=updates,
-        fit_quantiles=surface.quantiles.tolist(), learning_curve=history,
-        preparation_seconds=prep, optimizer_seconds=elapsed, wall_seconds=time.perf_counter()-start,
-        peak_cuda_bytes=torch.cuda.max_memory_allocated(), peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
-    if trained >= min(initial, shuffled):
-        raise ValueError("Normal probe does not support conditional learning")
+        if step + 1 in (steps // 2, steps):
+            history.append(diagnose())
+
+    destination.mkdir(parents=True)
     torch.save(dict(native_width=model.native_width, model=model.state_dict()), destination / "model.pt")
+    p.write_json(destination / "fit.json", dict(
+        parent_checkpoint=p.digest(parent), seed=seed, steps=steps, batch=512,
+        normal_fit=len(target), normal_probe=len(probe[2]), probe_local_mae=history,
+        shared_data_seconds=prep, seconds=time.perf_counter()-start-prep,
+        peak_cuda_bytes=torch.cuda.max_memory_allocated()))
 
 
 @torch.inference_mode()

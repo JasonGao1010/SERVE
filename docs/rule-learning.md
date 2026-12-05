@@ -136,3 +136,23 @@ First test whether the frozen native feature and metric range predict a distribu
 Use the existing seed-206 queries, 315 fit and 35 probe frames. Stop after 8,192 updates or 300 optimizer seconds at the next 250-step measurement. Require finite, nonzero parameter changes and lower probe loss than initialization and within-scan rotated context. Compare the complete resulting candidate with the spatial-attention parent using the existing promotion criteria. Budget one normal preparation pass and one full evaluation (previous full evaluations took roughly 6–8 minutes), with under 1 GB additional disk. A normal probe advantage alone establishes no detection gain.
 
 Second priority is to test whether geometry can learn complementary support from physical observations alone, using matched neighborhood measurements and exposure with the native feature withheld. This separates scene-dependent predictability from shape rarity. Third is shared template learning with independent modality evidence retained, comparing correct and within-scene donor template conditioning. It requires a full normal fit and paired evaluation per trained variant. Reorder these contrasts after the conditional surface result.
+
+### Meaning of the normal mask
+
+The fixed protocol admits two different interpretations of normality. Section 3 of the STU paper describes binary anomaly annotations from staged objects and an ignored set. Section 4 identifies training-label “other-object” as miscellaneous objects outside the semantic classes, including benches and bins, and documents how the staged objects were selected to avoid overlap with those training objects. Binary STU inlier status and membership in the native 19-class vocabulary therefore support different claims. [STU paper](https://openaccess.thecvf.com/content/CVPR2025/papers/Nekrasov_Spotting_the_Unexpected_STU_A_3D_LiDAR_Dataset_for_Anomaly_CVPR_2025_paper.pdf)
+
+The normal loader rejects any frame with raw anomaly label 2, maps known fine classes into the 19 columns of `allowed`, and includes all nonzero labels at 2.5–50 m in `normal`. Both the accepted training procedure and this fit sample from `normal`. The official evaluator uses this same mask for normal calibration. I counted raw low-16-bit labels on the exact selected slots, after removing empty returns and applying the loader's native-slot correction on 201.
+
+| Population | All selected | Raw 99 other-object | Raw 52 other-structure | Raw 1 inlier without fine category |
+| --- | ---: | ---: | ---: | ---: |
+| 206 fit, seed-206 queries | 1,290,240 | 24,263 | 2,384 | 5,031 |
+| 206 probe, same selection | 143,360 | 2,795 | 316 | 567 |
+| 201 calibration, fixed strata | 2,304,711 | 2,596 | 2 | 602 |
+
+Raw 99 is affirmative evidence that the distinction affects actual data. Raw 1 alone cannot establish whether the underlying category belongs to the vocabulary. These counts concern supervision and calibration. They do not show overlap with the staged anomaly instances or invalidate AP computed on the fixed Dev-192 labels. Qualifying the scientific claim to STU binary anomaly detection would preserve the existing populations. Requiring vocabulary-confirmed normals would change the fitting and calibration populations and require reassessing inherited weights and parent comparability. The author controls that protocol decision.
+
+### Paired detection result
+
+Discard the conditional surface model. At 8,192 updates of 1,024 queries (6.50 equivalent passes), normal probe mean negative log likelihood fell from 11.73 to 0.76 and rose to 26.10 with donor contexts. Full Dev-192 AP fell from 47.7020% to 45.2577%. The paired change was −2.4443 percentage points (95% sequence interval −4.1693 to −1.3991). At 1,889 false alarms the model gained 72 anomaly returns and lost 362, a net strict-recall change of −3.4320 points (−6.1415 to −2.0182). Scan-instance coverage rose from 130 to 132 at this ceiling. AUROC reached 98.8528% and FPR95 reached 5.6251%. The fit took 328.4 seconds for preparation and 10.8 seconds in the optimizer. Evaluation took 553.1 seconds. All 192 native output and slot signatures matched the parent.
+
+The conditional likelihood learns genuine surface structure, but replacing inherited physical support this way weakens the highest-ranked detections. Deprioritize an unconditional surface rarity score given this result and the earlier geometry-only controls. After the author resolves the normal definition, prioritize the shared-template experiment with independent marginal evidence retained. The full point exchanges, class concentrations, calibration, costs and checkpoint identity are in the ledger. Preserve the accepted spatial-attention model.
