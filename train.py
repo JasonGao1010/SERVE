@@ -507,10 +507,10 @@ class NativeR3(nn.Module):
         if self.use_ray_support:
             measured = angular_surfaces(obs.xyz, np.arange(len(obs.xyz)))
             log_range = points[:, :3].norm(dim=1).clamp_min(1e-8).log()
-            values = [self.ray_support.likelihood(tokens, target)[1]
+            tail_surprise = [self.ray_support.likelihood(tokens, target)[1]
                       for tokens, target in zip(torch.as_tensor(measured, device=x.device).split(8192), log_range.split(8192))]
             low, high = self.ray_support.tail
-            enc["estimated_support"] = ((torch.cat(values) - low) / (high-low)).clamp_min(0)
+            enc["estimated_support"] = ((torch.cat(tail_surprise) - low) / (high-low)).clamp_min(0)
         enc["view_variance"] = torch.cat([r[4] for r in values])
         sample = dict(xyzi=points)
         return sample, enc
