@@ -5012,18 +5012,19 @@ def native_learning(parent,destination,anchored,steps,seed):
     h,hp,hy = pack(probe)
     del rows,probe,host
     memories = (model.appearance_memory,model.geometry_memory)
-    membership = [F.one_hot(m.classes,19).float() for m in memories]
+    membership = [F.one_hot(m.classes,19).double() for m in memories]
     scales = [(q[2]-q[0]).float() for q in model.score_quantiles]
     def losses(x,patch,y):
         a,b,g,_,v = native_components(model,x,patch)
-        a,b,g = (F.normalize(z,dim=1) for z in (a,b,g))
+        raw_a,raw_g = a,g
+        ua,ub,ug = (F.normalize(z.double(),dim=1) for z in (a,b,g))
         classification,absolute = [],[]
         radii = []
-        for j,(q,m,labels) in enumerate(zip(((a+b)*.5,g),memories,membership)):
-            metric = m.metric.float()
-            d = torch.cdist(q@metric,m.bank.float())
+        for j,(q,m,labels) in enumerate(zip(((ua+ub)*.5,ug),memories,membership)):
+            metric = m.metric
+            d = torch.cdist(q@metric,m.bank)
             if j==0:
-                square = (((a-b)*.5)@metric).square().sum(1)
+                square = (((ua-ub)*.5)@metric).square().sum(1)
                 d = (d.square()+square[:,None]+(0 if v is None else v[:,None])).clamp_min(1e-12).sqrt()
             radius = d.topk(4 if j==0 else 1,largest=False).values[:,-1]
             radii.append(radius/scales[j+1])
@@ -5036,17 +5037,17 @@ def native_learning(parent,destination,anchored,steps,seed):
             classification.append((-correct.clamp_min(1e-12).log()*valid).sum()/valid.sum().clamp_min(1))
             absolute.append(radius.mean()/scales[j+1])
         memory = model.joint_memory
-        query = ((model.joint_features(a,g)-memory.center.float())/memory.scale.float())@memory.transform.float()
-        d = torch.cdist(query,memory.bank.float())
+        query = ((model.joint_features(raw_a,raw_g).double()-memory.center)/memory.scale)@memory.transform
+        d = torch.cdist(query,memory.bank)
         joint,ids = d.topk(4,largest=False)
         radii.append(joint[:,0]/scales[3])
         width = model.native_width
         context = x[:,width+34:]
         physical = x[:,width+26:width+34]
         ranges = patch[:,0,-1]*50
-        center = torch.cat((a,g),1)
+        center = torch.cat((F.normalize(raw_a,dim=1),F.normalize(raw_g,dim=1)),1)
         if hasattr(model,'shortlist'):
-            inputs = torch.cat((context,physical,ranges[:,None],torch.log1p(joint)),1)
+            inputs = torch.cat((context,physical,ranges[:,None],torch.log1p(joint).float()),1)
             ranking = model.shortlist.verifier.normal_rank_logits(inputs,ids)
             ce = -F.log_softmax(ranking,1)[:,0]
             error = model.neighbor_residual(context,center)
