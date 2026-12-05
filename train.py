@@ -380,6 +380,9 @@ class NativeR3(nn.Module):
         self.edge_attention = network(7, 32, 1)
         nn.init.zeros_(self.edge_attention[-1].weight)
         nn.init.zeros_(self.edge_attention[-1].bias)
+        self.consensus = network(9, 32, 1)
+        nn.init.zeros_(self.consensus[-1].weight)
+        nn.init.zeros_(self.consensus[-1].bias)
         self.calibration_shift = nn.Parameter(torch.zeros(6, dtype=torch.float64))
         self.calibration_log_scale = nn.Parameter(torch.zeros(6, dtype=torch.float64))
         self.appearance_log_weight = nn.Parameter(torch.zeros(2, dtype=torch.float64))
@@ -400,7 +403,14 @@ class NativeR3(nn.Module):
         ), -1)
 
     def spatial_prediction(self, edges, scores):
-        weights = self.edge_attention(edges).squeeze(-1).softmax(-1)
+        logits = self.edge_attention(edges).squeeze(-1)
+        # Center the neighbors' template supports at their median. The learned
+        # correction can distinguish isolated high and low evidence at boundaries.
+        ordered = scores.sort(dim=-1).values
+        center = (ordered[:, 3:4] + ordered[:, 4:5]) * 0.5
+        deviation = (scores - center).to(edges.dtype)
+        cues = torch.cat((edges, deviation[..., None], deviation.abs()[..., None]), -1)
+        weights = (logits + self.consensus(cues).squeeze(-1)).softmax(-1)
         return (weights * scores).sum(-1)
 
     def other_view(self, a, logits, physical):
@@ -576,6 +586,11 @@ def load_model(path=ACCEPTED):
     if "edge_attention.0.weight" not in weights and p.digest(path) == "3275fe114dbc0a026f08abc93432f5635da2e9bca73f6a2323413deb3fd4ead0":
         weights.pop("neighborhood.2.mean_shift")
         weights.update({k: v for k, v in model.state_dict().items() if k.startswith("edge_attention.")})
+    if "consensus.0.weight" not in weights and p.digest(path) in {
+        "3275fe114dbc0a026f08abc93432f5635da2e9bca73f6a2323413deb3fd4ead0",
+        "c0944f4cec8e7a5cc4b84d081b25cd26941eca8bb762beb7fb21be52e93169a4",
+    }:
+        weights.update({k: v for k, v in model.state_dict().items() if k.startswith("consensus.")})
     model.load_state_dict(weights)
     return model
 
@@ -625,7 +640,9 @@ def native_learning(parent, destination, steps, seed):
         return total / len(probe[0])
 
     p.seed_all(seed)
-    optimizer = torch.optim.AdamW(model.edge_attention.parameters(), lr=0.0003)
+    model.requires_grad_(False)
+    model.consensus.requires_grad_(True)
+    optimizer = torch.optim.AdamW(model.consensus.parameters(), lr=0.0003)
     rng = torch.Generator(device="cuda").manual_seed(seed)
     history = [diagnose()]
     for step in range(steps):
