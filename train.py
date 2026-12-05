@@ -4983,11 +4983,11 @@ def native_components(model,x,patch):
     return a+model.appearance_adapter(a),b+model.appearance_adapter(b),g,s,v
 
 
-def native_learning(parent,destination,anchored,steps,seed):
+def native_learning(parent,destination,anchored,steps,seed,control=None):
     """Normal-only learning on native observations and known classes without a SERVE teacher."""
     import time
     start = time.perf_counter()
-    if destination.exists():
+    if destination.exists() or (control and (control.exists() or control==destination)):
         raise FileExistsError(destination)
     model = load_rules(parent/'model.pt')
     if not isinstance(model,NativeRules):
@@ -5011,6 +5011,19 @@ def native_learning(parent,destination,anchored,steps,seed):
     x,patch,y = pack(rows)
     h,hp,hy = pack(probe)
     del rows,probe,host
+    data_seconds = time.perf_counter()-start
+    fits = [(destination,anchored)] if control is None else [(destination,anchored),(control,not anchored)]
+    for fit_path,use_anchor in fits:
+        train_native_objective(parent,fit_path,use_anchor,steps,seed,(x,patch,y),(h,hp,hy),data_seconds)
+
+
+def train_native_objective(parent,destination,anchored,steps,seed,fit,probe,data_seconds):
+    import time
+    start = time.perf_counter()
+    x,patch,y = fit
+    h,hp,hy = probe
+    model = load_rules(parent/'model.pt')
+    p.seed_all(seed)
     memories = (model.appearance_memory,model.geometry_memory)
     membership = [F.one_hot(m.classes,19).double() for m in memories]
     scales = [(q[2]-q[0]).float() for q in model.score_quantiles]
@@ -5093,7 +5106,7 @@ def native_learning(parent,destination,anchored,steps,seed):
     p.write_json(destination/'fit.json',dict(parent=parent.name,seed=seed,steps=steps,batch=512,
         normal_fit=len(x),normal_probe=len(h),anchor_radius=anchored,normal_learning=history,
         changes={k:math.sqrt(v) for k,v in changes.items()},occupied_classes=[torch.where(k.sum(0)>0)[0].tolist() for k in membership],
-        preparation_seconds=prep,seconds=time.perf_counter()-start))
+        shared_data_seconds=data_seconds,preparation_seconds=prep,seconds=time.perf_counter()-start))
 
 
 
@@ -9392,6 +9405,7 @@ if __name__ == "__main__":
     learn_native.add_argument("parent",type=Path)
     learn_native.add_argument("destination",type=Path)
     learn_native.add_argument("--anchored",action="store_true")
+    learn_native.add_argument("--control",type=Path,help="Fit the opposite anchoring condition on the identical observed tensors")
     learn_native.add_argument("--steps",type=int,default=8192)
     learn_native.add_argument("--seed",type=int,default=206)
     shortlist = tasks.add_parser("rule-shortlist")
@@ -9408,7 +9422,7 @@ if __name__ == "__main__":
         elif args.task == "rule-shortlist":
             shortlist_init(args.parent,args.reference,args.destination)
         elif args.task == "native-learn":
-            native_learning(args.parent,args.destination,args.anchored,args.steps,args.seed)
+            native_learning(args.parent,args.destination,args.anchored,args.steps,args.seed,args.control)
         elif args.task == "native-rules":
             native_fit(args.parent,args.targets,args.destination,args.view,args.steps,args.seed)
         elif args.task == "rule-targets":
