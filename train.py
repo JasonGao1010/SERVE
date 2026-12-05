@@ -5028,11 +5028,12 @@ def train_native_objective(parent,destination,anchored,steps,seed,fit,probe,data
     membership = [F.one_hot(m.classes,19).double() for m in memories]
     scales = [(q[2]-q[0]).float() for q in model.score_quantiles]
     def losses(x,patch,y):
-        a,b,g,_,v = native_components(model,x,patch)
+        a,b,g,shape,v = native_components(model,x,patch)
         raw_a,raw_g = a,g
         ua,ub,ug = (F.normalize(z.double(),dim=1) for z in (a,b,g))
         classification,absolute = [],[]
         radii = []
+        geometric_support = None
         for j,(q,m,labels) in enumerate(zip(((ua+ub)*.5,ug),memories,membership)):
             metric = m.metric
             d = torch.cdist(q@metric,m.bank)
@@ -5041,6 +5042,8 @@ def train_native_objective(parent,destination,anchored,steps,seed,fit,probe,data
                 d = (d.square()+square[:,None]+(0 if v is None else v[:,None])).clamp_min(1e-12).sqrt()
             radius = d.topk(4 if j==0 else 1,largest=False).values[:,-1]
             radii.append(radius/scales[j+1])
+            if j==1:
+                geometric_support = torch.maximum(model.excess(radius,model.score_quantiles[2],0),shape.clamp(0,1))
             counts = labels.sum(0)
             # Equal class prior across the existing occupied references.
             z = -d/scales[j+1] - counts[m.classes].log()
@@ -5064,19 +5067,26 @@ def train_native_objective(parent,destination,anchored,steps,seed,fit,probe,data
             ranking = model.shortlist.verifier.normal_rank_logits(inputs,ids)
             ce = -F.log_softmax(ranking,1)[:,0]
             error = model.neighbor_residual(context,center)
+            q,e = model.score_quantiles[3],model.neighbor_quantiles
+            d = (joint[:,0]-q[3])/(q[2]-q[0])
+            z = torch.stack((torch.zeros_like(d),torch.zeros_like(d),d,(error-e[3])/(e[2]-e[0])),1).float()
+            local = model.shortlist(inputs,ids,z)
         else:
-            error,_,ce = contextual_terms(model,context,physical,ranges,ids,center)
+            error,surprise,ce = contextual_terms(model,context,physical,ranges,ids,center)
+            local = (model.excess(joint[:,0],model.score_quantiles[3],2)
+                     +model.excess(error,model.neighbor_quantiles,3).double()
+                     +model.excess(surprise,model.conditional.quantiles,4))
         # Normal target prediction constrains joint keys through absolute distance
         # and constrains selection through the observed four-identity event.
         objective = sum(classification)+.02*(sum(absolute)+radii[-1].mean())+error.mean()+.1*ce.mean()
-        return objective,torch.stack(radii,1)
+        return objective,torch.stack([*radii,geometric_support,local],1)
     with torch.no_grad():
         reference = torch.cat([losses(x[z],patch[z],y[z])[1] for z in torch.arange(len(x),device='cuda').split(1024)])
     @torch.no_grad()
     def diagnose():
         values = [losses(h[z],hp[z],hy[z]) for z in torch.arange(len(h),device='cuda').split(1024)]
         return dict(objective=float(torch.stack([v[0] for v in values]).mean()),
-                    mean_radii=torch.cat([v[1] for v in values]).mean(0).tolist())
+                    mean_normal_coordinates=torch.cat([v[1] for v in values]).mean(0).tolist())
     initial = {k:v.detach().cpu().clone() for k,v in model.named_parameters() if v.requires_grad}
     history = [diagnose()]
     prep = time.perf_counter()-start
@@ -5104,7 +5114,8 @@ def train_native_objective(parent,destination,anchored,steps,seed,fit,probe,data
             changes[root] = changes.get(root,0.)+float((value.detach().cpu()-initial[name]).double().square().sum())
 
     p.write_json(destination/'fit.json',dict(parent=parent.name,seed=seed,steps=steps,batch=512,
-        normal_fit=len(x),normal_probe=len(h),anchor_radius=anchored,normal_learning=history,
+        normal_fit=len(x),normal_probe=len(h),anchor_normal_support=anchored,normal_learning=history,
+        coordinates=["appearance_radius_iqr","geometry_radius_iqr","joint_radius_iqr","G","local_interaction"],
         changes={k:math.sqrt(v) for k,v in changes.items()},occupied_classes=[torch.where(k.sum(0)>0)[0].tolist() for k in membership],
         shared_data_seconds=data_seconds,preparation_seconds=prep,seconds=time.perf_counter()-start))
 
