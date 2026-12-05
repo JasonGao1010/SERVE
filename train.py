@@ -4040,8 +4040,17 @@ class RuleTemplates(Model):
         self.appearance_adapter = nn.Linear(48,48,bias=False)
         nn.init.zeros_(self.appearance_adapter.weight)
         self.neighborhood = nn.ModuleList(OrderedNeighborhood() for _ in range(3))
+        self.calibration_shift = nn.Parameter(torch.zeros(6,dtype=torch.float64))
+        self.calibration_log_scale = nn.Parameter(torch.zeros(6,dtype=torch.float64))
+        self.appearance_log_weight = nn.Parameter(torch.zeros(2,dtype=torch.float64))
         self.support_gain = nn.Parameter(torch.ones(6,dtype=torch.float64))
         self.support_offset = nn.Parameter(torch.zeros(6,dtype=torch.float64))
+
+    def excess(self,value,q,index):
+        # Preserve native scalar promotion before applying an adjustable affine
+        # calibration and the inherited positive, bounded support transformation.
+        z = (value-q[3])/(q[2]-q[0])
+        return (z*self.calibration_log_scale[index].to(z).exp()+self.calibration_shift[index].to(z)).clamp(0,1)
 
     @staticmethod
     def marginal(query, memory, alternate=None):
@@ -4113,7 +4122,7 @@ class RuleTemplates(Model):
         ids = torch.cat(refs)
         values = torch.stack((self.semantic_ambiguity(energy),radius,geo,joint),1)
         q = self.score_quantiles
-        raw = ((values[:,:2]-q[:2,1])/(q[:2,2]-q[:2,0])).sum(1)
+        raw = (((values[:,:2]-q[:2,1])/(q[:2,2]-q[:2,0]))*self.appearance_log_weight.exp()).sum(1)
         distance = np.linalg.norm(xyz.astype(np.float64),axis=1)
         near, dist = sample['_spatial_neighbors'] if '_spatial_neighbors' in sample else other_neighbors(xyz,32)
         near, dist = near[:,:8], dist[:,:8]
@@ -4124,8 +4133,12 @@ class RuleTemplates(Model):
         if high-low <= 1e-12:
             raise ValueError('Degenerate scan scale')
         appearance = (composed-mid)/(high-low)
-        geom = (torch.maximum(normal_excess(geo,q[2]),enc['estimated_support']) if 'estimated_support' in enc
-                else self.geometry_scores(geo,sample,enc))
+        if 'estimated_support' in enc:
+            scale_support = enc['estimated_support']
+        else:
+            residual = self.fine_density(self.scale_residual(enc['context'],enc['geometry']))
+            scale_support = self.excess(residual,self.fine_quantiles,1)
+        geom = torch.maximum(self.excess(geo,q[2],0),scale_support)
         design = neighbor_design(sample,enc,np.arange(len(xyz)))
         context = torch.as_tensor(design,device=device,dtype=energy.dtype)
         target = torch.cat([F.normalize(enc[k],dim=1) for k in ('appearance','geometry')],1)
@@ -4153,9 +4166,9 @@ class RuleTemplates(Model):
                     scenes.append(scene)
                     shapes.append(self.fine_support.pairing_surprise(k,j,weights,self.conditional.range_band(r)))
                 scene = torch.cat(scenes)
-                shape = normal_excess(torch.cat(shapes),self.fine_support.quantiles)
-            terms = (normal_excess(joint,q[3]),normal_excess(error,self.neighbor_quantiles),
-                     normal_excess(scene,self.conditional.quantiles),shape)
+                shape = self.excess(torch.cat(shapes),self.fine_support.quantiles,5)
+            terms = (self.excess(joint,q[3],2),self.excess(error,self.neighbor_quantiles,3),
+                     self.excess(scene,self.conditional.quantiles,4),shape)
             d,e,c,l = (x.double()*gain+offset for x,gain,offset in zip(terms,self.support_gain[2:],self.support_offset[2:]))
             local_score = d+(e+c+l)
             if evidence is not None:
@@ -4189,10 +4202,12 @@ def load_rules(path=None,*,parent=None):
         if 'shortlist' in saved:
             state = {k.removeprefix('shortlist.'):v for k,v in saved['model'].items() if k.startswith('shortlist.')}
             install_shortlist(model,reference_from_config(dict(**saved['shortlist'],state=state)))
+        for name in ('calibration_shift','calibration_log_scale','appearance_log_weight'):
+            saved['model'].setdefault(name,getattr(model,name).detach())
         model.load_state_dict(saved['model'],strict=True)
         return model
     state = torch.load(parent or p.ROOT/'model.pt',map_location='cpu',weights_only=True)
-    expected = {'appearance_adapter.weight','support_gain','support_offset',
+    expected = {'appearance_adapter.weight','support_gain','support_offset','calibration_shift','calibration_log_scale','appearance_log_weight',
                 *(f'neighborhood.{i}.mean_shift' for i in range(3))}
     missing, extra = model.load_state_dict(state,strict=False)
     if set(missing)!=expected or extra:
@@ -4727,7 +4742,7 @@ def rule_joint(parent,targets,destination,scope,epochs,seed):
     groups = [[],[],[]]
     for name,value in model.named_parameters():
         root = name.split('.')[0]
-        if root in ('support_gain','support_offset','neighborhood'):
+        if root in ('support_gain','support_offset','neighborhood','appearance_log_weight','calibration_log_scale','calibration_shift'):
             group = 2
         elif root in ('template_context','conditional','neighbor_weight','neighbor_bias'):
             group = 1
@@ -4822,6 +4837,9 @@ class NativeRules(RuleTemplates):
                            ('score_quantiles',(4,4)),('neighbor_quantiles',(4,))]:
             self.register_buffer(name,torch.empty(shape,dtype=torch.float64))
         self.neighborhood = nn.ModuleList(OrderedNeighborhood() for _ in range(3))
+        self.calibration_shift = nn.Parameter(torch.zeros(6,dtype=torch.float64))
+        self.calibration_log_scale = nn.Parameter(torch.zeros(6,dtype=torch.float64))
+        self.appearance_log_weight = nn.Parameter(torch.zeros(2,dtype=torch.float64))
         self.support_gain = nn.Parameter(torch.ones(6,dtype=torch.float64))
         self.support_offset = nn.Parameter(torch.zeros(6,dtype=torch.float64))
         for memory,fields in [(self.appearance_memory,('bank','metric')),(self.geometry_memory,('bank','metric')),
