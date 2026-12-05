@@ -4592,11 +4592,12 @@ def geometry_compare(destination,paths):
         if not np.array_equal(raw['slots'],sh['slots']):
             raise ValueError('Geometry transfer point mapping changed')
         sample = p.to_device(p.voxelize(raw['xyzi']),'cuda')
-        obs = geometry_observation(models[primary],sample)
+        obs = geometry_observation(models[primary],sample) if any(hasattr(m,'geometry_transfer') for m in models.values()) else None
         sample['_spatial_neighbors'] = other_neighbors(raw['xyzi'][:,:3],32)
         output = {}
         for name,model in models.items():
-            pred = model.score_encoded(sample,transfer_features(model,obs))
+            pred = (model.score_encoded(sample,transfer_features(model,obs)) if hasattr(model,'geometry_transfer')
+                    else model.predict(sample))
             if role=='dev' and not np.array_equal(pred['semantic'].cpu(),sh['semantic']):
                 raise ValueError('Geometry transfer changed native semantics')
             output[name] = pred['score'].cpu().numpy()
@@ -4606,6 +4607,125 @@ def geometry_compare(destination,paths):
     confirm_ec(runs/'anchor-192',runs/'normal-192',destination,contributions=scores,
         meta=dict(mode='interface',primary=primary,fits=list(models),strict_comparators=list(models),
                   operating_comparators=list(models)),start=start,component='interface',names=list(models))
+
+
+@torch.inference_mode()
+def rule_targets(destination):
+    """Spatial R3 normal targets in the original fixed fitting and probe slots."""
+    import time
+    start = time.perf_counter()
+    runs = p.ROOT/'assets/runs'
+    reference = runs/'r3-matching-206'
+    if destination.exists():
+        raise FileExistsError(destination)
+    model = load_reference_model(reference,None,p.ROOT/'model.pt')
+    checkpoint = p.digest(p.ROOT/'model.pt')
+    records = p.stu_normal_split()[0].records[:350]
+    targets, slots = [],[]
+    for i,record in enumerate(records):
+        raw = p.read_normal_record(record)
+        with np.load(runs/'normal-192'/f'fit-{i:04}.npz') as sh:
+            rows = assignment_rows('fit',i,record,raw,sh,checkpoint,p.producer_source())
+            slots.append(sh['slots'])
+        sample = p.to_device(p.voxelize(raw['xyzi']),'cuda')
+        targets.append(model.predict(sample)['score'][rows].cpu().numpy())
+        if i%50==0:
+            print('Normal R3 targets',i,round(time.perf_counter()-start),flush=True)
+    publish_shard(destination,dict(target=np.stack(targets),slots=np.stack(slots),source=p.producer_source(),
+        scans=[r['scan_sha256'] for r in records],checkpoint=checkpoint,core=p.digest(reference/'core.pt'),
+        seconds=time.perf_counter()-start))
+
+
+def rule_joint(parent,targets,destination,scope,epochs,seed):
+    """Learn on complete scan graphs with losses only on the declared normal queries."""
+    import time
+    start = time.perf_counter()
+    if destination.exists() or epochs<1:
+        raise ValueError('Expected a fresh joint fit and positive exposure')
+    runs = p.ROOT/'assets/runs'
+    records = p.stu_normal_split()[0].records[:350]
+    with np.load(targets) as data:
+        if (not np.array_equal(data['scans'],[r['scan_sha256'] for r in records])
+                or data['source']!=p.producer_source() or data['checkpoint']!=p.digest(p.ROOT/'model.pt')
+                or data['core']!=p.digest(runs/'r3-matching-206/core.pt')):
+            raise ValueError('R3 normal target provenance changed')
+        teacher,slots = data['target'],data['slots']
+    ck = parent/'model.pt'
+    saved = torch.load(ck,map_location='cpu',weights_only=True)
+    config = {k:v for k,v in saved.items() if k!='model'}
+    del saved
+    model = load_rules(ck)
+    p.seed_all(seed)
+    # Keep the native task and its point mapping immutable. Slow steps upstream
+    # protect absolute support. Separate gains can adapt the units of each modality.
+    groups = [[],[],[]]
+    for name,value in model.named_parameters():
+        root = name.split('.')[0]
+        if root in ('support_gain','support_offset','neighborhood'):
+            group = 2
+        elif root in ('template_context','conditional','neighbor_weight','neighbor_bias'):
+            group = 1
+        else:
+            group = 0
+        if scope=='readout' and group!=2:
+            value.requires_grad_(False)
+        if value.requires_grad:
+            groups[group].append(value)
+    optimizer = torch.optim.AdamW([dict(params=g,lr=lr) for g,lr in zip(groups,(3e-6,1e-4,3e-4)) if g],
+                                  weight_decay=0.)
+    def batch(i):
+        raw = p.read_normal_record(records[i])
+        with np.load(runs/'normal-192'/f'fit-{i:04}.npz') as sh:
+            rows = assignment_rows('fit',i,records[i],raw,sh,p.paper_config()['model_sha256'],p.producer_source())
+            if not np.array_equal(sh['slots'],slots[i]):
+                raise ValueError('Normal teacher and learner slots changed')
+            a0,g0 = (torch.as_tensor(sh[k],device='cuda') for k in ('A','G'))
+        data = p.to_device(p.voxelize(raw['xyzi']),'cuda')
+        evidence = {}
+        pred = model.predict(data,evidence=evidence)['score'][rows]
+        residual = pred-torch.as_tensor(teacher[i],device='cuda')
+        a = model.support_gain[0]*evidence['A'][rows]+model.support_offset[0]
+        g = model.support_gain[1]*evidence['G'][rows]+model.support_offset[1]
+        return torch.stack((residual.square().mean(),(a-a0).square().mean(),(g-g0).square().mean()))
+    names = ('appearance_adapter','geometry','geometry_transfer','orbit_adapter','joint_memory','geometry_memory',
+             'appearance_memory','template_context','conditional','neighbor_weight','support_gain','neighborhood')
+    before = {n:v.detach().cpu().clone() for n,v in model.named_parameters()
+              if v.requires_grad and n.split('.')[0] in names}
+    fit = np.asarray([i for i in range(350) if i%10!=9])
+    probe = np.arange(9,350,10)
+    @torch.no_grad()
+    def diagnostic():
+        return torch.stack([batch(int(i)) for i in probe]).mean(0).cpu().tolist()
+    history = [diagnostic()]
+    rng = np.random.default_rng(seed)
+    trace = []
+    for _ in range(epochs):
+        observed = []
+        for step,i in enumerate(rng.permutation(fit)):
+            losses = batch(int(i))
+            loss = losses[0]+.5*(losses[1]+losses[2])
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            grad = torch.nn.utils.clip_grad_norm_([v for g in groups for v in g],2.,error_if_nonfinite=True)
+            optimizer.step()
+            observed.append(losses.detach().cpu())
+            if step%50==0:
+                print('Joint update',step,losses.detach().tolist(),'gradient',float(grad),'seconds',
+                      round(time.perf_counter()-start),flush=True)
+        trace.append(torch.stack(observed).mean(0).tolist())
+        history.append(diagnostic())
+    delta = {}
+    for n,v in model.named_parameters():
+        if n in before:
+            root = n.split('.')[0]
+            delta[root] = delta.get(root,0.)+float((v.detach().cpu()-before[n]).double().square().sum())
+    destination.mkdir(parents=True)
+    torch.save(dict(**config,model=model.state_dict()),destination/'model.pt')
+    p.write_json(destination/'fit.json',dict(parent=parent.name,scope=scope,seed=seed,epochs=epochs,
+        parent_checkpoint=p.digest(ck),steps=int(epochs*len(fit)),batch=4096,fit=len(fit)*4096,probe=len(probe)*4096,
+        normal_teacher='r3-matching-206',normal_probe_score_A_G=history,train_score_A_G=trace,
+        changes={k:math.sqrt(v) for k,v in delta.items()},peak_gpu=torch.cuda.max_memory_allocated(),
+        seconds=time.perf_counter()-start))
 
 
 def load_scoring_model(checkpoint, verification, core_path=None):
@@ -8655,9 +8775,21 @@ if __name__ == "__main__":
     compare_geometry = tasks.add_parser("geometry-compare")
     compare_geometry.add_argument("destination",type=Path)
     compare_geometry.add_argument("paths",type=Path,nargs="+")
+    tasks.add_parser("rule-targets").add_argument("destination",type=Path)
+    joint_rules = tasks.add_parser("rule-joint")
+    joint_rules.add_argument("parent",type=Path)
+    joint_rules.add_argument("targets",type=Path)
+    joint_rules.add_argument("destination",type=Path)
+    joint_rules.add_argument("scope",choices=("joint","readout"))
+    joint_rules.add_argument("--epochs",type=int,default=1)
+    joint_rules.add_argument("--seed",type=int,default=206)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "geometry-transfer":
+        if args.task == "rule-targets":
+            rule_targets(args.destination)
+        elif args.task == "rule-joint":
+            rule_joint(args.parent,args.targets,args.destination,args.scope,args.epochs,args.seed)
+        elif args.task == "geometry-transfer":
             geometry_fit(args.parent,args.destination,args.objective,args.steps,args.seed)
         elif args.task == "geometry-compare":
             geometry_compare(args.destination,args.paths)
