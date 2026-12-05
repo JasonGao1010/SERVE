@@ -129,7 +129,7 @@ def native_components(model, x, patch):
     return a + model.appearance_adapter(a), b + model.appearance_adapter(b), g, s, v
 
 
-def region_measurements(xyz, semantic, score):
+def region_measurements(xyz, semantic, score, *, voxel=False):
     """Describe connected native-semantic surfaces and their pointwise support.
 
     A voxel belongs to one native class. Touching occupied voxels of that class
@@ -145,23 +145,26 @@ def region_measurements(xyz, semantic, score):
     stride = int(np.prod(shape))
     keys = semantic.astype(np.int64) * stride + np.ravel_multi_index(cells.T, shape)
     unique, first, inverse = np.unique(keys, return_index=True, return_inverse=True)
-    sources, targets = [], []
-    for dx in range(2):
-        for dy in (-1, 0, 1):
-            for dz in (-1, 0, 1):
-                if (dx, dy, dz) <= (0, 0, 0):
-                    continue
-                shift = (dx * shape[1] + dy) * shape[2] + dz
-                wanted = unique + shift
-                hit = np.searchsorted(unique, wanted).clip(max=len(unique)-1)
-                valid = unique[hit] == wanted
-                sources.append(np.flatnonzero(valid))
-                targets.append(hit[valid])
-    src = np.concatenate(sources)
-    graph = coo_matrix((np.ones(len(src), dtype=bool), (src, np.concatenate(targets))),
-                       shape=(len(unique), len(unique)))
-    n, group = connected_components(graph, directed=False)
-    group = group[inverse]
+    if voxel:
+        group = inverse
+    else:
+        sources, targets = [], []
+        for dx in range(2):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    if (dx, dy, dz) <= (0, 0, 0):
+                        continue
+                    shift = (dx * shape[1] + dy) * shape[2] + dz
+                    wanted = unique + shift
+                    hit = np.searchsorted(unique, wanted).clip(max=len(unique)-1)
+                    valid = unique[hit] == wanted
+                    sources.append(np.flatnonzero(valid))
+                    targets.append(hit[valid])
+        src = np.concatenate(sources)
+        graph = coo_matrix((np.ones(len(src), dtype=bool), (src, np.concatenate(targets))),
+                           shape=(len(unique), len(unique)))
+        n, group = connected_components(graph, directed=False)
+        group = group[inverse]
     counts = np.bincount(group)
     order = np.argsort(group, kind="stable")
     start = np.r_[0, np.cumsum(counts[:-1])]
@@ -421,6 +424,7 @@ class NativeR3(nn.Module):
         self.geometry_transfer = GeometryTransfer(width)
         self.region_readout = RegionReadout()
         self.use_region = False
+        self.voxel_control = False
         self.alternate = network(48 + classes + 8, 192, 49)
         nn.init.zeros_(self.alternate[-1].weight)
         nn.init.zeros_(self.alternate[-1].bias)
@@ -622,15 +626,16 @@ class NativeR3(nn.Module):
         if self.use_region:
             point = torch.stack((score, a.float(), g.float(), local.float()), 1)
             region = torch.as_tensor(region_measurements(xyz, semantic.detach().cpu().numpy(),
-                                     score.detach().cpu().numpy()), device=device)
+                                     score.detach().cpu().numpy(), voxel=self.voxel_control), device=device)
             score = self.region_readout(point, region)
             if evidence is not None:
                 evidence.update(point_before_region=point, region=region)
         return dict(score=score, semantic=semantic, logits=-energy)
 
 
-def load_model(path=ACCEPTED):
+def load_model(path=ACCEPTED, *, init_seed=SEED):
     p.configure_runtime()
+    p.seed_all(init_seed)
     saved = torch.load(path, map_location="cpu", weights_only=True)
     state = saved["model"]
     classes = state["input_mean"].numel() - 48 - 8
@@ -652,6 +657,7 @@ def load_model(path=ACCEPTED):
     model.use_region = "region_readout.weights.0.weight" in weights
     if not model.use_region:
         weights.update({k: v for k, v in model.state_dict().items() if k.startswith("region_readout.")})
+    model.voxel_control = saved.get("region_pooling", "connected") == "voxel"
     model.load_state_dict(weights)
     return model
 
@@ -663,12 +669,12 @@ def native_learning(parent, destination, steps, seed):
     if destination.exists() or steps < 1:
         raise ValueError("Training needs a fresh destination and positive update count")
     start = time.perf_counter()
-    model = load_model(parent)
+    model = load_model(parent, init_seed=seed)
     host = p.FrozenHost()
     fit, probe, _ = p.normal_populations()
 
     @torch.no_grad()
-    def collect(records):
+    def collect(records, *, donors=False):
         samples = []
         for i, record in records:
             raw = p.read_normal_record(record)
@@ -678,64 +684,76 @@ def native_learning(parent, destination, steps, seed):
             out = model.predict(obs,evidence=details)
             point = details["point_before_region"][rows].cpu().numpy()
             region = details["region"][rows].cpu().numpy()
+            semantic = out["semantic"].cpu().numpy()
+            voxels = region_measurements(obs.xyz, semantic, details["point_before_region"][:, 0].cpu().numpy(), voxel=True)[rows]
             pose = raw["pose"]
             world = obs.xyz[rows] @ pose[:3,:3].T + pose[:3,3]
-            samples.append((point,region,world,raw["allowed"][rows],out["semantic"][rows].cpu().numpy()))
+            samples.append((point,region,world,raw["allowed"][rows],semantic[rows],voxels))
             if len(samples)%50==0:
                 print(f"Normal regions {len(samples)}/{len(records)}", flush=True)
         batches = []
-        for j,(point,region,world,allowed,sem) in enumerate(samples):
+        for j,(point,region,world,allowed,sem,voxels) in enumerate(samples):
             k = j+1 if j%2==0 and j+1<len(samples) else j-1
-            other,_,coords,labels,_ = samples[k]
+            other,_,coords,labels,_,_ = samples[k]
             d,idx=cKDTree(coords).query(world)
             mapped=allowed.any(1)&labels[idx].any(1)
             matched=(d<=0.15)&(~mapped|(allowed&labels[idx]).any(1))
             target=np.where(matched,other[idx,0],point[:,0])
-            donor=np.arange(len(point))
-            for c in np.unique(sem):
-                group=np.flatnonzero(sem==c)
-                donor[group]=np.roll(group,len(group)//2)
-            batches.append((point,region,target,matched,region[donor]))
+            values = (point, region, voxels, target, matched)
+            if donors:
+                donor = np.arange(len(point))
+                for c in np.unique(sem):
+                    group = np.flatnonzero(sem == c)
+                    donor[group] = np.roll(group, len(group)//2)
+                values += (region[donor], voxels[donor])
+            batches.append(values)
         return tuple(torch.from_numpy(np.concatenate(col)).cuda() for col in zip(*batches))
 
     model.use_region=True
-    x,reg,y,mask,_=collect(fit)
-    px,pr,py,pm,pdonor=collect(probe)
+    x, reg, voxel, y, mask = collect(fit)
+    px, pr, pv, py, pm, reg_donor, voxel_donor = collect(probe, donors=True)
     del host
-    p.seed_all(seed)
-    rng=torch.Generator(device="cuda").manual_seed(seed)
-    opt=torch.optim.AdamW(model.region_readout.parameters(),lr=0.0003)
-    @torch.no_grad()
-    def errors(regions):
-        out=torch.cat([model.region_readout(a,b) for a,b in zip(px.split(8192),regions.split(8192))])
-        return [float((out[pm]-py[pm]).abs().mean()),float((out-py).abs().mean())]
-    initial=errors(pr)
-    before=[v.detach().clone() for v in model.region_readout.parameters()]
-    prep=time.perf_counter()-start
-    begin=time.perf_counter()
-    history=[]
-    for step in range(1,steps+1):
-        rows=torch.randint(len(y),(1024,),device="cuda",generator=rng)
-        out=model.region_readout(x[rows],reg[rows])
-        loss=F.smooth_l1_loss(out,y[rows],beta=0.25)
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        opt.step()
-        if step==1 or step%250==0 or step==steps:
-            history.append([step,loss.detach().item()])
-            if time.perf_counter()-begin>=300: break
-    torch.cuda.synchronize()
-    elapsed=time.perf_counter()-begin
-    trained,donor=errors(pr),errors(pdonor)
-    updates=[float((a.detach()-b).norm()) for a,b in zip(model.region_readout.parameters(),before)]
+    prep = time.perf_counter() - start
+    initial_state = {k: v.detach().clone() for k,v in model.region_readout.state_dict().items()}
     destination.mkdir()
-    p.write_json(destination/"fit.json",dict(seed=seed,steps=step,batch=1024,
+    reports = {}
+    for kind, fit_region, probe_region, donor, filename in (
+        ("connected", reg, pr, reg_donor, "model.pt"), ("voxel", voxel, pv, voxel_donor, "voxel.pt")
+    ):
+        model.region_readout.load_state_dict(initial_state)
+        rng = torch.Generator(device="cuda").manual_seed(seed)
+        opt = torch.optim.AdamW(model.region_readout.parameters(), lr=0.0003)
+
+        @torch.no_grad()
+        def errors(regions):
+            out = torch.cat([model.region_readout(a, b) for a,b in zip(px.split(8192), regions.split(8192))])
+            return [float((out[pm]-py[pm]).abs().mean()), float((out-py).abs().mean())]
+
+        initial = errors(probe_region)
+        begin = time.perf_counter()
+        history = []
+        limit = steps if kind == "connected" else reports["connected"]["steps"]
+        for step in range(1, limit+1):
+            rows = torch.randint(len(y), (1024,), device="cuda", generator=rng)
+            loss = F.smooth_l1_loss(model.region_readout(x[rows],fit_region[rows]), y[rows], beta=0.25)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            if step == 1 or step % 250 == 0 or step == limit:
+                history.append([step,loss.detach().item()])
+                if kind == "connected" and time.perf_counter()-begin >= 300:
+                    break
+        torch.cuda.synchronize()
+        elapsed = time.perf_counter()-begin
+        updates = {k:float((v-initial_state[k]).norm()) for k,v in model.region_readout.state_dict().items()}
+        reports[kind] = dict(steps=step, probe_initial=initial, probe_trained=errors(probe_region),
+                             probe_donor=errors(donor), updates=updates, curve=history, optimizer_seconds=elapsed)
+        torch.save(dict(native_width=model.native_width,model=model.state_dict(),region_pooling=kind),destination/filename)
+    p.write_json(destination/"fit.json", dict(seed=seed,batch=1024,steps=reports["connected"]["steps"],
         parent_checkpoint=p.digest(parent),normal_fit=len(x),normal_probe=len(px),
-        matched_fit=int(mask.sum()),matched_probe=int(pm.sum()),probe_initial=initial,probe_trained=trained,
-        probe_donor=donor,updates=updates,curve=history,prep_seconds=prep,optimizer_seconds=elapsed,
+        matched_fit=int(mask.sum()),matched_probe=int(pm.sum()),variants=reports,prep_seconds=prep,
         wall_seconds=time.perf_counter()-start,peak_cuda_bytes=torch.cuda.max_memory_allocated(),
         peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
-    torch.save(dict(native_width=model.native_width,model=model.state_dict()),destination/"model.pt")
 
 
 @torch.inference_mode()
