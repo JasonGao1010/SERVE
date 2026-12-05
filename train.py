@@ -4309,10 +4309,10 @@ class TemplateContext(nn.Module):
         return posterior,prior,delta*self.amplitude
 
 
-def rule_physical(xyzi):
+def rule_physical(xyzi,rows=None):
     raw = xyzi.detach().cpu().numpy()
     moments = np.column_stack((raw[:,2:4],raw[:,2:4]**2))
-    rows = np.arange(len(raw))
+    rows = np.arange(len(raw)) if rows is None else rows
     return torch.as_tensor(np.column_stack([surrounding_context(raw[:,:3],moments,width,rows)[0]
                             for width in (.75,2.25)]),device=xyzi.device,dtype=xyzi.dtype)
 
@@ -4803,26 +4803,144 @@ class NativeRules(RuleTemplates):
 
     def predict(self,observations,*,evidence=None):
         obs = observations
-        intensity = np.zeros(len(obs.ids),np.float32) if obs.intensity is None else obs.intensity
-        xyzi = np.column_stack((obs.xyz,intensity))
-        device = self.neighbor_bias.device
-        points = torch.as_tensor(xyzi,device=device)
-        xyz = obs.xyz.astype(np.float64)
-        offset = ((xyz-(np.floor(xyz/GRID_SIZE)+.5)*GRID_SIZE)/GRID_SIZE).astype(np.float32)
-        detail = self.detail(torch.cat((points[:,:3]/50,points[:,3:],torch.as_tensor(offset,device=device)),1))
-        native = obs.features.to(device)
-        logits = obs.logits.to(device)
-        a = self.embedding(torch.cat((native,detail),1))
-        physical = rule_physical(points)
-        alternate,variance = self.other_view(a,logits,physical)
-        patch = torch.as_tensor(raw_patch(xyzi,np.arange(len(xyzi))),device=device)
-        enc = dict(appearance=a,alternate_appearance=alternate,semantic=-logits,semantic_full=-logits,
-                   physical=physical,coordinates=torch.cat((native,physical),1),patch=patch)
-        if variance is not None:
-            enc['view_variance'] = variance
-        pred = self.score_encoded(dict(xyzi=points),transfer_features(self,enc),evidence=evidence)
+        x,patch,points = native_measurements(obs,np.arange(len(obs.ids)))
+        values = [native_components(self,u,v) for u,v in zip(x.split(8192),patch.split(8192))]
+        a,b,g,s = (torch.cat([r[j] for r in values]) for j in range(4))
+        enc = dict(appearance=a,alternate_appearance=b,geometry=g,estimated_support=s.clamp(0,1),
+                   semantic=-obs.logits,semantic_full=-obs.logits,physical=x[:,-8:])
+        if self.view=='moment':
+            enc['view_variance'] = torch.cat([r[4] for r in values])
+        pred = self.score_encoded(dict(xyzi=points),enc,evidence=evidence)
         pred['slots'] = obs.ids
         return pred
+
+
+def native_measurements(obs,rows,context=False):
+    """Raw and native measurements before learned projections, in the requested point order."""
+    intensity = np.zeros(len(obs.ids),np.float32) if obs.intensity is None else obs.intensity
+    xyzi = np.column_stack((obs.xyz,intensity))
+    device = obs.features.device
+    points = torch.as_tensor(xyzi,device=device)
+    xyz = obs.xyz[rows].astype(np.float64)
+    offset = ((xyz-(np.floor(xyz/GRID_SIZE)+.5)*GRID_SIZE)/GRID_SIZE).astype(np.float32)
+    detail = torch.cat((points[rows,:3]/50,points[rows,3:],torch.as_tensor(offset,device=device)),1)
+    physical = rule_physical(points,rows)
+    patch = torch.as_tensor(raw_patch(xyzi,rows),device=device)
+    columns = [obs.features[rows],detail,obs.logits[rows],physical]
+    if context:
+        surroundings = neighbor_design(dict(xyzi=points),dict(semantic_full=-obs.logits),rows)
+        columns.append(torch.as_tensor(surroundings,dtype=detail.dtype,device=device))
+    return torch.cat(columns,1),patch,points
+
+
+def native_components(model,x,patch):
+    width = model.native_width
+    detail = model.detail(x[:,width:width+7])
+    a = model.embedding(torch.cat((x[:,:width],detail),1))
+    logits = x[:,width+7:width+26]
+    physical = x[:,width+26:width+34]
+    b,v = model.other_view(a,logits,physical)
+    g,s = model.geometry_transfer(torch.cat((x[:,:width],physical),1),patch)
+    return a+model.appearance_adapter(a),b+model.appearance_adapter(b),g,s,v
+
+
+def native_learning(parent,destination,anchored,steps,seed):
+    """Normal-only learning on native observations and known classes without a SERVE teacher."""
+    import time
+    start = time.perf_counter()
+    if destination.exists():
+        raise FileExistsError(destination)
+    model = load_rules(parent/'model.pt')
+    if not isinstance(model,NativeRules):
+        raise ValueError('Expected an independent native enhancement')
+    host = interface_host('lite')
+    p.seed_all(seed)
+    rows,probe = [],[]
+    for i,record in enumerate(p.stu_normal_split()[0].records[:350]):
+        raw = p.read_normal_record(record)
+        selected = np.sort(np.random.default_rng([SEED,i]).choice(np.flatnonzero(raw['normal']),4096,replace=False))
+        with torch.no_grad():
+            obs = p.adapted_observations(host,raw['xyzi'],raw['slots'])
+            x,patch,_ = native_measurements(obs,selected,context=True)
+        allowed = raw['allowed'][selected]
+        if np.any(allowed.sum(1)>1):
+            raise ValueError('Expected singleton supervision or a normal point of unknown fine class')
+        labels = np.where(allowed.any(1),allowed.argmax(1),-1)
+        (probe if i%10==9 else rows).append((x.cpu(),patch.cpu(),torch.from_numpy(labels)))
+    def pack(data):
+        return [torch.cat(v).cuda() for v in zip(*data)]
+    x,patch,y = pack(rows)
+    h,hp,hy = pack(probe)
+    del rows,probe,host
+    memories = (model.appearance_memory,model.geometry_memory)
+    membership = [F.one_hot(m.classes,19).float() for m in memories]
+    scales = [(q[2]-q[0]).float() for q in model.score_quantiles]
+    def losses(x,patch,y):
+        a,b,g,_,v = native_components(model,x,patch)
+        a,b,g = (F.normalize(z,dim=1) for z in (a,b,g))
+        classification,absolute = [],[]
+        radii = []
+        for j,(q,m,labels) in enumerate(zip(((a+b)*.5,g),memories,membership)):
+            metric = m.metric.float()
+            d = torch.cdist(q@metric,m.bank.float())
+            if j==0:
+                square = (((a-b)*.5)@metric).square().sum(1)
+                d = (d.square()+square[:,None]+(0 if v is None else v[:,None])).clamp_min(1e-12).sqrt()
+            radius = d.topk(4 if j==0 else 1,largest=False).values[:,-1]
+            radii.append(radius/scales[j+1])
+            counts = labels.sum(0)
+            # Equal class prior across the existing occupied references.
+            z = -d/scales[j+1] - counts[m.classes].log()
+            prob = z.softmax(1)@labels
+            valid = (y>=0)&(counts[y.clamp_min(0)]>0)
+            correct = prob.gather(1,y.clamp_min(0)[:,None]).flatten()
+            classification.append((-correct.clamp_min(1e-12).log()*valid).sum()/valid.sum().clamp_min(1))
+            absolute.append(radius.mean()/scales[j+1])
+        memory = model.joint_memory
+        query = ((model.joint_features(a,g)-memory.center.float())/memory.scale.float())@memory.transform.float()
+        d = torch.cdist(query,memory.bank.float())
+        joint,ids = d.topk(4,largest=False)
+        radii.append(joint[:,0]/scales[3])
+        width = model.native_width
+        context = x[:,width+34:]
+        physical = x[:,width+26:width+34]
+        ranges = patch[:,0,-1]*50
+        error,_,ce = contextual_terms(model,context,physical,ranges,ids,torch.cat((a,g),1))
+        # Normal target prediction constrains joint keys through absolute distance
+        # and constrains selection through the observed four-identity event.
+        objective = sum(classification)+.02*(sum(absolute)+radii[-1].mean())+error.mean()+.1*ce.mean()
+        return objective,torch.stack(radii,1)
+    with torch.no_grad():
+        reference = torch.cat([losses(x[z],patch[z],y[z])[1] for z in torch.arange(len(x),device='cuda').split(1024)])
+    @torch.no_grad()
+    def diagnose():
+        values = [losses(h[z],hp[z],hy[z]) for z in torch.arange(len(h),device='cuda').split(1024)]
+        return dict(objective=float(torch.stack([v[0] for v in values]).mean()),
+                    mean_radii=torch.cat([v[1] for v in values]).mean(0).tolist())
+    history = [diagnose()]
+    prep = time.perf_counter()-start
+    optimizer = torch.optim.AdamW(model.parameters(),lr=1e-5,weight_decay=0.)
+    rng = torch.Generator(device='cuda').manual_seed(seed)
+    for step in range(steps):
+        idx = torch.randint(len(x),(512,),generator=rng,device='cuda')
+        loss,radii = losses(x[idx],patch[idx],y[idx])
+        if anchored:
+            loss = loss+F.mse_loss(radii,reference[idx])
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(),4.,error_if_nonfinite=True)
+        optimizer.step()
+        if step+1 in (steps//2,steps):
+            history.append(diagnose())
+    destination.mkdir(parents=True)
+    torch.save(dict(native_width=model.native_width,use_physical=model.use_physical,view=model.view,
+                    model=model.state_dict()),destination/'model.pt')
+    p.write_json(destination/'fit.json',dict(parent=parent.name,seed=seed,steps=steps,batch=512,
+        normal_fit=len(x),normal_probe=len(h),anchor_radius=anchored,normal_learning=history,
+        occupied_classes=[torch.where(k.sum(0)>0)[0].tolist() for k in membership],
+        preparation_seconds=prep,seconds=time.perf_counter()-start))
+
+
 
 
 def native_fit(parent,targets,destination,view,steps,seed):
@@ -4838,7 +4956,8 @@ def native_fit(parent,targets,destination,view,steps,seed):
     inherited = original.state_dict()
     for prefix in ('detail','embedding'):
         inherited.update({prefix+'.'+k:v for k,v in getattr(original.appearance,prefix).state_dict().items()})
-    common = {k:v for k,v in inherited.items() if k in model.state_dict()}
+    required = model.state_dict().keys()
+    common = {k:v for k,v in inherited.items() if k in required}
     missing,_ = model.load_state_dict(common,strict=False)
     if any(not k.startswith(('alternate.','input_mean','input_scale')) for k in missing):
         raise ValueError(f'Incomplete native enhancement initialization: {missing}')
@@ -8967,9 +9086,17 @@ if __name__ == "__main__":
     native_rules.add_argument("view",choices=("single","moment"))
     native_rules.add_argument("--steps",type=int,default=16384)
     native_rules.add_argument("--seed",type=int,default=206)
+    learn_native = tasks.add_parser("native-learn")
+    learn_native.add_argument("parent",type=Path)
+    learn_native.add_argument("destination",type=Path)
+    learn_native.add_argument("--anchored",action="store_true")
+    learn_native.add_argument("--steps",type=int,default=8192)
+    learn_native.add_argument("--seed",type=int,default=206)
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "native-rules":
+        if args.task == "native-learn":
+            native_learning(args.parent,args.destination,args.anchored,args.steps,args.seed)
+        elif args.task == "native-rules":
             native_fit(args.parent,args.targets,args.destination,args.view,args.steps,args.seed)
         elif args.task == "rule-targets":
             rule_targets(args.destination)
