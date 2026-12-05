@@ -129,6 +129,69 @@ def native_components(model, x, patch):
     return a + model.appearance_adapter(a), b + model.appearance_adapter(b), g, s, v
 
 
+def region_measurements(xyz, semantic, score):
+    """Describe connected native-semantic surfaces and their pointwise support.
+
+    A voxel belongs to one native class. Touching occupied voxels of that class
+    form a component. Positions are in meters and all actual returns contribute
+    once. Query-specific scores and coordinates are addressed by original row.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    cells = np.floor(xyz / 0.3).astype(np.int64)
+    cells -= cells.min(0) - 1
+    shape = tuple(cells.max(0) + 2)
+    stride = int(np.prod(shape))
+    keys = semantic.astype(np.int64) * stride + np.ravel_multi_index(cells.T, shape)
+    unique, first, inverse = np.unique(keys, return_index=True, return_inverse=True)
+    sources, targets = [], []
+    for dx in range(2):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                if (dx, dy, dz) <= (0, 0, 0):
+                    continue
+                shift = (dx * shape[1] + dy) * shape[2] + dz
+                wanted = unique + shift
+                hit = np.searchsorted(unique, wanted).clip(max=len(unique)-1)
+                valid = unique[hit] == wanted
+                sources.append(np.flatnonzero(valid))
+                targets.append(hit[valid])
+    src = np.concatenate(sources)
+    graph = coo_matrix((np.ones(len(src), dtype=bool), (src, np.concatenate(targets))),
+                       shape=(len(unique), len(unique)))
+    n, group = connected_components(graph, directed=False)
+    group = group[inverse]
+    counts = np.bincount(group)
+    order = np.argsort(group, kind="stable")
+    start = np.r_[0, np.cumsum(counts[:-1])]
+    extent = np.maximum.reduceat(xyz[order],start,axis=0) - np.minimum.reduceat(xyz[order],start,axis=0)
+    avg = np.bincount(group, weights=score) / counts
+    var = np.maximum(np.bincount(group, weights=score.astype(np.float64)**2) / counts - avg**2, 0)
+    score_order = np.lexsort((score,group))
+    quantiles = score[score_order[start[:,None] + ((counts[:,None]-1)*np.array([0.25,0.5,0.75])).astype(int)]]
+    group_inputs = np.column_stack((np.log1p(counts), np.log1p(np.linalg.norm(extent[:,:2],axis=1)),
+                                    np.log1p(extent[:,2]), avg, np.sqrt(var), quantiles))
+    return group_inputs.astype(np.float32)[group]
+
+
+class RegionReadout(nn.Module):
+    """Select support across an entire physical component for a single return."""
+
+    def __init__(self):
+        super().__init__()
+        self.weights = network(12, 64, 4)
+        nn.init.zeros_(self.weights[-1].weight)
+        nn.init.zeros_(self.weights[-1].bias)
+
+    def forward(self, point, region):
+        # The bounded residual is zero at initialization. The mean and inner
+        # quartiles provide four estimates of the region's persistent support.
+        representatives = region[:, [3, 5, 6, 7]]
+        shifts = self.weights(torch.cat((point,region),1)).tanh()
+        return point[:,0] + ((representatives-point[:,:1])*shifts).mean(1)
+
+
 class GeometryTransfer(nn.Module):
     """Recover independent physical support coordinates from native features and raw returns."""
 
@@ -356,6 +419,8 @@ class NativeR3(nn.Module):
         self.embedding = network(width + 32, 96, 48)
         self.appearance_adapter = nn.Linear(48, 48, bias=False)
         self.geometry_transfer = GeometryTransfer(width)
+        self.region_readout = RegionReadout()
+        self.use_region = False
         self.alternate = network(48 + classes + 8, 192, 49)
         nn.init.zeros_(self.alternate[-1].weight)
         nn.init.zeros_(self.alternate[-1].bias)
@@ -553,7 +618,15 @@ class NativeR3(nn.Module):
             evidence.update(
                 reference_ids=ids, appearance_radius=radius, geometry_distance=geo, joint_distance=joint
             )
-        return dict(score=(a + g + local).float(), semantic=semantic, logits=-energy)
+        score = (a + g + local).float()
+        if self.use_region:
+            point = torch.stack((score, a.float(), g.float(), local.float()), 1)
+            region = torch.as_tensor(region_measurements(xyz, semantic.detach().cpu().numpy(),
+                                     score.detach().cpu().numpy()), device=device)
+            score = self.region_readout(point, region)
+            if evidence is not None:
+                evidence.update(point_before_region=point, region=region)
+        return dict(score=score, semantic=semantic, logits=-energy)
 
 
 def load_model(path=ACCEPTED):
@@ -576,75 +649,93 @@ def load_model(path=ACCEPTED):
     if "edge_attention.0.weight" not in weights and p.digest(path) == "3275fe114dbc0a026f08abc93432f5635da2e9bca73f6a2323413deb3fd4ead0":
         weights.pop("neighborhood.2.mean_shift")
         weights.update({k: v for k, v in model.state_dict().items() if k.startswith("edge_attention.")})
+    model.use_region = "region_readout.weights.0.weight" in weights
+    if not model.use_region:
+        weights.update({k: v for k, v in model.state_dict().items() if k.startswith("region_readout.")})
     model.load_state_dict(weights)
     return model
 
 
 def native_learning(parent, destination, steps, seed):
-    """Predict the local compatibility of a held-out center from surrounding returns."""
+    """Learn how much a connected surface predicts about a repeated normal measurement."""
+    import resource
     import time
-
     if destination.exists() or steps < 1:
         raise ValueError("Training needs a fresh destination and positive update count")
     start = time.perf_counter()
     model = load_model(parent)
     host = p.FrozenHost()
-    fit_records, probe_records, _ = p.normal_populations()
+    fit, probe, _ = p.normal_populations()
 
     @torch.no_grad()
     def collect(records):
-        features, scores, targets = [], [], []
+        samples = []
         for i, record in records:
             raw = p.read_normal_record(record)
-            selected = np.sort(np.random.default_rng([SEED, i]).choice(
-                np.flatnonzero(raw["normal"]), 4096, replace=False))
-            obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
-            inputs = native_measurements(obs, np.arange(len(obs.ids)))
-            parts = {}
-            model.predict_measurements(obs, inputs, evidence=parts)
-            rows = torch.as_tensor(selected, device=obs.logits.device)
-            near = parts["neighbors"][rows]
-            local = parts["local_score"]
-            features.append(model.edge_features(inputs[2], obs.logits.softmax(1), rows, near))
-            scores.append(local[near])
-            targets.append(local[rows])
-            if (len(features) % 50) == 0:
-                print(f"Normal observations {len(features)}/{len(records)}", flush=True)
-        return tuple(torch.cat(v) for v in (features, scores, targets))
+            rows = np.sort(np.random.default_rng([SEED,i]).choice(np.flatnonzero(raw["normal"]),4096,replace=False))
+            obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
+            details = {}
+            out = model.predict(obs,evidence=details)
+            point = details["point_before_region"][rows].cpu().numpy()
+            region = details["region"][rows].cpu().numpy()
+            pose = raw["pose"]
+            world = obs.xyz[rows] @ pose[:3,:3].T + pose[:3,3]
+            samples.append((point,region,world,raw["allowed"][rows],out["semantic"][rows].cpu().numpy()))
+            if len(samples)%50==0:
+                print(f"Normal regions {len(samples)}/{len(records)}", flush=True)
+        batches = []
+        for j,(point,region,world,allowed,sem) in enumerate(samples):
+            k = j+1 if j%2==0 and j+1<len(samples) else j-1
+            other,_,coords,labels,_ = samples[k]
+            d,idx=cKDTree(coords).query(world)
+            mapped=allowed.any(1)&labels[idx].any(1)
+            matched=(d<=0.15)&(~mapped|(allowed&labels[idx]).any(1))
+            target=np.where(matched,other[idx,0],point[:,0])
+            donor=np.arange(len(point))
+            for c in np.unique(sem):
+                group=np.flatnonzero(sem==c)
+                donor[group]=np.roll(group,len(group)//2)
+            batches.append((point,region,target,matched,region[donor]))
+        return tuple(torch.from_numpy(np.concatenate(col)).cuda() for col in zip(*batches))
 
-    features, scores, target = collect(fit_records)
-    probe = collect(probe_records)
+    model.use_region=True
+    x,reg,y,mask,_=collect(fit)
+    px,pr,py,pm,pdonor=collect(probe)
     del host
-    prep = time.perf_counter() - start
-
-    @torch.no_grad()
-    def diagnose():
-        total = 0.
-        for x, v, t in zip(*(col.split(8192) for col in probe)):
-            total += float((model.spatial_prediction(x, v) - t).abs().sum())
-        return total / len(probe[0])
-
     p.seed_all(seed)
-    optimizer = torch.optim.AdamW(model.edge_attention.parameters(), lr=0.0003)
-    rng = torch.Generator(device="cuda").manual_seed(seed)
-    history = [diagnose()]
-    for step in range(steps):
-        rows = torch.randint(len(target), (512,), device="cuda", generator=rng)
-        optimizer.zero_grad(set_to_none=True)
-        estimate = model.spatial_prediction(features[rows], scores[rows])
-        loss = (estimate - target[rows]).abs().mean()
+    rng=torch.Generator(device="cuda").manual_seed(seed)
+    opt=torch.optim.AdamW(model.region_readout.parameters(),lr=0.0003)
+    @torch.no_grad()
+    def errors(regions):
+        out=torch.cat([model.region_readout(a,b) for a,b in zip(px.split(8192),regions.split(8192))])
+        return [float((out[pm]-py[pm]).abs().mean()),float((out-py).abs().mean())]
+    initial=errors(pr)
+    before=[v.detach().clone() for v in model.region_readout.parameters()]
+    prep=time.perf_counter()-start
+    begin=time.perf_counter()
+    history=[]
+    for step in range(1,steps+1):
+        rows=torch.randint(len(y),(1024,),device="cuda",generator=rng)
+        out=model.region_readout(x[rows],reg[rows])
+        loss=F.smooth_l1_loss(out,y[rows],beta=0.25)
+        opt.zero_grad(set_to_none=True)
         loss.backward()
-        optimizer.step()
-        if step + 1 in (steps // 2, steps):
-            history.append(diagnose())
-
-    destination.mkdir(parents=True)
-    torch.save(dict(native_width=model.native_width, model=model.state_dict()), destination / "model.pt")
-    p.write_json(destination / "fit.json", dict(
-        parent_checkpoint=p.digest(parent), seed=seed, steps=steps, batch=512,
-        normal_fit=len(target), normal_probe=len(probe[2]), probe_local_mae=history,
-        shared_data_seconds=prep, seconds=time.perf_counter()-start-prep,
-        peak_cuda_bytes=torch.cuda.max_memory_allocated()))
+        opt.step()
+        if step==1 or step%250==0 or step==steps:
+            history.append([step,loss.detach().item()])
+            if time.perf_counter()-begin>=300: break
+    torch.cuda.synchronize()
+    elapsed=time.perf_counter()-begin
+    trained,donor=errors(pr),errors(pdonor)
+    updates=[float((a.detach()-b).norm()) for a,b in zip(model.region_readout.parameters(),before)]
+    destination.mkdir()
+    p.write_json(destination/"fit.json",dict(seed=seed,steps=step,batch=1024,
+        parent_checkpoint=p.digest(parent),normal_fit=len(x),normal_probe=len(px),
+        matched_fit=int(mask.sum()),matched_probe=int(pm.sum()),probe_initial=initial,probe_trained=trained,
+        probe_donor=donor,updates=updates,curve=history,prep_seconds=prep,optimizer_seconds=elapsed,
+        wall_seconds=time.perf_counter()-start,peak_cuda_bytes=torch.cuda.max_memory_allocated(),
+        peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
+    torch.save(dict(native_width=model.native_width,model=model.state_dict()),destination/"model.pt")
 
 
 @torch.inference_mode()
