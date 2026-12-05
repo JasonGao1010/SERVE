@@ -8,6 +8,8 @@ The active campaign initializes a unified learnable detector from full additive 
 
 To train an exported native enhancement, use `python train.py native-learn PARENT NEW_FIT --anchored`. It reads raw normal scans and known labels and obtains point-aligned observations from the frozen host. The unanchored control uses the same initial state, normal data and random batches when supplied with `--control NEW_CONTROL`. For optional full-scan knowledge transfer, `python train.py rule-targets NORMAL_TARGETS.npz` prepares normal-only spatial targets from R3 seed 206. Then `python train.py rule-joint PARENT NORMAL_TARGETS.npz NEW_FIT joint` differentiates the final spatial score and independent support terms through the model. A fixed-development comparison uses `python train.py geometry-compare NEW_COMPARISON FIT [OTHER_FIT ...]`. All destination paths must be fresh.
 
+The completed campaign retained `assets/runs/rules/native-r3/model.pt` for independent deployment (47.6619 AP) and `assets/runs/rules/metric-r3/model.pt` for the two-view transition (49.0543 AP). Full R3 seeds 206 and 207 remain the strongest controls at 49.9835 and 49.8795 AP. All values use the fixed Dev-192 population. The report includes the native model's training recipe, paired uncertainty and strict-budget point and instance exchanges.
+
 ## Program
 
 | File | Purpose |
