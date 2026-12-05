@@ -4086,7 +4086,10 @@ class RuleTemplates(Model):
         return encoded
 
     def predict(self,sample,*,evidence=None):
-        enc = self.encode(sample)
+        return self.score_encoded(sample,self.encode(sample),evidence=evidence)
+
+    def score_encoded(self,sample,enc,*,evidence=None):
+        """Aligned A/G, two-view appearance and contextual taps from the current host adapter."""
         xyz = sample['xyzi'][:,:3].detach().cpu().numpy()
         energy = enc['semantic']
         device = energy.device
@@ -4146,22 +4149,23 @@ class RuleTemplates(Model):
         return dict(score=(a+g+local).float(),semantic=semantic,logits=-energy)
 
 
-def load_rules(path=None):
+def load_rules(path=None,*,parent=None):
     p.seed_all(p.SEED)
     torch.set_num_threads(p.THREADS)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     model = RuleTemplates().cuda().eval()
-    state = torch.load(p.ROOT/'model.pt',map_location='cpu',weights_only=True)
+    if path:
+        saved = torch.load(path,map_location='cpu',weights_only=True)
+        enable_context(model,saved['mode'])
+        model.load_state_dict(saved['model'],strict=True)
+        return model
+    state = torch.load(parent or p.ROOT/'model.pt',map_location='cpu',weights_only=True)
     expected = {'appearance_adapter.weight','support_gain','support_offset',
                 *(f'neighborhood.{i}.mean_shift' for i in range(3))}
     missing, extra = model.load_state_dict(state,strict=False)
     if set(missing)!=expected or extra:
         raise ValueError('Additive parent differs from expected architecture')
-    if path:
-        saved = torch.load(path,map_location='cpu',weights_only=True)
-        enable_context(model,saved['mode'])
-        model.load_state_dict(saved['model'],strict=True)
     return model
 
 
@@ -4395,7 +4399,7 @@ def rule_compare(destination,paths):
 
 def load_scoring_model(checkpoint, verification, core_path=None):
     if verification == 'rules':
-        return load_rules()
+        return load_rules(parent=checkpoint)
     if core_path is not None:
         p.seed_all(p.SEED)
         torch.set_num_threads(p.THREADS)
@@ -8543,7 +8547,24 @@ if __name__ == "__main__":
                 model=load_reference_model(args.reference_core,args.reference_scales,args.checkpoint)
             else:
                 model=load_scoring_model(args.checkpoint,args.verification,args.core)
-            scores = predict(model,args.scan)
+            if isinstance(model,RuleTemplates):
+                observed,sample = prepare_input(args.scan)
+                ids = np.flatnonzero(observed)
+                scores = np.zeros(len(observed),np.float32)
+                logits = np.empty((0,19),np.float32)
+                if len(ids):
+                    sample['sensor'] = p.SensorSpec(beam_count=args.beam_count)
+                    with torch.inference_mode():
+                        pred = model.predict(sample)
+                    logits = pred['logits'].cpu().numpy()
+                    scores[ids] = pred['score'].cpu().numpy()
+                if not np.isfinite(scores).all():
+                    raise ValueError('Nonfinite rule-inclusive scores')
+                if args.native_output:
+                    publish_shard(args.native_output,dict(slots=ids,slot_count=len(scores),logits=logits,
+                        semantic=logits.argmax(1),score=scores[ids]))
+            else:
+                scores = predict(model,args.scan)
             with args.output.open("xb") as handle:
                 scores.tofile(handle)
         elif args.task == "validate":
