@@ -4951,15 +4951,20 @@ class NativeRules(RuleTemplates):
         return pred
 
 
+def native_detail(observed,device):
+    xyz = observed[:,:3].astype(np.float64)
+    offset = ((xyz-(np.floor(xyz/GRID_SIZE)+.5)*GRID_SIZE)/GRID_SIZE).astype(np.float32)
+    point = torch.as_tensor(observed,device=device)
+    return torch.cat((point[:,:3]/50,point[:,3:],torch.as_tensor(offset,device=device)),1)
+
+
 def native_measurements(obs,rows,context=False):
     """Raw and native measurements before learned projections, in the requested point order."""
     intensity = np.zeros(len(obs.ids),np.float32) if obs.intensity is None else obs.intensity
     xyzi = np.column_stack((obs.xyz,intensity))
     device = obs.features.device
     points = torch.as_tensor(xyzi,device=device)
-    xyz = obs.xyz[rows].astype(np.float64)
-    offset = ((xyz-(np.floor(xyz/GRID_SIZE)+.5)*GRID_SIZE)/GRID_SIZE).astype(np.float32)
-    detail = torch.cat((points[rows,:3]/50,points[rows,3:],torch.as_tensor(offset,device=device)),1)
+    detail = native_detail(xyzi[rows],device)
     physical = rule_physical(points,rows)
     patch = torch.as_tensor(raw_patch(xyzi,rows),device=device)
     columns = [obs.features[rows],detail,obs.logits[rows],physical]
@@ -4980,7 +4985,30 @@ def native_components(model,x,patch):
     return a+model.appearance_adapter(a),b+model.appearance_adapter(b),g,s,v
 
 
-def native_learning(parent,destination,anchored,steps,seed,control=None):
+def cached_native_measurements(i,raw,rows,record):
+    """Read only native predictions, raw measurements and target-excluding semantic context."""
+    import hashlib,inspect
+    runs = p.ROOT/'assets/runs'
+    name = f'fit-{i:04}.npz'
+    norm,rich_path = runs/'normal-192'/name,runs/'r2-observations'/name
+    source = hashlib.sha256(''.join(inspect.getsource(v) for v in
+        (lite_interface,complementary_view,raw_patch,other_neighbors,SqueezeHost,interface_cache)).encode()).hexdigest()
+    with np.load(norm) as sh,checked_reference(runs/'r2-observations','fit',i,sh) as rich, \
+            np.load(runs/'r4-interface'/name) as interface,np.load(runs/'strong-inputs'/name) as native:
+        ids = raw['slots'][rows]
+        if (any(not np.array_equal(s['slots'],ids) for s in (sh,interface,native))
+            or any(s['scan']!=record['scan_sha256'] for s in (rich,interface,native))
+            or native['source']!=strong_source() or interface['source']!=source
+            or native['host']!=p.adapted_host_digest() or interface['checkpoint']!=native['host']
+            or rich['checkpoint']!=native['host'] or interface['rich']!=p.digest(rich_path)
+            or interface['normal']!=p.digest(norm)):
+            raise ValueError('Cached native observations differ in host, scan, source or sampled slots')
+        detail = native_detail(raw['xyzi'][rows],'cuda').cpu().numpy()
+        x = np.column_stack((interface['lite'],detail,native['semantic'][:,:19],rich['physical'],rich['context']))
+        return torch.from_numpy(x.astype(np.float32,copy=False)),torch.from_numpy(interface['patch'])
+
+
+def native_learning(parent,destination,anchored,steps,seed,control=None,cached=False):
     """Normal-only learning on native observations and known classes without a SERVE teacher."""
     import time
     start = time.perf_counter()
@@ -4995,9 +5023,15 @@ def native_learning(parent,destination,anchored,steps,seed,control=None):
     for i,record in enumerate(p.stu_normal_split()[0].records[:350]):
         raw = p.read_normal_record(record)
         selected = np.sort(np.random.default_rng([SEED,i]).choice(np.flatnonzero(raw['normal']),4096,replace=False))
-        with torch.no_grad():
-            obs = p.adapted_observations(host,raw['xyzi'],raw['slots'])
-            x,patch,_ = native_measurements(obs,selected,context=True)
+        if cached:
+            x,patch = cached_native_measurements(i,raw,selected,record)
+        if not cached or i in (0,179,349):
+            with torch.no_grad():
+                obs = p.adapted_observations(host,raw['xyzi'],raw['slots'])
+                actual,actual_patch,_ = native_measurements(obs,selected,context=True)
+            if cached and not (torch.equal(x,actual.cpu()) and torch.equal(patch,actual_patch.cpu())):
+                raise ValueError(f'Cached native coordinates differ from the live host at {i}')
+            x,patch = actual,actual_patch
         allowed = raw['allowed'][selected]
         if np.any(allowed.sum(1)>1):
             raise ValueError('Expected singleton supervision or a normal point of unknown fine class')
@@ -5011,10 +5045,10 @@ def native_learning(parent,destination,anchored,steps,seed,control=None):
     data_seconds = time.perf_counter()-start
     fits = [(destination,anchored)] if control is None else [(destination,anchored),(control,not anchored)]
     for fit_path,use_anchor in fits:
-        train_native_objective(parent,fit_path,use_anchor,steps,seed,(x,patch,y),(h,hp,hy),data_seconds)
+        train_native_objective(parent,fit_path,use_anchor,steps,seed,(x,patch,y),(h,hp,hy),data_seconds,cached)
 
 
-def train_native_objective(parent,destination,anchored,steps,seed,fit,probe,data_seconds):
+def train_native_objective(parent,destination,anchored,steps,seed,fit,probe,data_seconds,cached):
     import time
     start = time.perf_counter()
     x,patch,y = fit
@@ -5117,7 +5151,7 @@ def train_native_objective(parent,destination,anchored,steps,seed,fit,probe,data
         coordinates=["appearance_radius_iqr","geometry_radius_iqr","joint_radius_iqr","G","local_interaction"],
         fit_class_counts=torch.bincount(y[y>=0],minlength=19).tolist(),
         changes={k:math.sqrt(v) for k,v in changes.items()},occupied_classes=[torch.where(k.sum(0)>0)[0].tolist() for k in membership],
-        shared_data_seconds=data_seconds,preparation_seconds=prep,seconds=time.perf_counter()-start))
+        cached_native_observations=cached,shared_data_seconds=data_seconds,preparation_seconds=prep,seconds=time.perf_counter()-start))
 
 
 
@@ -9416,6 +9450,7 @@ if __name__ == "__main__":
     learn_native.add_argument("parent",type=Path)
     learn_native.add_argument("destination",type=Path)
     learn_native.add_argument("--anchored",action="store_true")
+    learn_native.add_argument("--cached-observations",action="store_true",help="Reuse verified measurements of the same frozen native host")
     learn_native.add_argument("--control",type=Path,help="Fit the opposite anchoring condition on the identical observed tensors")
     learn_native.add_argument("--steps",type=int,default=8192)
     learn_native.add_argument("--seed",type=int,default=206)
@@ -9433,7 +9468,7 @@ if __name__ == "__main__":
         elif args.task == "rule-shortlist":
             shortlist_init(args.parent,args.reference,args.destination)
         elif args.task == "native-learn":
-            native_learning(args.parent,args.destination,args.anchored,args.steps,args.seed,args.control)
+            native_learning(args.parent,args.destination,args.anchored,args.steps,args.seed,args.control,args.cached_observations)
         elif args.task == "native-rules":
             native_fit(args.parent,args.targets,args.destination,args.view,args.steps,args.seed)
         elif args.task == "rule-targets":
