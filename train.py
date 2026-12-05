@@ -4828,6 +4828,8 @@ class NativeRules(RuleTemplates):
         return self.predict_measurements(observations,inputs,evidence=evidence)
 
     def predict_measurements(self,obs,inputs,neighbors=None,*,evidence=None):
+        if obs.features.shape[1]!=self.native_width or obs.logits.shape[1]!=19:
+            raise ValueError('Native features or vocabulary differ from this fitted semantic adapter')
         x,patch,points = inputs
         values = [native_components(self,u,v) for u,v in zip(x.split(8192),patch.split(8192))]
         a,b,g,s = (torch.cat([r[j] for r in values]) for j in range(4))
@@ -5102,6 +5104,68 @@ def shortlist_init(parent,reference,destination):
     torch.save(dict(**config,model=model.state_dict()),destination/'model.pt')
     p.write_json(destination/'fit.json',dict(parent=parent.name,initialization=reference.name,
         core_sha256=p.digest(reference/'core.pt'),seconds=time.perf_counter()-start))
+
+
+@torch.inference_mode()
+def rule_cost(paths,destination):
+    """Independent single-scan deployment, slot alignment and warm costs on normal probe scans."""
+    import subprocess,sys,tempfile,time
+    models = {path.name:load_rules(path/'model.pt') for path in paths}
+    host = interface_host('lite') if any(isinstance(m,NativeRules) for m in models.values()) else None
+    records = p.stu_normal_split()[0].records
+    results = {name:dict(parameters=sum(v.numel() for v in m.parameters()),state_bytes=sum(
+        t.numel()*t.element_size() for t in m.state_dict().values()),scans=[]) for name,m in models.items()}
+    for i in (9,179,349):
+        raw = p.read_normal_record(records[i])
+        sample = p.to_device(p.voxelize(raw['xyzi']),'cuda')
+        obs = p.adapted_observations(host,raw['xyzi'],raw['slots']) if host else None
+        for path in paths:
+            model = models[path.name]
+            native = isinstance(model,NativeRules)
+            data = obs if native else sample
+            pred = model.predict(data)
+            if native and (not torch.equal(pred['logits'],obs.logits) or not np.array_equal(pred['slots'],obs.ids)):
+                raise ValueError('Native semantic or point mapping changed')
+            if 'shortlist' in model._modules and path.name.startswith('r3-init-'):
+                parent = load_reference_model(p.ROOT/'assets/runs'/('r3-matching-'+path.name.split('-')[-1]),
+                                              None,p.ROOT/'model.pt')
+                expected = parent.predict(sample)
+                if not torch.equal(pred['semantic'],expected['semantic']) or not torch.allclose(
+                        pred['score'],expected['score'],rtol=2e-6,atol=1e-7):
+                    raise ValueError('Inherited R3 scoring changed')
+                del parent
+            times = []
+            for _ in range(2):
+                torch.cuda.synchronize()
+                start = time.perf_counter()
+                if native:
+                    observed = p.adapted_observations(host,raw['xyzi'],raw['slots'])
+                    torch.cuda.synchronize()
+                    host_seconds = time.perf_counter()-start
+                    out = model.predict(observed)
+                else:
+                    host_seconds = None
+                    out = model.predict(p.to_device(p.voxelize(raw['xyzi']),'cuda'))
+                torch.cuda.synchronize()
+                seconds = time.perf_counter()-start
+                if not torch.equal(pred['score'],out['score']):
+                    raise ValueError('Repeated deployment score changed')
+                times.append(dict(seconds=seconds,host_seconds=host_seconds))
+            results[path.name]['scans'].append(dict(index=i,observed=len(pred['score']),repeats=times))
+            if i==9:
+                with tempfile.TemporaryDirectory() as temp:
+                    output = Path(temp)/'score.bin'
+                    side = Path(temp)/'native.npz'
+                    subprocess.run([sys.executable,str(p.ROOT/'train.py'),'predict',str(p.data_path(records[i]['scan'])),
+                        str(output),'--rules',str(path/'model.pt'),'--native-output',str(side)],check=True)
+                    with np.load(side) as original:
+                        score = np.zeros(raw['slot_count'],np.float32)
+                        score[raw['slots']] = pred['score'].cpu().numpy()
+                        if (not np.array_equal(score,np.fromfile(output,'<f4')) or not np.array_equal(original['slots'],raw['slots'])
+                            or not np.array_equal(original['logits'],pred['logits'].cpu().numpy())):
+                            raise ValueError('CLI changed scores or native logits')
+                results[path.name]['cli_slots'] = raw['slot_count']
+    p.write_json(destination,results)
 
 
 def load_scoring_model(checkpoint, verification, core_path=None):
@@ -9180,9 +9244,14 @@ if __name__ == "__main__":
     shortlist.add_argument("parent",type=Path)
     shortlist.add_argument("reference",type=Path)
     shortlist.add_argument("destination",type=Path)
+    rule_timing = tasks.add_parser("rule-cost")
+    rule_timing.add_argument("destination",type=Path)
+    rule_timing.add_argument("paths",type=Path,nargs="+")
     args = parser.parse_args()
     with threadpool_limits(limits=p.THREADS):
-        if args.task == "rule-shortlist":
+        if args.task == "rule-cost":
+            rule_cost(args.paths,args.destination)
+        elif args.task == "rule-shortlist":
             shortlist_init(args.parent,args.reference,args.destination)
         elif args.task == "native-learn":
             native_learning(args.parent,args.destination,args.anchored,args.steps,args.seed)
