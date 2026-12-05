@@ -811,7 +811,7 @@ class UnifiedATG(nn.Module):
         logits = routing.scatter_add(1, ids, self.template_prior(tokens[:, 6:]).squeeze(-1))
         return ctx, logits.log_softmax(1)
 
-    def energy(self, native, shape, semantic, physical, *, template_donor=False):
+    def energy(self, native, shape, semantic, physical, *, template_donor=False, evidence=None):
         y = self.observed(native, shape)
         ctx, log_prior = self.context(semantic, physical)
         log_det = y.new_zeros(len(y))
@@ -830,6 +830,19 @@ class UnifiedATG(nn.Module):
         if template_donor:
             log_prior = log_prior.roll(1, dims=1)
         logits = log_prior - component
+        if evidence is not None:
+            # -log p = E_q[residual cost + log scale] + KL(q || prior) - log |J|.
+            # q is the posterior over normal templates for this observed return.
+            with torch.no_grad():
+                log_q = logits.double().log_softmax(1)
+                q = log_q.exp()
+                width = scale.log().double().sum(1)
+                evidence.update(
+                    residual=(q * (component.double() - width)).sum(1),
+                    log_width=q @ width,
+                    assignment=(q * (log_q - log_prior.double())).sum(1),
+                    negative_log_det=-log_det.double(),
+                )
         return -logits.logsumexp(1) - log_det, logits.detach().argmax(1)
 
     def predict(self, observations):
