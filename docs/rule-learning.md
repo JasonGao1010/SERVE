@@ -79,3 +79,19 @@ The local results directory is `assets/runs/rules`. Reproduce the initialization
 On the independent interface the alternate-view estimate improved AP by 0.886 points over using the native view twice (paired 95% sequence interval +0.32 to +1.84). Inheriting R3 verification added 2.395 points over the moment model (+0.96 to +5.34). Exchanging real local returns and physical moments within native class and range reduced AP by 1.002 points (+0.34 to +1.42 for genuine minus donor). The genuine model recovered only two more strict-budget points. The strict-recall interval for that contrast spans zero. Its AP was 2.322 points below the full R3 control (−4.24 to −1.05). Against additive it exchanged 288 recovered and 378 lost unknown returns, gaining 13 scan-instances and losing five. Its normal-only sampled 99th-percentile threshold gave 108,771 development false alarms and 6,807 hits. The full R3 control gave 98,378 and 6,974.
 
 In the same independent prediction, restoring A alone reproduced the metrics of the two-view transition. Restoring G alone gained 2.177 AP points (+1.08 to +4.40); substituting the old local interaction reduced AP. These single-term interventions keep all other measured terms fixed. They localize a major loss to marginal physical support, while the learned local term still contributes. The inherited-G result uses full historical physical information and is a diagnostic. The first joint template identity survived in 69.04% of normal and 83.67% of unknown returns; respectively 76.79% and 80.30% of the four retrieved identities survived. Native person accounted for 686 of 1,889 strict false alarms versus 707 for additive and 653 for R3. Undercoverage remains relevant, but extra person alarms alone cannot account for the recovery deficit versus additive. The comparison took 1,295.53 seconds, including 178.50 seconds of calibration, 1,010.97 seconds of development inference and 104.24 seconds of metrics.
+
+### Reproduce the independent initialization
+
+From the project root, set `STU_ROOT` to the retained dataset and choose a fresh output directory. These commands reuse the original adapted host and the retained normal-only input populations. The first fit reads the existing full-additive state.
+
+```bash
+r=assets/runs/rule-reproduction
+python train.py rule-fit "$r/semantic" semantic --steps 8192 --seed 206
+python train.py geometry-transfer "$r/semantic" "$r/geometry" metric --steps 16384 --seed 206
+python train.py rule-targets "$r/normal-targets.npz"
+python train.py native-rules "$r/geometry" "$r/normal-targets.npz" "$r/moment" moment --steps 16384 --seed 206
+python train.py rule-shortlist "$r/moment" assets/runs/r3-matching-206 "$r/native-r3"
+python train.py geometry-compare "$r/evaluation" "$r/native-r3" --physical-donor
+```
+
+For a full-information R3 initialization, use `additive` in place of the trained parent directory in `rule-shortlist` and supply the retained 206 or 207 reference directory. The score uses the installed verifier directly.

@@ -5155,7 +5155,7 @@ def train_native_objective(parent,destination,anchored,steps,seed,fit,probe,data
             root = name.split('.')[0]
             changes[root] = changes.get(root,0.)+float((value.detach().cpu()-initial[name]).double().square().sum())
 
-    p.write_json(destination/'fit.json',dict(parent=parent.name,seed=seed,steps=steps,batch=512,
+    p.write_json(destination/'fit.json',dict(parent=parent.name,parent_checkpoint=p.digest(parent/'model.pt'),seed=seed,steps=steps,batch=512,
         normal_fit=len(x),normal_probe=len(h),anchor_normal_support=anchored,normal_learning=history,
         coordinates=["appearance_radius_iqr","geometry_radius_iqr","joint_radius_iqr","G","local_interaction"],
         fit_class_counts=torch.bincount(y[y>=0],minlength=19).tolist(),
