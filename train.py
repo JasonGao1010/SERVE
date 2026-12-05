@@ -581,70 +581,119 @@ def load_model(path=ACCEPTED):
 
 
 def native_learning(parent, destination, steps, seed):
-    """Predict the local compatibility of a held-out center from surrounding returns."""
+    """Distill a repeat observation of the same normal surface into a single-scan model."""
+    import resource
     import time
 
     if destination.exists() or steps < 1:
         raise ValueError("Training needs a fresh destination and positive update count")
     start = time.perf_counter()
     model = load_model(parent)
+    teacher = load_model(parent).requires_grad_(False)
     host = p.FrozenHost()
-    fit_records, probe_records, _ = p.normal_populations()
+    fit, probe, _ = p.normal_populations()
 
     @torch.no_grad()
-    def collect(records):
-        features, scores, targets = [], [], []
+    def observations(record):
+        raw = p.read_normal_record(record)
+        obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
+        inputs = native_measurements(obs, np.arange(len(obs.ids)))
+        return raw, obs, inputs
+
+    @torch.no_grad()
+    def prepare_pair(records):
+        # Pool only the two frames in this split. Frozen native observations
+        # are reused for teacher and learner without caching learned features.
+        samples = []
         for i, record in records:
-            raw = p.read_normal_record(record)
-            selected = np.sort(np.random.default_rng([SEED, i]).choice(
+            raw, obs, inputs = observations(record)
+            rows = np.sort(np.random.default_rng([SEED, i]).choice(
                 np.flatnonzero(raw["normal"]), 4096, replace=False))
-            obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
-            inputs = native_measurements(obs, np.arange(len(obs.ids)))
-            parts = {}
-            model.predict_measurements(obs, inputs, evidence=parts)
-            rows = torch.as_tensor(selected, device=obs.logits.device)
-            near = parts["neighbors"][rows]
-            local = parts["local_score"]
-            features.append(model.edge_features(inputs[2], obs.logits.softmax(1), rows, near))
-            scores.append(local[near])
-            targets.append(local[rows])
-            if (len(features) % 50) == 0:
-                print(f"Normal observations {len(features)}/{len(records)}", flush=True)
-        return tuple(torch.cat(v) for v in (features, scores, targets))
+            prior = teacher.predict_measurements(obs, inputs)["score"][rows].cpu().numpy()
+            pose = raw["pose"]
+            world = obs.xyz[rows] @ pose[:3, :3].T + pose[:3, 3]
+            samples.append((obs, inputs, rows, prior, world, raw["allowed"][rows]))
+        result = []
+        for j, (obs, inputs, rows, prior, world, allowed) in enumerate(samples):
+            donor = samples[1-j]
+            distance, idx = cKDTree(donor[4]).query(world)
+            donor_allowed = donor[5][idx]
+            mapped = allowed.any(1) & donor_allowed.any(1)
+            matched = (distance <= 0.15) & (~mapped | (allowed & donor_allowed).any(1))
+            target = prior.copy()
+            target[matched] = (prior[matched] + donor[3][idx[matched]]) * 0.5
+            result.append((obs, inputs, rows, prior, target, matched))
+        return result
 
-    features, scores, target = collect(fit_records)
-    probe = collect(probe_records)
-    del host
-    prep = time.perf_counter() - start
+    # For an odd population, its last frame uses the preceding frame as donor.
+    # Each central scan appears once per pass and each probe scan once overall.
+    def pairs(records):
+        return [(records[j:j+2], 2) if j+1 < len(records) else (records[j-1:j+1][::-1], 1)
+                for j in range(0, len(records), 2)]
 
-    @torch.no_grad()
-    def diagnose():
-        total = 0.
-        for x, v, t in zip(*(col.split(8192) for col in probe)):
-            total += float((model.spatial_prediction(x, v) - t).abs().sum())
-        return total / len(probe[0])
-
+    fit_pairs = pairs(fit)
     p.seed_all(seed)
-    optimizer = torch.optim.AdamW(model.edge_attention.parameters(), lr=0.0003)
-    rng = torch.Generator(device="cuda").manual_seed(seed)
-    history = [diagnose()]
-    for step in range(steps):
-        rows = torch.randint(len(target), (512,), device="cuda", generator=rng)
-        optimizer.zero_grad(set_to_none=True)
-        estimate = model.spatial_prediction(features[rows], scores[rows])
-        loss = (estimate - target[rows]).abs().mean()
-        loss.backward()
-        optimizer.step()
-        if step + 1 in (steps // 2, steps):
-            history.append(diagnose())
+    order_rng = np.random.default_rng(seed)
+    before = {name: param.detach().cpu().clone() for name, param in model.named_parameters()}
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-6)
+    elapsed = 0.
+    gradients = {}
+    history = []
+    draws = 0
+    step = 0
+    prep = time.perf_counter() - start
+    while step < steps and elapsed < 300:
+        for j in order_rng.permutation(len(fit_pairs)):
+            records, count = fit_pairs[j]
+            t = time.perf_counter()
+            batch = prepare_pair(records)
+            prep += time.perf_counter() - t
+            for obs, inputs, rows, prior, target, matched in batch[:count]:
+                step += 1
+                torch.cuda.synchronize()
+                begin = time.perf_counter()
+                optimizer.zero_grad(set_to_none=True)
+                pred = model.predict_measurements(obs, inputs)["score"][rows]
+                goal = torch.as_tensor(target, device=pred.device)
+                loss = F.smooth_l1_loss(pred, goal, beta=0.25)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+                if step == 1:
+                    gradients = {n: float(v.grad.detach().norm()) for n, v in model.named_parameters() if v.grad is not None}
+                optimizer.step()
+                torch.cuda.synchronize()
+                elapsed += time.perf_counter() - begin
+                draws += int(matched.sum())
+                if step == 1 or step % 25 == 0 or step == steps or elapsed >= 300:
+                    history.append([step, float(loss.detach()), elapsed])
+                    print(f"Repeat-surface updates {step}, optimizer {elapsed:.1f}s", flush=True)
+                if elapsed >= 300 or step >= steps:
+                    break
 
-    destination.mkdir(parents=True)
-    torch.save(dict(native_width=model.native_width, model=model.state_dict()), destination / "model.pt")
+            if elapsed >= 300 or step >= steps:
+                break
+    with torch.no_grad():
+        errors = np.zeros(6, dtype=np.float64)
+        for records, count in pairs(probe):
+            for obs, inputs, rows, prior, target, matched in prepare_pair(records)[:count]:
+                pred = model.predict_measurements(obs, inputs)["score"][rows].cpu().numpy()
+                errors += [np.abs(pred[matched]-target[matched]).sum(), np.abs(prior[matched]-target[matched]).sum(),
+                           matched.sum(), np.abs(pred-target).sum(), np.abs(prior-target).sum(), len(rows)]
+        changes = {n: float((v.detach().cpu()-before[n]).norm()) for n, v in model.named_parameters()}
+    destination.mkdir()
+    norm = errors[[0,1,3,4]] / errors[[2,2,5,5]]
     p.write_json(destination / "fit.json", dict(
-        parent_checkpoint=p.digest(parent), seed=seed, steps=steps, batch=512,
-        normal_fit=len(target), normal_probe=len(probe[2]), probe_local_mae=history,
-        shared_data_seconds=prep, seconds=time.perf_counter()-start-prep,
-        peak_cuda_bytes=torch.cuda.max_memory_allocated()))
+        parent_checkpoint=p.digest(parent), seed=seed, steps=step, batch=4096,
+        fit_draws=step*4096, reference_probe=len(probe)*4096,
+        matched_draws=draws, matched_probe=int(errors[2]),
+        probe_matched_mae=float(norm[0]), probe_parent_matched_mae=float(norm[1]),
+        probe_all_mae=float(norm[2]), probe_parent_all_mae=float(norm[3]),
+        gradients=gradients, changes=changes, curve=history, prep_seconds=prep,
+        optimizer_seconds=elapsed, wall_seconds=time.perf_counter()-start,
+        peak_cuda_bytes=torch.cuda.max_memory_allocated(), peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
+    if not np.isfinite(norm).all() or not all(np.isfinite(list(changes.values()))):
+        raise ValueError("Invalid repeat-surface learning")
+    torch.save(dict(native_width=model.native_width, model=model.state_dict()), destination / "model.pt")
 
 
 @torch.inference_mode()
