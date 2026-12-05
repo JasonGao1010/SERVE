@@ -4378,23 +4378,54 @@ def rule_compare(destination,paths):
     import time
     start = time.perf_counter()
     runs = p.ROOT/'assets/runs'
+    if destination.exists():
+        raise FileExistsError(destination)
     models = {path.name:load_rules(path/'model.pt') for path in paths}
+    parents = {f'r3-{seed}':restore_reference(runs/f'r3-matching-{seed}')[0].eval() for seed in (206,207)}
+    scales = evidence_scales()
+    primary = paths[0].name
+    donors = [primary+'-donor'] if models[primary].template_context.use_physical else []
+    names = [*models,*parents,*donors]
+    live = []
     def contributions(role,i,raw,sh):
         with checked_reference(runs/'r2-observations',role,i,sh) as rich:
             inputs = torch.from_numpy(rule_observations(rich)).cuda()
             ids = torch.from_numpy(rich['ids'].astype(np.int64)).cuda()
+            classes = torch.from_numpy(rich['semantic']).long()
+            reference = torch.from_numpy(reference_inputs(rich)).cuda()
         out = {}
-        for name,model in models.items():
+        z = torch.from_numpy(integration_observations(sh,scales)[:,:4].astype(np.float32)).cuda()
+        for name,parent in parents.items():
+            out[name] = torch.cat([parent(b,j,e) for b,j,e in zip(reference.split(4096),ids.split(4096),
+                                                                  z.split(4096))]).double().cpu().numpy()
+        for name in [*models,*donors]:
+            model = models[primary if name in donors else name]
+            measurement = inputs
+            if name in donors:
+                measurement = inputs.clone()
+                perm = paired_context_permutation(torch.zeros_like(classes),classes,
+                    ConditionalReferences.range_band(inputs[:,48]).cpu())
+                measurement[:,40:48] = inputs[perm,40:48]
             chunks = []
-            for x,j in zip(inputs.split(8192),ids.split(8192)):
+            for x,j in zip(measurement.split(8192),ids.split(8192)):
                 err,surprise,_ = rule_batch(model,x,j)
                 chunks.append((normal_excess(err,model.neighbor_quantiles).double()
                                +normal_excess(surprise,model.conditional.quantiles)).cpu().numpy())
             out[name] = sh['D']+np.concatenate(chunks)
+            if role=='dev' and i in (0,96,191) and name in models:
+                with np.load(runs/'anchor-192'/'support'/f'{i:04}.npz') as sp:
+                    expected = (sh['A']+sh['G']+spatial_median(out[name],sp['support'])).astype(np.float32)
+                begin = time.perf_counter()
+                pred = model.predict(p.to_device(p.voxelize(raw['xyzi']),'cuda'))
+                score = pred['score'].cpu().numpy()
+                delta = float(np.max(np.abs(score-expected)))
+                if not np.allclose(score,expected,rtol=2e-6,atol=1e-7) or not np.array_equal(pred['semantic'].cpu(),classes):
+                    raise ValueError(f'Live {name} differs from cached inputs on {i}: {delta}')
+                live.append(dict(name=name,index=i,max_error=delta,seconds=time.perf_counter()-begin))
         return out
     confirm_ec(runs/'anchor-192',runs/'normal-192',destination,contributions=contributions,
-        meta=dict(mode='interface',primary=paths[0].name,fits=list(models),operating_comparators=list(models),
-                  strict_comparators=list(models)),start=start,component='local',names=list(models))
+        meta=dict(mode='interface',primary=primary,fits=list(models),operating_comparators=names,
+                  file_parity=live,strict_comparators=names),start=start,component='local',names=names)
 
 
 def load_scoring_model(checkpoint, verification, core_path=None):
