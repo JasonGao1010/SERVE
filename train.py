@@ -4004,7 +4004,153 @@ class AdditiveModel(Model):
         return SERVE.joint_excess(self,values,sample,encoded)+(error.double()+normal_excess(support,self.conditional.quantiles))
 
 
+class OrderedNeighborhood(nn.Module):
+    """Interpolate the inherited order statistic toward the valid-neighbor mean."""
+    def __init__(self):
+        super().__init__()
+        self.mean_shift = nn.Parameter(torch.zeros((), dtype=torch.float64))
+
+    def forward(self, value, neighbors, valid, maximum=False):
+        near = torch.as_tensor(neighbors, device=value.device)
+        mask = torch.as_tensor(valid, device=value.device)
+        values = torch.cat((value[:, None], value[near].masked_fill(~mask, torch.inf)), 1)
+        ordered = values.sort(dim=1, stable=True).values
+        count = mask.sum(1, keepdim=True) + 1
+        if maximum:
+            center = ordered.gather(1, count - 1)
+        else:
+            center = .5 * (ordered.gather(1, (count-1)//2) + ordered.gather(1, count//2))
+        mean = (value[:, None] + value[near].masked_fill(~mask, 0).sum(1, keepdim=True)) / count
+        return (center + self.mean_shift * (mean-center)).flatten()
+
+
+class RuleTemplates(Model):
+    """Three independent absolute metrics and contextual support in one pointwise graph."""
+    def __init__(self):
+        super().__init__()
+        self.requires_grad_(False)
+        for name in ('geometry','orbit_adapter','shared_scene','conditional','fine_predictor'):
+            getattr(self,name).requires_grad_(True)
+        for module, names in ((self.appearance_memory, ('metric','bank')),
+                              (self.geometry_memory, ('metric','bank')),
+                              (self.joint_memory, ('transform','bank')),
+                              (self, ('neighbor_weight','neighbor_bias','fine_local_weight'))):
+            for name in names:
+                setattr(module, name, nn.Parameter(getattr(module, name)))
+        self.appearance_adapter = nn.Linear(48,48,bias=False)
+        nn.init.zeros_(self.appearance_adapter.weight)
+        self.neighborhood = nn.ModuleList(OrderedNeighborhood() for _ in range(3))
+        self.support_gain = nn.Parameter(torch.ones(6,dtype=torch.float64))
+        self.support_offset = nn.Parameter(torch.zeros(6,dtype=torch.float64))
+
+    @staticmethod
+    def marginal(query, memory, alternate=None):
+        # Bank ordering breaks exact ties. Only selected distances carry gradients.
+        query = F.normalize(query.double().cpu(),dim=1)
+        metric = memory.metric.cpu()
+        if alternate is not None:
+            other = F.normalize(alternate.double().cpu(),dim=1)
+            displacement = ((query-other)*.5) @ metric
+            query = (query+other)*.5
+        query = query @ metric
+        bank = memory.bank.cpu()
+        x, b = query.detach().numpy(), bank.detach().numpy()
+        count = 1 if memory.retrieval=='nearest' else 4
+        def select(start):
+            distances = cdist(x[start:start+512],b)
+            ids = []
+            rows = np.arange(len(distances))
+            for _ in range(count):
+                idx = distances.argmin(1)
+                ids.append(idx)
+                distances[rows,idx] = np.inf
+            return np.stack(ids,axis=1)
+        with ThreadPoolExecutor(max_workers=memory.search_threads) as pool:
+            ids = torch.from_numpy(np.concatenate(list(pool.map(select,range(0,len(x),512)))))
+        delta = query-bank[ids[:,-1]]
+        if alternate is not None:
+            delta = torch.cat((delta,displacement),1)
+        return torch.linalg.vector_norm(delta,dim=1),ids
+
+    def encode(self,sample,positions=None):
+        encoded = super().encode(sample,positions)
+        for key in ('appearance','alternate_appearance'):
+            encoded[key] = encoded[key]+self.appearance_adapter(encoded[key])
+        return encoded
+
+    def predict(self,sample,*,evidence=None):
+        enc = self.encode(sample)
+        xyz = sample['xyzi'][:,:3].detach().cpu().numpy()
+        energy = enc['semantic']
+        device = energy.device
+        parts, refs = [], []
+        for a,g,alt in zip(*(enc[k].split(8192) for k in ('appearance','geometry','alternate_appearance'))):
+            radius, _ = self.marginal(a,self.appearance_memory,alt)
+            geo, _ = self.marginal(g,self.geometry_memory)
+            joint, ids = self.joint_memory(self.joint_features(a,g),references=True)
+            parts.append(torch.stack((radius.to(device)*self.view_affine[0]+self.view_affine[1],
+                                      geo.to(device),joint),1))
+            refs.append(ids)
+        radius, geo, joint = torch.cat(parts).T
+        ids = torch.cat(refs)
+        values = torch.stack((self.semantic_ambiguity(energy),radius,geo,joint),1)
+        q = self.score_quantiles
+        raw = ((values[:,:2]-q[:2,1])/(q[:2,2]-q[:2,0])).sum(1)
+        distance = np.linalg.norm(xyz.astype(np.float64),axis=1)
+        near, dist = other_neighbors(xyz,32)
+        near, dist = near[:,:8], dist[:,:8]
+        scale = np.interp(distance,self.range_centers.cpu().numpy(),self.range_scales.cpu().numpy())
+        smooth = self.neighborhood[0](raw/torch.as_tensor(scale,device=device),near,dist<=1.)
+        composed = self.neighborhood[1](smooth,near,dist<=.25,maximum=True)
+        low, mid, high = torch.quantile(composed,composed.new_tensor([.25,.5,.75]))
+        if high-low <= 1e-12:
+            raise ValueError('Degenerate scan scale')
+        appearance = (composed-mid)/(high-low)
+        geom = self.geometry_scores(geo,sample,enc)
+        design = neighbor_design(sample,enc,np.arange(len(xyz)))
+        context = torch.as_tensor(design,device=device,dtype=energy.dtype)
+        target = torch.cat([F.normalize(enc[k],dim=1) for k in ('appearance','geometry')],1)
+        error = self.neighbor_residual(context,target)
+        ranges = torch.linalg.vector_norm(sample['xyzi'][:,:3],dim=1)
+        modes = self.fine_support.local_id(enc['shallow'],enc['alternate_shallow'])
+        scenes, shapes = [], []
+        for c,r,j,k in zip(context.split(8192),ranges.split(8192),ids.split(8192),modes.split(8192)):
+            scene,weights = self.conditional.surprise(c,r,j,weights=True)
+            scenes.append(scene)
+            shapes.append(self.fine_support.pairing_surprise(k,j,weights,self.conditional.range_band(r)))
+        terms = (appearance,geom,normal_excess(joint,q[3]),normal_excess(error,self.neighbor_quantiles),
+                 normal_excess(torch.cat(scenes),self.conditional.quantiles),
+                 normal_excess(torch.cat(shapes),self.fine_support.quantiles))
+        a,g,d,e,c,l = (x.double()*gain+offset for x,gain,offset in zip(terms,self.support_gain,self.support_offset))
+        semantic = energy.argmin(1)
+        classes = semantic.cpu().numpy()
+        local = self.neighborhood[2](d+(e+c+l),near,(dist<=1.) & (classes[near]==classes[:,None]))
+        if evidence is not None:
+            evidence.update(zip(('A','G','D','E','C','L'),terms))
+            evidence.update(reference_ids=ids,appearance_radius=radius,geometry_distance=geo,joint_distance=joint)
+        return dict(score=(a+g+local).float(),semantic=semantic,logits=-energy)
+
+
+def load_rules(path=None):
+    p.seed_all(p.SEED)
+    torch.set_num_threads(p.THREADS)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    model = RuleTemplates().cuda().eval()
+    state = torch.load(p.ROOT/'model.pt',map_location='cpu',weights_only=True)
+    expected = {'appearance_adapter.weight','support_gain','support_offset',
+                *(f'neighborhood.{i}.mean_shift' for i in range(3))}
+    missing, extra = model.load_state_dict(state,strict=False)
+    if set(missing)!=expected or extra:
+        raise ValueError('Additive parent differs from expected architecture')
+    if path:
+        model.load_state_dict(torch.load(path,map_location='cpu',weights_only=True),strict=True)
+    return model
+
+
 def load_scoring_model(checkpoint, verification, core_path=None):
+    if verification == 'rules':
+        return load_rules()
     if core_path is not None:
         p.seed_all(p.SEED)
         torch.set_num_threads(p.THREADS)
@@ -7884,9 +8030,10 @@ if __name__ == "__main__":
     score.add_argument("--checkpoint", type=Path, default=p.ROOT / "model.pt")
     readout=score.add_mutually_exclusive_group()
     readout.add_argument("--reference-core",type=Path,help="Use the fitted R2 verifier directory")
+    readout.add_argument("--rules",type=Path,help="Use a trained rule-inclusive checkpoint")
     score.add_argument("--reference-scales",type=Path,help="Normal C scale map from the matched R2 evaluation")
     readout.add_argument("--core",type=Path,help="Use a normal-trained R1 core")
-    readout.add_argument("--verification",choices=("original","additive","ec"),default="original")
+    readout.add_argument("--verification",choices=("original","additive","ec","rules"),default="original")
     tasks.add_parser("refit", help="Reproduce the final fitting stages").add_argument("checkpoint", type=Path)
     validate = tasks.add_parser("validate", help="Evaluate the retained checkpoint on a fixed population")
     validate.add_argument("directory", type=Path)
@@ -8127,7 +8274,9 @@ if __name__ == "__main__":
                 with args.output.open("xb") as handle:
                     scores.tofile(handle)
                 raise SystemExit(0)
-            if args.reference_core:
+            if args.rules:
+                model=load_rules(args.rules)
+            elif args.reference_core:
                 model=load_reference_model(args.reference_core,args.reference_scales,args.checkpoint)
             else:
                 model=load_scoring_model(args.checkpoint,args.verification,args.core)
