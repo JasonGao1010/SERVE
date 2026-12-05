@@ -362,6 +362,10 @@ class NativeR3(nn.Module):
         self.register_buffer("input_mean", torch.zeros(48 + classes + 8))
         self.register_buffer("input_scale", torch.ones(48 + classes + 8))
         self.appearance_memory = NormalMemory(48, retrieval="k4")
+        self.cross_appearance = nn.Embedding(512, 64)
+        self.cross_geometry = nn.Embedding(512, 48)
+        nn.init.zeros_(self.cross_appearance.weight)
+        nn.init.zeros_(self.cross_geometry.weight)
         self.geometry_memory = NormalMemory(64, retrieval="nearest")
         self.joint_memory = JointMemory()
         self.shared_scene = SharedScene()
@@ -480,15 +484,15 @@ class NativeR3(nn.Module):
 
     def retrieve(self, enc):
         device = enc["semantic"].device
-        parts, refs = [], []
+        parts, refs, appearance_ids, geometry_ids = [], [], [], []
         start = 0
         for a, g, alt in zip(
             *(enc[k].split(8192) for k in ("appearance", "geometry", "alternate_appearance"))
         ):
-            radius, _ = self.marginal(a, self.appearance_memory, alt)
+            radius, a_ids = self.marginal(a, self.appearance_memory, alt)
             radius = (radius.square() + enc["view_variance"][start : start + len(a)].double().cpu()).sqrt()
             start += len(a)
-            geo, _ = self.marginal(g, self.geometry_memory)
+            geo, g_ids = self.marginal(g, self.geometry_memory)
             joint, ids = self.joint_memory(self.joint_features(a, g))
             parts.append(
                 torch.stack(
@@ -496,24 +500,29 @@ class NativeR3(nn.Module):
                 )
             )
             refs.append(ids)
+            appearance_ids.append(a_ids.to(device))
+            geometry_ids.append(g_ids[:, 0].to(device))
         radius, geo, joint = torch.cat(parts).T
-        return radius, geo, joint, torch.cat(refs)
+        return radius, geo, joint, torch.cat(refs), torch.cat(appearance_ids), torch.cat(geometry_ids)
 
     def joint_features(self, appearance, geometry):
         a, g = self.shared_scene(appearance, geometry)
         return torch.cat((F.normalize(appearance, dim=1), F.normalize(geometry, dim=1), a - g), dim=1)
 
-    def neighbor_residual(self, design, target):
+    def neighbor_residual(self, design, target, a_ids, g_ids):
         inputs = torch.as_tensor(design, device=target.device, dtype=torch.float32)
         expected = inputs @ self.neighbor_weight + self.neighbor_bias
-        return (target - expected).square().sum(1)
+        # Each half sees the opposite modality's reference and the surrounding
+        # context. Its own target never selects its own correction.
+        correction = torch.cat((self.cross_geometry(g_ids), self.cross_appearance(a_ids).mean(1)), 1)
+        return (target - expected - correction).square().sum(1)
 
     def score_encoded(self, sample, enc, *, evidence=None):
         """Pool marginal appearance, geometry support and four-template compatibility per return."""
         xyz = sample["xyzi"][:, :3].detach().cpu().numpy()
         energy = enc["semantic"]
         device = energy.device
-        radius, geo, joint, ids = self.retrieve(enc)
+        radius, geo, joint, ids, a_ids, g_ids = self.retrieve(enc)
         values = torch.stack((p.semantic_ambiguity(energy), radius, geo, joint), 1)
         q = self.score_quantiles
         raw = (((values[:, :2] - q[:2, 1]) / (q[:2, 2] - q[:2, 0])) * self.appearance_log_weight.exp()).sum(1)
@@ -534,7 +543,7 @@ class NativeR3(nn.Module):
         target = torch.cat([F.normalize(enc[k], dim=1) for k in ("appearance", "geometry")], 1)
         ranges = torch.linalg.vector_norm(sample["xyzi"][:, :3], dim=1)
         local_score = shortlist_local(
-            self, enc, context, ranges, ids, joint, self.neighbor_residual(context, target), enc["physical"]
+            self, enc, context, ranges, ids, joint, self.neighbor_residual(context, target, a_ids, g_ids), enc["physical"]
         )
         a = appearance * self.support_gain[0] + self.support_offset[0]
         g = geom * self.support_gain[1] + self.support_offset[1]
@@ -576,13 +585,16 @@ def load_model(path=ACCEPTED):
     if "edge_attention.0.weight" not in weights and p.digest(path) == "3275fe114dbc0a026f08abc93432f5635da2e9bca73f6a2323413deb3fd4ead0":
         weights.pop("neighborhood.2.mean_shift")
         weights.update({k: v for k, v in model.state_dict().items() if k.startswith("edge_attention.")})
+    if "cross_appearance.weight" not in weights:
+        weights.update({k: v for k, v in model.state_dict().items() if k.startswith("cross_")})
     model.load_state_dict(weights)
     return model
 
 
 def native_learning(parent, destination, steps, seed):
-    """Predict the local compatibility of a held-out center from surrounding returns."""
+    """Learn cross-modal normal template values while retaining independent marginal support."""
     import time
+    import resource
 
     if destination.exists() or steps < 1:
         raise ValueError("Training needs a fresh destination and positive update count")
@@ -593,58 +605,71 @@ def native_learning(parent, destination, steps, seed):
 
     @torch.no_grad()
     def collect(records):
-        features, scores, targets = [], [], []
+        cols = [[], [], []]
         for i, record in records:
             raw = p.read_normal_record(record)
-            selected = np.sort(np.random.default_rng([SEED, i]).choice(
+            rows = np.sort(np.random.default_rng([SEED, i]).choice(
                 np.flatnonzero(raw["normal"]), 4096, replace=False))
             obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
-            inputs = native_measurements(obs, np.arange(len(obs.ids)))
-            parts = {}
-            model.predict_measurements(obs, inputs, evidence=parts)
-            rows = torch.as_tensor(selected, device=obs.logits.device)
-            near = parts["neighbors"][rows]
-            local = parts["local_score"]
-            features.append(model.edge_features(inputs[2], obs.logits.softmax(1), rows, near))
-            scores.append(local[near])
-            targets.append(local[rows])
-            if (len(features) % 50) == 0:
-                print(f"Normal observations {len(features)}/{len(records)}", flush=True)
-        return tuple(torch.cat(v) for v in (features, scores, targets))
+            x, patch, points = native_measurements(obs, rows)
+            a, alt, g, _, _ = native_components(model, x, patch)
+            _, a_ids = model.marginal(a, model.appearance_memory, alt)
+            _, g_ids = model.marginal(g, model.geometry_memory)
+            design = neighbor_design(dict(xyzi=points), dict(semantic_full=-obs.logits), rows)
+            ctx = torch.as_tensor(design, device=a.device, dtype=a.dtype)
+            target = torch.cat((F.normalize(a, dim=1), F.normalize(g, dim=1)), 1)
+            residual = target - (ctx @ model.neighbor_weight + model.neighbor_bias)
+            for col, value in zip(cols, (residual, a_ids.cuda(), g_ids[:, 0].cuda())):
+                col.append(value)
+            if len(cols[0]) % 50 == 0:
+                print(f"Normal scans {len(cols[0])}/{len(records)}", flush=True)
+        return tuple(torch.cat(v) for v in cols)
 
-    features, scores, target = collect(fit_records)
+    fit = collect(fit_records)
     probe = collect(probe_records)
     del host
-    prep = time.perf_counter() - start
+    def error(target, ai, gi):
+        return (target - torch.cat((model.cross_geometry(gi), model.cross_appearance(ai).mean(1)), 1)).square().sum(1)
 
     @torch.no_grad()
-    def diagnose():
-        total = 0.
-        for x, v, t in zip(*(col.split(8192) for col in probe)):
-            total += float((model.spatial_prediction(x, v) - t).abs().sum())
-        return total / len(probe[0])
+    def probe_loss(donor=False):
+        t, ai, gi = probe
+        if donor:
+            ai = ai.reshape(-1, 4096, 4).roll(2048, 1).reshape_as(ai)
+            gi = gi.reshape(-1, 4096).roll(2048, 1).reshape_as(gi)
+        return float(torch.cat([error(*batch) for batch in zip(t.split(8192), ai.split(8192), gi.split(8192))]).mean())
 
     p.seed_all(seed)
-    optimizer = torch.optim.AdamW(model.edge_attention.parameters(), lr=0.0003)
     rng = torch.Generator(device="cuda").manual_seed(seed)
-    history = [diagnose()]
-    for step in range(steps):
-        rows = torch.randint(len(target), (512,), device="cuda", generator=rng)
+    optimizer = torch.optim.AdamW([model.cross_geometry.weight, model.cross_appearance.weight], lr=0.001)
+    initial = probe_loss()
+    prep = time.perf_counter() - start
+    begin = time.perf_counter()
+    curve = []
+    for step in range(1, steps + 1):
+        rows = torch.randint(len(fit[0]), (1024,), generator=rng, device="cuda")
         optimizer.zero_grad(set_to_none=True)
-        estimate = model.spatial_prediction(features[rows], scores[rows])
-        loss = (estimate - target[rows]).abs().mean()
+        loss = error(*(v[rows] for v in fit)).mean()
         loss.backward()
         optimizer.step()
-        if step + 1 in (steps // 2, steps):
-            history.append(diagnose())
-
-    destination.mkdir(parents=True)
+        if step == steps or step % 250 == 0:
+            curve.append([step, float(loss.detach())])
+            if time.perf_counter() - begin >= 300:
+                break
+    torch.cuda.synchronize()
+    elapsed = time.perf_counter() - begin
+    trained, donor = probe_loss(), probe_loss(True)
+    destination.mkdir()
+    updates = [float(v.weight.detach().norm()) for v in (model.cross_appearance, model.cross_geometry)]
+    p.write_json(destination / "fit.json", dict(seed=seed, steps=step, batch=1024,
+        normal_fit=len(fit[0]), normal_probe=len(probe[0]), parent_checkpoint=p.digest(parent),
+        probe_initial=initial, probe_trained=trained, probe_donor=donor, template_updates=updates,
+        used_templates=[int(v.unique().numel()) for v in fit[1:]], curve=curve,
+        prep_seconds=prep, optimizer_seconds=elapsed, wall_seconds=time.perf_counter()-start,
+        peak_cuda_bytes=torch.cuda.max_memory_allocated(), peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
+    if not (trained < min(initial, donor) and all(np.isfinite(updates)) and min(updates) > 0):
+        raise ValueError("Cross-modal template normal-probe criterion failed")
     torch.save(dict(native_width=model.native_width, model=model.state_dict()), destination / "model.pt")
-    p.write_json(destination / "fit.json", dict(
-        parent_checkpoint=p.digest(parent), seed=seed, steps=steps, batch=512,
-        normal_fit=len(target), normal_probe=len(probe[2]), probe_local_mae=history,
-        shared_data_seconds=prep, seconds=time.perf_counter()-start-prep,
-        peak_cuda_bytes=torch.cuda.max_memory_allocated()))
 
 
 @torch.inference_mode()
