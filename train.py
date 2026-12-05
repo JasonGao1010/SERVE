@@ -4621,17 +4621,30 @@ def rule_targets(destination):
     model = load_reference_model(reference,None,p.ROOT/'model.pt')
     checkpoint = p.digest(p.ROOT/'model.pt')
     records = p.stu_normal_split()[0].records[:350]
-    targets, slots = [],[]
+    targets, slots, alternate = [],[],[]
     for i,record in enumerate(records):
         raw = p.read_normal_record(record)
         with np.load(runs/'normal-192'/f'fit-{i:04}.npz') as sh:
             rows = assignment_rows('fit',i,record,raw,sh,checkpoint,p.producer_source())
             slots.append(sh['slots'])
         sample = p.to_device(p.voxelize(raw['xyzi']),'cuda')
-        targets.append(model.predict(sample)['score'][rows].cpu().numpy())
+        views = []
+        handle = model.appearance.embedding.register_forward_hook(
+            lambda module,args,out: views.append(out[rows].cpu().numpy()))
+        try:
+            targets.append(model.predict(sample)['score'][rows].cpu().numpy())
+        finally:
+            handle.remove()
+        if len(views)!=2:
+            raise ValueError('Expected the two deployed host embeddings')
+        with checked_reference(runs/'r2-observations','fit',i,dict(checkpoint=np.asarray(checkpoint),
+                scan_sha256=np.asarray(record['scan_sha256']),slots=slots[-1])) as rich:
+            if not np.allclose(unit_numpy(views[0]),rich['center'][:,:48],rtol=2e-6,atol=1e-7):
+                raise ValueError('First native view differs from the retained representation')
+        alternate.append(views[1])
         if i%50==0:
             print('Normal R3 targets',i,round(time.perf_counter()-start),flush=True)
-    publish_shard(destination,dict(target=np.stack(targets),slots=np.stack(slots),source=p.producer_source(),
+    publish_shard(destination,dict(target=np.stack(targets),slots=np.stack(slots),alternate=np.stack(alternate),source=p.producer_source(),
         scans=[r['scan_sha256'] for r in records],checkpoint=checkpoint,core=p.digest(reference/'core.pt'),
         seconds=time.perf_counter()-start))
 
