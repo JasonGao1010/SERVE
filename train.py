@@ -580,70 +580,81 @@ def load_model(path=ACCEPTED):
     return model
 
 
+def normal_targets(raw, rows, reference, semantic):
+    """Shrink excess on known semantic mistakes toward correct peers in the same scan.
+
+    Match the true class and ten-meter range bin. The remaining targets preserve
+    the parent scores, including normal returns lacking fine-class supervision.
+    """
+    allowed = raw["allowed"][rows]
+    classes = allowed.argmax(1)
+    groups = classes * 6 + (np.linalg.norm(raw["xyzi"][rows, :3], axis=1) // 10).astype(int)
+    correct = allowed[np.arange(len(rows)), semantic]
+    mistaken = allowed.any(1) & ~correct
+    target = reference.copy()
+    for group in np.unique(groups[mistaken]):
+        peers = reference[correct & (groups == group)]
+        if len(peers) >= 8:
+            mask = mistaken & (groups == group)
+            target[mask] = np.minimum(reference[mask], np.median(peers))
+    return target
+
+
 def native_learning(parent, destination, steps, seed):
-    """Predict the local compatibility of a held-out center from surrounding returns."""
+    """One full-scan differentiable deployment forward per update."""
     import time
 
     if destination.exists() or steps < 1:
         raise ValueError("Training needs a fresh destination and positive update count")
     start = time.perf_counter()
-    model = load_model(parent)
+    model, teacher = load_model(parent), load_model(parent)
+    teacher.requires_grad_(False)
     host = p.FrozenHost()
-    fit_records, probe_records, _ = p.normal_populations()
+    fit, probe, _ = p.normal_populations()
+    p.seed_all(seed)
+    order_rng = np.random.default_rng(seed)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-5)
 
-    @torch.no_grad()
-    def collect(records):
-        features, scores, targets = [], [], []
-        for i, record in records:
-            raw = p.read_normal_record(record)
-            selected = np.sort(np.random.default_rng([SEED, i]).choice(
-                np.flatnonzero(raw["normal"]), 4096, replace=False))
+    def objective(record):
+        i, record = record
+        raw = p.read_normal_record(record)
+        rows = np.sort(np.random.default_rng([SEED, i]).choice(
+            np.flatnonzero(raw["normal"]), 4096, replace=False))
+        with torch.no_grad():
             obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
             inputs = native_measurements(obs, np.arange(len(obs.ids)))
-            parts = {}
-            model.predict_measurements(obs, inputs, evidence=parts)
-            rows = torch.as_tensor(selected, device=obs.logits.device)
-            near = parts["neighbors"][rows]
-            local = parts["local_score"]
-            features.append(model.edge_features(inputs[2], obs.logits.softmax(1), rows, near))
-            scores.append(local[near])
-            targets.append(local[rows])
-            if (len(features) % 50) == 0:
-                print(f"Normal observations {len(features)}/{len(records)}", flush=True)
-        return tuple(torch.cat(v) for v in (features, scores, targets))
+            prior = teacher.predict_measurements(obs, inputs)
+            reference = prior["score"][rows]
+            target = torch.as_tensor(normal_targets(raw, rows, reference.cpu().numpy(),
+                                      prior["semantic"][rows].cpu().numpy()), device=reference.device)
+        current = model.predict_measurements(obs, inputs)["score"][rows]
+        moved = target < reference
+        error = F.smooth_l1_loss(current, target, reduction="none", beta=0.25)
+        # The anchor and the corrected subset have equal total weight when both exist.
+        loss = error.mean() + error[moved].sum() / moved.sum().clamp_min(1)
+        residual = (current.detach() - target).abs()
+        return loss, np.array([float(residual.sum()), float(residual[moved].sum()),
+                               float((reference - target).sum()), int(moved.sum()), len(rows)])
 
-    features, scores, target = collect(fit_records)
-    probe = collect(probe_records)
-    del host
-    prep = time.perf_counter() - start
-
-    @torch.no_grad()
-    def diagnose():
-        total = 0.
-        for x, v, t in zip(*(col.split(8192) for col in probe)):
-            total += float((model.spatial_prediction(x, v) - t).abs().sum())
-        return total / len(probe[0])
-
-    p.seed_all(seed)
-    optimizer = torch.optim.AdamW(model.edge_attention.parameters(), lr=0.0003)
-    rng = torch.Generator(device="cuda").manual_seed(seed)
-    history = [diagnose()]
     for step in range(steps):
-        rows = torch.randint(len(target), (512,), device="cuda", generator=rng)
+        if step % len(fit) == 0:
+            order = order_rng.permutation(len(fit))
         optimizer.zero_grad(set_to_none=True)
-        estimate = model.spatial_prediction(features[rows], scores[rows])
-        loss = (estimate - target[rows]).abs().mean()
+        loss, _ = objective(fit[order[step % len(fit)]])
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
         optimizer.step()
-        if step + 1 in (steps // 2, steps):
-            history.append(diagnose())
+        if step == 0 or (step + 1) % 25 == 0:
+            print(f"Joint updates {step + 1}/{steps}, {time.perf_counter()-start:.1f}s", flush=True)
 
+    with torch.no_grad():
+        stats = sum(objective(record)[1] for record in probe)
     destination.mkdir(parents=True)
     torch.save(dict(native_width=model.native_width, model=model.state_dict()), destination / "model.pt")
-    p.write_json(destination / "fit.json", dict(
-        parent_checkpoint=p.digest(parent), seed=seed, steps=steps, batch=512,
-        normal_fit=len(target), normal_probe=len(probe[2]), probe_local_mae=history,
-        shared_data_seconds=prep, seconds=time.perf_counter()-start-prep,
+    p.write_json(destination / "fit.json", dict(parent_checkpoint=p.digest(parent), steps=steps,
+        seed=seed, fit_draws=steps*4096, probe_returns=int(stats[4]), adjusted=int(stats[3]),
+        probe_mae=stats[0]/stats[4], adjusted_mae=stats[1]/max(stats[3],1),
+        parent_adjusted_mae=stats[2]/max(stats[3],1), seconds=time.perf_counter()-start,
         peak_cuda_bytes=torch.cuda.max_memory_allocated()))
 
 
@@ -686,7 +697,7 @@ if __name__ == "__main__":
         "train", help="Continue normal-only learning from the accepted initialization"
     )
     train.add_argument("destination", nargs="?", type=Path, default=p.ROOT / "assets/runs/candidate")
-    train.add_argument("--steps", type=int, default=8192)
+    train.add_argument("--steps", type=int, default=315)
     train.add_argument("--seed", type=int, default=SEED)
     score = commands.add_parser("evaluate", help="Evaluate on fixed Dev-192 with sampled normal calibration")
     score.add_argument("destination", nargs="?", type=Path, default=p.ROOT / "assets/runs/evaluation")
