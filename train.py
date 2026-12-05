@@ -4145,8 +4145,10 @@ class RuleTemplates(Model):
             residual = self.fine_density(self.scale_residual(enc['context'],enc['geometry']))
             scale_support = self.excess(residual,self.fine_quantiles,1)
         geom = torch.maximum(self.excess(geo,q[2],0),scale_support)
-        design = neighbor_design(sample,enc,np.arange(len(xyz)))
-        context = torch.as_tensor(design,device=device,dtype=energy.dtype)
+        context = sample.get('_semantic_context')
+        if context is None:
+            design = neighbor_design(sample,enc,np.arange(len(xyz)))
+            context = torch.as_tensor(design,device=device,dtype=energy.dtype)
         target = torch.cat([F.normalize(enc[k],dim=1) for k in ('appearance','geometry')],1)
         ranges = torch.linalg.vector_norm(sample['xyzi'][:,:3],dim=1)
         if hasattr(self,'shortlist'):
@@ -4675,10 +4677,17 @@ def geometry_compare(destination,paths,donor=False):
             if role=='dev' and not np.array_equal(native.logits.argmax(1).cpu(),sh['semantic']):
                 raise ValueError('Native observation class differs from the fixed host')
             measurements = native_measurements(native,np.arange(len(native.ids)))
+        shared_context = None
+        if host and sum(len(members) for _,members in groups)>1:
+            # These neighborhoods depend only on raw XYZ and frozen native logits.
+            design = neighbor_design(dict(xyzi=measurements[2]),dict(semantic_full=-native.logits),
+                                     np.arange(len(native.ids)))
+            shared_context = torch.as_tensor(design,device=native.logits.device,dtype=native.logits.dtype)
         output = {}
         for owner,members in groups:
             model = models[owner]
             batch,encoded = model.encode_measurements(native,measurements,neighbors)
+            batch['_semantic_context'] = shared_context
             retrieved = model.retrieve(encoded)
             for name in members:
                 evidence = {} if donor and name==primary else None
@@ -4686,9 +4695,9 @@ def geometry_compare(destination,paths,donor=False):
                 if evidence is not None:
                     primary_evidence = evidence
                 output[name] = pred['score'].cpu().numpy()
-                if role=='dev' and i in (0,96,191):
+                if (role=='dev' and i in (0,96,191)) or (shared_context is not None and role=='calibration' and i==CAL_FRAMES[0]):
                     single = models[name].predict(native)
-                    if not torch.equal(single['score'],pred['score']) or not np.array_equal(single['semantic'].cpu(),sh['semantic']):
+                    if not torch.equal(single['score'],pred['score']) or not torch.equal(single['semantic'],native.logits.argmax(1)):
                         raise ValueError('Shared native computations changed live inference')
         for name,model in models.items():
             if isinstance(model,NativeRules):
