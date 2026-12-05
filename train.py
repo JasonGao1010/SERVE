@@ -4633,7 +4633,12 @@ def geometry_compare(destination,paths,donor=False):
     host = interface_host('lite') if any(isinstance(m,NativeRules) for m in models.values()) else None
     if donor and not isinstance(models[primary],NativeRules):
         raise ValueError('Physical donor requires the native observation graph')
-    names = [*models,*([primary+'-donor'] if donor else [])]
+    diagnostics = [primary+'-donor','inherit-A','inherit-G','inherit-local','r3-206'] if donor else []
+    names = [*models,*diagnostics]
+    identity = {k:dict(points=0,same_first=0,shared_identities=0) for k in ('normal','outlier')}
+    if donor:
+        control,_ = restore_reference(runs/'r3-matching-206')
+        scales = evidence_scales()
     # Reuse only bitwise-identical encoders and memories on the same observed frame.
     groups = []
     sources = {}
@@ -4676,7 +4681,10 @@ def geometry_compare(destination,paths,donor=False):
             batch,encoded = model.encode_measurements(native,measurements,neighbors)
             retrieved = model.retrieve(encoded)
             for name in members:
-                pred = models[name].score_encoded(batch,encoded,retrieved=retrieved)
+                evidence = {} if donor and name==primary else None
+                pred = models[name].score_encoded(batch,encoded,retrieved=retrieved,evidence=evidence)
+                if evidence is not None:
+                    primary_evidence = evidence
                 output[name] = pred['score'].cpu().numpy()
                 if role=='dev' and i in (0,96,191):
                     single = models[name].predict(native)
@@ -4704,11 +4712,39 @@ def geometry_compare(destination,paths,donor=False):
             local[:,1:,:4] = patch[perm,1:,:4]
             pred = models[primary].predict_measurements(native,(altered,local,points),neighbors)
             output[primary+'-donor'] = pred['score'].cpu().numpy()
+            # Intervene on one inherited measurement at a time. All local
+            # interactions are aggregated before exchanging independent marginals.
+            with checked_reference(runs/'r2-observations',role,i,sh) as rich:
+                old_x = torch.as_tensor(reference_inputs(rich),device='cuda')
+                old_ids = torch.as_tensor(rich['ids'].astype(np.int64),device='cuda')
+            old_z = torch.as_tensor(integration_observations(sh,scales)[:,:4].astype(np.float32),device='cuda')
+            old_local = torch.cat([control(v,j,e) for v,j,e in zip(old_x.split(4096),old_ids.split(4096),
+                                                                    old_z.split(4096))]).double().cpu().numpy()
+            output['r3-206'] = old_local
+            near,dist = neighbors
+            classes = cls.cpu().numpy()
+            valid = (dist[:,:8]<=1.) & (classes[near[:,:8]]==classes[:,None])
+            support = np.where(valid,near[:,:8],-1)
+            ea,eg = [(primary_evidence[k]*models[primary].support_gain[j]+models[primary].support_offset[j]).cpu().numpy()
+                     for j,k in enumerate(('A','G'))]
+            spatial = primary_evidence['spatial'].cpu().numpy()
+            output['inherit-A'] = sh['A']+eg+spatial
+            output['inherit-G'] = ea+sh['G']+spatial
+            output['inherit-local'] = ea+eg+spatial_median(old_local,support)
+            if role=='dev':
+                new = primary_evidence['reference_ids'].cpu().numpy()
+                old = old_ids.cpu().numpy()
+                shared = (new[:,:,None]==old[:,None,:]).any(2).sum(1)
+                for label,key in enumerate(('normal','outlier')):
+                    mask = raw['targets']==label
+                    identity[key]['points'] += int(mask.sum())
+                    identity[key]['same_first'] += int((new[mask,0]==old[mask,0]).sum())
+                    identity[key]['shared_identities'] += int(shared[mask].sum())
         if role=='dev' and i%32==0:
             print('Geometry transfer development',i,round(time.perf_counter()-start),flush=True)
         return output
     confirm_ec(runs/'anchor-192',runs/'normal-192',destination,contributions=scores,
-        meta=dict(mode='interface',primary=primary,fits=list(models),class_alarms=True,strict_comparators=names,
+        meta=dict(mode='interface',primary=primary,fits=list(models),class_alarms=True,joint_identity=identity if donor else None,strict_comparators=names,
                   operating_comparators=names),start=start,component='interface',names=names)
 
 
