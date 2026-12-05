@@ -4630,6 +4630,12 @@ def geometry_compare(destination,paths,donor=False):
     if destination.exists():
         raise FileExistsError(destination)
     runs = p.ROOT/'assets/runs'
+    labels = [path.name for path in paths]
+    reserved = {'original','ec','additive'}
+    if donor:
+        reserved.update(('r3-206','inherit-A','inherit-G','inherit-local',labels[0]+'-donor'))
+    if len(set(labels))!=len(labels) or reserved.intersection(labels):
+        raise ValueError('Comparison models need distinct names separate from their controls')
     models = {path.name:load_rules(path/'model.pt') for path in paths}
     primary = paths[0].name
     host = interface_host('lite') if any(isinstance(m,NativeRules) for m in models.values()) else None
@@ -4754,7 +4760,7 @@ def geometry_compare(destination,paths,donor=False):
         return output
     confirm_ec(runs/'anchor-192',runs/'normal-192',destination,contributions=scores,
         meta=dict(mode='interface',primary=primary,fits=list(models),class_alarms=True,joint_identity=identity if donor else None,strict_comparators=names,
-                  operating_comparators=names),start=start,component='interface',names=names)
+                  operating_comparators=names),start=start,component='interface',names=names,pointwise=tuple(models))
 
 
 @torch.inference_mode()
@@ -5818,9 +5824,11 @@ def confirm_ec(anchor,normal,destination,contributions=None,meta=None,start=None
         if component=='interface':
             results={k:(base+spatial_median(v,near)).astype(np.float32) for k,v in local.items()}
             values=contributions(role,i,raw,sh)
-            parent_local=spatial_median(values['r3-206'],near) if any(k.startswith('replace-') for k in values) else None
+            parent_local=spatial_median(values['r3-206'],near) if any(k.startswith('replace-') and k not in pointwise for k in values) else None
             for k,v in values.items():
-                if k.startswith('replace-'):
+                if k in pointwise:
+                    results[k]=v.astype(np.float32)
+                elif k.startswith('replace-'):
                     channel='A' if k.startswith('replace-a-') else 'G'
                     results[k]=(base-sh[channel]+v+parent_local).astype(np.float32)
                 elif k.startswith('r3-'):
