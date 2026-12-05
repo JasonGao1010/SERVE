@@ -452,6 +452,7 @@ THREADS = 4
 VALIDATION = ROOT / "data/dev-192.json"
 COVERAGE = ROOT / "data/normal.json.gz"
 CAL_FRAMES = (np.arange(32) * 2 + 1) * 682 // 64
+AP_TARGET = 70.0  # Official pooled AP, in percent; higher is better.
 
 
 def digest(path):
@@ -632,6 +633,15 @@ class FrozenHost(nn.Module):
         return feature, -torch.where(use[:, None], second, energy)
 
 
+def research_objective(metrics):
+    """Fixed scalar objective. Architecture and supervision are separate mandatory gates."""
+    ap = float(metrics["AP"])
+    if not math.isfinite(ap) or not 0 <= ap <= 100:
+        raise ValueError("Invalid pooled AP")
+    return dict(name="AP", direction="maximize", value=ap, target=AP_TARGET,
+                gap=max(0.0, AP_TARGET - ap), numerical_target_met=ap >= AP_TARGET)
+
+
 def fpr_cutoff(scores, labels, denominator=100):
     normal = scores[labels == 0]
     pivot = len(normal) - len(normal) // denominator - 1
@@ -714,6 +724,7 @@ def evaluate(model, checkpoint, output, parent=None):
     if output.exists():
         raise FileExistsError(output)
     start = time.perf_counter()
+    model.eval()
     host = FrozenHost()
     scans = Scans()
     samples = sum(r["normal"] + r["anomaly"] for r in scans.records)
@@ -722,25 +733,43 @@ def evaluate(model, checkpoint, output, parent=None):
     scores = np.lib.format.open_memmap(output / "scores.npy", mode="w+", dtype="<f4", shape=(samples,))
     labels = np.empty(samples, np.int8)
     instances = np.empty(samples, np.int32)
+    native_class = np.empty(samples, np.int32)
     prior = None
+    parent_signatures = None
+    vocabulary = None
     if parent:
         parent_report = json.loads((parent / "result.json").read_text())
         if (
             parent_report["population"] != scans.manifest["sha256"]
+            or parent_report["host"] != HOST_SHA
             or digest(parent / "scores.npy") != parent_report["score_sha256"]
         ):
             raise ValueError("Paired parent scores or population changed")
         prior = np.load(parent / "scores.npy", mmap_mode="r")
         if prior.shape != scores.shape:
             raise ValueError("Invalid parent score count")
+        parent_signatures = json.loads((parent / "point-signatures.json").read_text())
+        if len(parent_signatures) != len(scans):
+            raise ValueError("Incomplete parent point signatures")
 
     def predict(raw):
         obs = adapted_observations(host, raw["xyzi"], raw["slots"])
+        # Capture native outputs before invoking the candidate, including against in-place edits.
+        native_logits = obs.logits.clone()
+        native_semantic = native_logits.argmax(1)
+        native_slots = obs.ids.copy()
+        nonlocal vocabulary
+        if vocabulary is None:
+            vocabulary = obs.vocabulary
+        elif vocabulary != obs.vocabulary:
+            raise ValueError("Native vocabulary changed")
         result = model.predict(obs)
         if (
-            not np.array_equal(result["slots"], raw["slots"])
-            or not torch.equal(result["logits"], obs.logits)
-            or not torch.equal(result["semantic"], obs.logits.argmax(1))
+            not np.array_equal(result["slots"], native_slots)
+            or not np.array_equal(obs.ids, native_slots)
+            or not torch.equal(result["logits"], native_logits)
+            or not torch.equal(obs.logits, native_logits)
+            or not torch.equal(result["semantic"], native_semantic)
         ):
             raise ValueError("Prediction changed native semantics or return order")
         values = result["score"].cpu().numpy()
@@ -783,10 +812,13 @@ def evaluate(model, checkpoint, output, parent=None):
                 )
             ]
         )
+        if parent_signatures is not None and signatures[-1][1:] != parent_signatures[i][1:]:
+            raise ValueError("Native outputs or slot signatures differ from paired parent")
         keep = raw["targets"] >= 0
         offsets.append(offsets[-1] + int(keep.sum()))
         sl = slice(offsets[-2], offsets[-1])
         scores[sl], labels[sl] = value[keep], raw["targets"][keep]
+        native_class[sl] = result["semantic"].cpu().numpy()[keep]
         ids = raw["instance"][keep].astype(np.int32)
         instances[sl] = np.where(ids > 0, (i + 1) * 65536 + ids, 0)
         if (i + 1) % 32 == 0:
@@ -802,6 +834,7 @@ def evaluate(model, checkpoint, output, parent=None):
     evaluator.all_scores, evaluator.all_labels = [scores], [labels]
     metrics = {k: float(v) for k, v in evaluator.compute_metrics().items()}
     ceilings = {}
+    class_counts = {}
     for denom in (10000, 1000, 100):
         cutoff = fpr_cutoff(scores, labels, denom)
         alarm = scores > cutoff
@@ -823,6 +856,12 @@ def evaluate(model, checkpoint, output, parent=None):
                 lost_instances=np.setdiff1d(old, hit).tolist(),
             )
         ceilings[str(denom)] = counts
+        # Diagnostic only: native predicted classes, never inferred fine ground truth.
+        k = len(vocabulary)
+        class_counts[str(denom)] = dict(
+            false_alarms=np.bincount(native_class[alarm & ~pos], minlength=k).tolist(),
+            detected=np.bincount(native_class[alarm & pos], minlength=k).tolist(),
+        )
     groups = np.flatnonzero(np.r_[True, np.diff([r["sequence"] for r in scans.records]) != 0, True])
     slices = [slice(offsets[a], offsets[b]) for a, b in zip(groups, groups[1:])]
     n = len(slices)
@@ -849,6 +888,13 @@ def evaluate(model, checkpoint, output, parent=None):
         checkpoint=digest(checkpoint),
         host=HOST_SHA,
         metrics=metrics,
+        objective=research_objective(metrics),
+        native_class_diagnostics=dict(
+            vocabulary=list(vocabulary),
+            normal=np.bincount(native_class[~pos], minlength=len(vocabulary)).tolist(),
+            anomaly=np.bincount(native_class[pos], minlength=len(vocabulary)).tolist(),
+            ceilings=class_counts,
+        ),
         ceilings=ceilings,
         calibration=cal,
         paired=paired,
@@ -864,13 +910,29 @@ def evaluate(model, checkpoint, output, parent=None):
     write_json(output / "point-signatures.json", signatures)
     write_json(output / "result.json", report)
     print(json.dumps(metrics))
+    print(json.dumps(report["objective"]))
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command")
+    benchmark = commands.add_parser("evaluate", help="Fixed full Dev-192 research objective")
+    benchmark.add_argument("output", type=Path)
+    benchmark.add_argument("--checkpoint", type=Path, required=True)
+    benchmark.add_argument("--parent", type=Path, required=True)
+    args = parser.parse_args()
     configure_runtime()
-    fit, probe, cal = normal_populations()
-    scans = Scans()
-    host = FrozenHost()
-    print(
-        f"Frozen host verified. Normal fit/probe: {len(fit)}/{len(probe)}. Calibration: {len(cal)}. Dev: {len(scans)}."
-    )
+    if args.command == "evaluate":
+        from train import load_model
+
+        evaluate(load_model(args.checkpoint), args.checkpoint, args.output, args.parent)
+    else:
+        fit, probe, cal = normal_populations()
+        scans = Scans()
+        host = FrozenHost()
+        print(
+            f"Frozen host verified. Normal fit/probe: {len(fit)}/{len(probe)}. Calibration: {len(cal)}. Dev: {len(scans)}."
+        )
+        print(f"Research objective: maximize official pooled AP; target >= {AP_TARGET:.1f}%.")
