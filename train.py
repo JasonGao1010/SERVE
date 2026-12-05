@@ -4616,15 +4616,21 @@ def geometry_compare(destination,paths):
             raw = p.read_normal_record(cal[i])
         if not np.array_equal(raw['slots'],sh['slots']):
             raise ValueError('Geometry transfer point mapping changed')
-        sample = p.to_device(p.voxelize(raw['xyzi']),'cuda')
-        provider = next((m for m in models.values() if hasattr(m,'geometry_transfer') and not isinstance(m,NativeRules)),None)
-        obs = geometry_observation(provider,sample) if provider else None
-        native = p.adapted_observations(host,raw['xyzi'],raw['slots']) if host else None
-        sample['_spatial_neighbors'] = other_neighbors(raw['xyzi'][:,:3],32)
+        neighbors = other_neighbors(raw['xyzi'][:,:3],32)
+        sample,obs,native,measurements = None,None,None,None
+        if any(not isinstance(m,NativeRules) for m in models.values()):
+            sample = p.to_device(p.voxelize(raw['xyzi']),'cuda')
+            sample['_spatial_neighbors'] = neighbors
+            provider = next((m for m in models.values() if hasattr(m,'geometry_transfer') and not isinstance(m,NativeRules)),None)
+            if provider:
+                obs = geometry_observation(provider,sample)
+        if host:
+            native = p.adapted_observations(host,raw['xyzi'],raw['slots'])
+            measurements = native_measurements(native,np.arange(len(native.ids)))
         output = {}
         for name,model in models.items():
             if isinstance(model,NativeRules):
-                pred = model.predict(native)
+                pred = model.predict_measurements(native,measurements,neighbors)
             elif hasattr(model,'geometry_transfer'):
                 pred = model.score_encoded(sample,transfer_features(model,obs))
             else:
@@ -4818,15 +4824,21 @@ class NativeRules(RuleTemplates):
         return F.normalize(unit+correction[:,:48],dim=1),correction[:,48].clamp_min(0)
 
     def predict(self,observations,*,evidence=None):
-        obs = observations
-        x,patch,points = native_measurements(obs,np.arange(len(obs.ids)))
+        inputs = native_measurements(observations,np.arange(len(observations.ids)))
+        return self.predict_measurements(observations,inputs,evidence=evidence)
+
+    def predict_measurements(self,obs,inputs,neighbors=None,*,evidence=None):
+        x,patch,points = inputs
         values = [native_components(self,u,v) for u,v in zip(x.split(8192),patch.split(8192))]
         a,b,g,s = (torch.cat([r[j] for r in values]) for j in range(4))
         enc = dict(appearance=a,alternate_appearance=b,geometry=g,estimated_support=s.clamp(0,1),
                    semantic=-obs.logits,semantic_full=-obs.logits,physical=x[:,-8:])
         if self.view=='moment':
             enc['view_variance'] = torch.cat([r[4] for r in values])
-        pred = self.score_encoded(dict(xyzi=points),enc,evidence=evidence)
+        sample = dict(xyzi=points)
+        if neighbors is not None:
+            sample['_spatial_neighbors'] = neighbors
+        pred = self.score_encoded(sample,enc,evidence=evidence)
         pred['slots'] = obs.ids
         return pred
 
