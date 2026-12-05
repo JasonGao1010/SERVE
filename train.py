@@ -129,6 +129,79 @@ def native_components(model, x, patch):
     return a + model.appearance_adapter(a), b + model.appearance_adapter(b), g, s, v
 
 
+def angular_surfaces(xyz, rows):
+    """Normal surface hypotheses from opposing measured rays outside the query cone.
+
+    On a plane, inverse depth in the query tangent plane is affine. Interpolate
+    two surrounding inverse depths at the query direction, allowing the learned
+    compatibility to account for departures from a plane or imperfect alignment.
+    """
+    radii = np.linalg.norm(xyz.astype(np.float64), axis=1).clip(min=1e-8)
+    unit = xyz / radii[:, None]
+    tree = cKDTree(unit)
+    offsets = np.arange(8) * np.pi / 4
+    output = []
+    for block in np.array_split(rows, max(1, math.ceil(len(rows) / 8192))):
+        q = unit[block]
+        az = np.arctan2(q[:, 1], q[:, 0])
+        east = np.stack((-np.sin(az), np.cos(az), np.zeros_like(az)), axis=1)
+        north = np.cross(q, east)
+        tangent = east[:, None] * np.cos(offsets)[None, :, None] + north[:, None] * np.sin(offsets)[None, :, None]
+        tokens = []
+        for angle in np.deg2rad([0.8, 2.4]):
+            direction = q[:, None] * np.cos(angle) + tangent * np.sin(angle)
+            miss, idx = tree.query(direction, workers=4)
+            # Bound the matching cone so the central measurement cannot leak
+            # through missing neighbors or a duplicate direction.
+            valid = miss < 2 * np.sin(angle / 4)
+            dot = (unit[idx] * q[:, None]).sum(2).clip(1e-6, 1)
+            delta = np.sqrt(np.maximum(1 - dot**2, 0)) / dot
+            fraction = delta[:, :4] / (delta[:, :4] + delta[:, 4:]).clip(min=1e-8)
+            inv = 1 / (radii[idx] * dot)
+            interpolated = (1-fraction) * inv[:, :4] + fraction * inv[:, 4:]
+            # Invalid matches never supply range or input features, including
+            # indirectly through another pair's pooled context.
+            both = valid[:, :4] & valid[:, 4:]
+            log_center = -np.log(interpolated.clip(min=1e-8))
+            ranges = np.log(radii[idx])
+            arrays = np.broadcast_arrays(log_center, ranges[:, :4]-ranges[:, 4:],
+                (miss[:, :4]+miss[:, 4:])/angle, fraction, q[:, 2:3],
+                np.cos(offsets[:4])[None], np.sin(offsets[:4])[None], angle, both)
+            token = np.stack(arrays, axis=2)
+            tokens.append(np.where(both[:, :, None], token, 0))
+        output.append(np.concatenate(tokens, axis=1).astype(np.float32))
+    return np.concatenate(output)
+
+
+class RaySupport(nn.Module):
+    """Mixture of physical range predictions from opposite angular supports."""
+
+    def __init__(self):
+        super().__init__()
+        self.encode = network(8, 48, 48)
+        self.compatibility = network(96, 64, 3)
+        nn.init.zeros_(self.compatibility[-1].weight)
+        nn.init.zeros_(self.compatibility[-1].bias)
+        self.register_buffer("tail", torch.zeros(2))
+
+    def likelihood(self, tokens, log_range):
+        valid = tokens[:, :, -1] > 0
+        h = self.encode(tokens[:, :, :-1])
+        pooled = (h * valid[:, :, None]).sum(1) / valid.sum(1, keepdim=True).clamp_min(1)
+        delta, width, weight = self.compatibility(torch.cat((h, pooled[:, None].expand_as(h)), 2)).unbind(2)
+        center = tokens[:, :, 0] + delta
+        scale = 0.005 + F.softplus(width - 3)
+        residual = (log_range[:, None] - center) / scale
+        log_weight = weight.masked_fill(~valid, -1e4).log_softmax(1)
+        nll = -torch.logsumexp(log_weight - residual.abs() - (2 * scale).log(), 1)
+        # Left-tail probability measures an unexpectedly close observed surface.
+        # Split the Laplace log-CDF into numerically stable branches.
+        log_cdf = torch.where(residual < 0, residual - math.log(2),
+                              torch.log1p(-0.5 * (-residual.clamp_min(0)).exp()))
+        surprise = -torch.logsumexp(log_weight + log_cdf, 1)
+        return nll, surprise.masked_fill(~valid.any(1), 0), valid.any(1)
+
+
 class GeometryTransfer(nn.Module):
     """Recover independent physical support coordinates from native features and raw returns."""
 
@@ -356,6 +429,8 @@ class NativeR3(nn.Module):
         self.embedding = network(width + 32, 96, 48)
         self.appearance_adapter = nn.Linear(48, 48, bias=False)
         self.geometry_transfer = GeometryTransfer(width)
+        self.ray_support = RaySupport()
+        self.use_ray_support = False
         self.alternate = network(48 + classes + 8, 192, 49)
         nn.init.zeros_(self.alternate[-1].weight)
         nn.init.zeros_(self.alternate[-1].bias)
@@ -429,6 +504,13 @@ class NativeR3(nn.Module):
             semantic_full=-obs.logits,
             physical=x[:, -8:],
         )
+        if self.use_ray_support:
+            measured = angular_surfaces(obs.xyz, np.arange(len(obs.xyz)))
+            log_range = points[:, :3].norm(dim=1).clamp_min(1e-8).log()
+            values = [self.ray_support.likelihood(tokens, target)[1]
+                      for tokens, target in zip(torch.as_tensor(measured, device=x.device).split(8192), log_range.split(8192))]
+            low, high = self.ray_support.tail
+            enc["estimated_support"] = ((torch.cat(values) - low) / (high-low)).clamp_min(0)
         enc["view_variance"] = torch.cat([r[4] for r in values])
         sample = dict(xyzi=points)
         return sample, enc
@@ -576,75 +658,82 @@ def load_model(path=ACCEPTED):
     if "edge_attention.0.weight" not in weights and p.digest(path) == "3275fe114dbc0a026f08abc93432f5635da2e9bca73f6a2323413deb3fd4ead0":
         weights.pop("neighborhood.2.mean_shift")
         weights.update({k: v for k, v in model.state_dict().items() if k.startswith("edge_attention.")})
+    model.use_ray_support = "ray_support.tail" in weights
+    if not model.use_ray_support:
+        weights.update({k: v for k, v in model.state_dict().items() if k.startswith("ray_support.")})
     model.load_state_dict(weights)
     return model
 
 
 def native_learning(parent, destination, steps, seed):
-    """Predict the local compatibility of a held-out center from surrounding returns."""
+    """Fit the distribution of measured central ranges on permitted STU normal queries."""
     import time
-
+    import resource
     if destination.exists() or steps < 1:
-        raise ValueError("Training needs a fresh destination and positive update count")
+        raise ValueError("Training requires a fresh output path and positive update count")
     start = time.perf_counter()
     model = load_model(parent)
-    host = p.FrozenHost()
-    fit_records, probe_records, _ = p.normal_populations()
+    fit, probe, _ = p.normal_populations()
 
-    @torch.no_grad()
     def collect(records):
-        features, scores, targets = [], [], []
+        xs, ys = [], []
         for i, record in records:
             raw = p.read_normal_record(record)
-            selected = np.sort(np.random.default_rng([SEED, i]).choice(
-                np.flatnonzero(raw["normal"]), 4096, replace=False))
-            obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
-            inputs = native_measurements(obs, np.arange(len(obs.ids)))
-            parts = {}
-            model.predict_measurements(obs, inputs, evidence=parts)
-            rows = torch.as_tensor(selected, device=obs.logits.device)
-            near = parts["neighbors"][rows]
-            local = parts["local_score"]
-            features.append(model.edge_features(inputs[2], obs.logits.softmax(1), rows, near))
-            scores.append(local[near])
-            targets.append(local[rows])
-            if (len(features) % 50) == 0:
-                print(f"Normal observations {len(features)}/{len(records)}", flush=True)
-        return tuple(torch.cat(v) for v in (features, scores, targets))
+            rows = np.sort(np.random.default_rng([SEED, i]).choice(np.flatnonzero(raw["normal"]), 4096, replace=False))
+            xyz = raw["xyzi"][:, :3]
+            xs.append(torch.from_numpy(angular_surfaces(xyz, rows)).cuda())
+            ys.append(torch.from_numpy(np.log(np.linalg.norm(xyz[rows], axis=1))).cuda())
+        return torch.cat(xs), torch.cat(ys)
 
-    features, scores, target = collect(fit_records)
-    probe = collect(probe_records)
-    del host
-    prep = time.perf_counter() - start
-
+    x, y = collect(fit)
+    px, py = collect(probe)
+    ray = model.ray_support
     @torch.no_grad()
-    def diagnose():
-        total = 0.
-        for x, v, t in zip(*(col.split(8192) for col in probe)):
-            total += float((model.spatial_prediction(x, v) - t).abs().sum())
-        return total / len(probe[0])
+    def probe_nll(tokens):
+        return torch.cat([nll[valid] for xx, yy in zip(tokens.split(8192), py.split(8192))
+                          for nll, _, valid in [ray.likelihood(xx, yy)]]).mean().item()
 
     p.seed_all(seed)
-    optimizer = torch.optim.AdamW(model.edge_attention.parameters(), lr=0.0003)
     rng = torch.Generator(device="cuda").manual_seed(seed)
-    history = [diagnose()]
-    for step in range(steps):
-        rows = torch.randint(len(target), (512,), device="cuda", generator=rng)
+    initial = probe_nll(px)
+    before = [v.detach().clone() for v in ray.parameters()]
+    optimizer = torch.optim.AdamW(ray.parameters(), lr=0.0005)
+    prep = time.perf_counter()-start
+    begin = time.perf_counter()
+    history = []
+    for step in range(1, steps+1):
+        rows = torch.randint(len(x), (1024,), generator=rng, device="cuda")
+        nll, _, valid = ray.likelihood(x[rows], y[rows])
+        loss = nll[valid].mean()
         optimizer.zero_grad(set_to_none=True)
-        estimate = model.spatial_prediction(features[rows], scores[rows])
-        loss = (estimate - target[rows]).abs().mean()
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(ray.parameters(), 5., error_if_nonfinite=True)
         optimizer.step()
-        if step + 1 in (steps // 2, steps):
-            history.append(diagnose())
-
-    destination.mkdir(parents=True)
-    torch.save(dict(native_width=model.native_width, model=model.state_dict()), destination / "model.pt")
-    p.write_json(destination / "fit.json", dict(
-        parent_checkpoint=p.digest(parent), seed=seed, steps=steps, batch=512,
-        normal_fit=len(target), normal_probe=len(probe[2]), probe_local_mae=history,
-        shared_data_seconds=prep, seconds=time.perf_counter()-start-prep,
-        peak_cuda_bytes=torch.cuda.max_memory_allocated()))
+        if step == 1 or step % 250 == 0 or step == steps:
+            history.append([step, loss.detach().item()])
+            if time.perf_counter()-begin >= 300:
+                break
+    torch.cuda.synchronize()
+    elapsed = time.perf_counter()-begin
+    with torch.no_grad():
+        trained = probe_nll(px)
+        donor = probe_nll(px.reshape(len(probe),4096,8,9).roll(2048,1).reshape_as(px))
+        tails = torch.cat([ray.likelihood(xx, yy)[1] for xx, yy in zip(x.split(8192), y.split(8192))])
+        # Fit the marginal upper-tail location and exponential scale on real
+        # normals. A score of one unit spans the 99th to the 99.9th percentile.
+        ray.tail.copy_(torch.quantile(tails, tails.new_tensor([0.99, 0.999])))
+        updates = [float((v-old).norm()) for v,old in zip(ray.parameters(),before)]
+    destination.mkdir()
+    p.write_json(destination / "fit.json", dict(seed=seed, steps=step,batch=1024,
+        normal_fit=len(x),normal_probe=len(px),parent_checkpoint=p.digest(parent),
+        probe_initial=initial,probe_trained=trained,probe_donor=donor,updates=updates,
+        probe_valid=int(px[:,:,-1].any(1).sum()),fit_valid=int(x[:,:,-1].any(1).sum()),
+        quantiles=ray.tail.tolist(),curve=history,prep_seconds=prep,optimizer_seconds=elapsed,
+        wall_seconds=time.perf_counter()-start,peak_cuda_bytes=torch.cuda.max_memory_allocated(),
+        peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
+    if trained >= min(initial,donor) or min(updates) <= 0 or not ray.tail[1] > ray.tail[0]:
+        raise ValueError("Normal angular prediction failed to learn supported ranges")
+    torch.save(dict(native_width=model.native_width,model=model.state_dict()),destination/"model.pt")
 
 
 @torch.inference_mode()
