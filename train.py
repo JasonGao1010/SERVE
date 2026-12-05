@@ -4951,11 +4951,10 @@ class NativeRules(RuleTemplates):
         return pred
 
 
-def native_detail(observed,device):
-    xyz = observed[:,:3].astype(np.float64)
+def native_detail(point,xyz):
+    xyz = xyz.astype(np.float64)
     offset = ((xyz-(np.floor(xyz/GRID_SIZE)+.5)*GRID_SIZE)/GRID_SIZE).astype(np.float32)
-    point = torch.as_tensor(observed,device=device)
-    return torch.cat((point[:,:3]/50,point[:,3:],torch.as_tensor(offset,device=device)),1)
+    return torch.cat((point[:,:3]/50,point[:,3:],torch.as_tensor(offset,device=point.device)),1)
 
 
 def native_measurements(obs,rows,context=False):
@@ -4964,7 +4963,7 @@ def native_measurements(obs,rows,context=False):
     xyzi = np.column_stack((obs.xyz,intensity))
     device = obs.features.device
     points = torch.as_tensor(xyzi,device=device)
-    detail = native_detail(xyzi[rows],device)
+    detail = native_detail(points[rows],obs.xyz[rows])
     physical = rule_physical(points,rows)
     patch = torch.as_tensor(raw_patch(xyzi,rows),device=device)
     columns = [obs.features[rows],detail,obs.logits[rows],physical]
@@ -5003,7 +5002,8 @@ def cached_native_measurements(i,raw,rows,record):
             or rich['checkpoint']!=native['host'] or interface['rich']!=p.digest(rich_path)
             or interface['normal']!=p.digest(norm)):
             raise ValueError('Cached native observations differ in host, scan, source or sampled slots')
-        detail = native_detail(raw['xyzi'][rows],'cuda').cpu().numpy()
+        observed = raw['xyzi'][rows]
+        detail = native_detail(torch.as_tensor(observed,device='cuda'),observed[:,:3]).cpu().numpy()
         x = np.column_stack((interface['lite'],detail,native['semantic'][:,:19],rich['physical'],rich['context']))
         return torch.from_numpy(x.astype(np.float32,copy=False)),torch.from_numpy(interface['patch'])
 
