@@ -4103,11 +4103,8 @@ class RuleTemplates(Model):
     def predict(self,sample,*,evidence=None):
         return self.score_encoded(sample,self.encode(sample),evidence=evidence)
 
-    def score_encoded(self,sample,enc,*,evidence=None):
-        """Aligned A/G, two-view appearance and contextual taps from the current host adapter."""
-        xyz = sample['xyzi'][:,:3].detach().cpu().numpy()
-        energy = enc['semantic']
-        device = energy.device
+    def retrieve(self,enc):
+        device = enc['semantic'].device
         parts, refs = [], []
         start = 0
         for a,g,alt in zip(*(enc[k].split(8192) for k in ('appearance','geometry','alternate_appearance'))):
@@ -4120,8 +4117,15 @@ class RuleTemplates(Model):
             parts.append(torch.stack((radius.to(device)*self.view_affine[0]+self.view_affine[1],
                                       geo.to(device),joint),1))
             refs.append(ids)
-        radius, geo, joint = torch.cat(parts).T
-        ids = torch.cat(refs)
+        radius,geo,joint = torch.cat(parts).T
+        return radius,geo,joint,torch.cat(refs)
+
+    def score_encoded(self,sample,enc,*,evidence=None,retrieved=None):
+        """Aligned A/G, two-view appearance and contextual taps from the current host adapter."""
+        xyz = sample['xyzi'][:,:3].detach().cpu().numpy()
+        energy = enc['semantic']
+        device = energy.device
+        radius,geo,joint,ids = self.retrieve(enc) if retrieved is None else retrieved
         values = torch.stack((self.semantic_ambiguity(energy),radius,geo,joint),1)
         q = self.score_quantiles
         raw = (((values[:,:2]-q[:2,1])/(q[:2,2]-q[:2,0]))*self.appearance_log_weight.exp()).sum(1)
@@ -4630,6 +4634,23 @@ def geometry_compare(destination,paths,donor=False):
     if donor and not isinstance(models[primary],NativeRules):
         raise ValueError('Physical donor requires the native observation graph')
     names = [*models,*([primary+'-donor'] if donor else [])]
+    # Reuse only bitwise-identical encoders and memories on the same observed frame.
+    groups = []
+    sources = {}
+    prefixes = ('detail','embedding','appearance_adapter','alternate','input_mean','input_scale','geometry_transfer',
+                'appearance_memory','geometry_memory','joint_memory','shared_scene','view_affine')
+    for name,model in models.items():
+        if isinstance(model,NativeRules):
+            state = {k:v for k,v in model.state_dict().items() if k.split('.')[0] in prefixes}
+            for owner,members in groups:
+                other = sources[owner]
+                if model.view==models[owner].view and state.keys()==other.keys() and all(
+                        torch.equal(v,other[k]) for k,v in state.items()):
+                    members.append(name)
+                    break
+            else:
+                sources[name] = state
+                groups.append((name,[name]))
     cal = p.stu_normal_split()[1].records
     def scores(role,i,raw,sh):
         if role=='calibration':
@@ -4648,10 +4669,21 @@ def geometry_compare(destination,paths,donor=False):
             native = p.adapted_observations(host,raw['xyzi'],raw['slots'])
             measurements = native_measurements(native,np.arange(len(native.ids)))
         output = {}
+        for owner,members in groups:
+            model = models[owner]
+            batch,encoded = model.encode_measurements(native,measurements,neighbors)
+            retrieved = model.retrieve(encoded)
+            for name in members:
+                pred = models[name].score_encoded(batch,encoded,retrieved=retrieved)
+                output[name] = pred['score'].cpu().numpy()
+                if role=='dev' and i in (0,96,191):
+                    single = models[name].predict(native)
+                    if not torch.equal(single['score'],pred['score']) or not np.array_equal(single['semantic'].cpu(),sh['semantic']):
+                        raise ValueError('Shared native computations changed live inference')
         for name,model in models.items():
             if isinstance(model,NativeRules):
-                pred = model.predict_measurements(native,measurements,neighbors)
-            elif hasattr(model,'geometry_transfer'):
+                continue
+            if hasattr(model,'geometry_transfer'):
                 pred = model.score_encoded(sample,transfer_features(model,obs))
             else:
                 pred = model.predict(sample)
@@ -4862,7 +4894,7 @@ class NativeRules(RuleTemplates):
         inputs = native_measurements(observations,np.arange(len(observations.ids)))
         return self.predict_measurements(observations,inputs,evidence=evidence)
 
-    def predict_measurements(self,obs,inputs,neighbors=None,*,evidence=None):
+    def encode_measurements(self,obs,inputs,neighbors=None):
         if obs.features.shape[1]!=self.native_width or obs.logits.shape[1]!=19:
             raise ValueError('Native features or vocabulary differ from this fitted semantic adapter')
         x,patch,points = inputs
@@ -4875,6 +4907,10 @@ class NativeRules(RuleTemplates):
         sample = dict(xyzi=points)
         if neighbors is not None:
             sample['_spatial_neighbors'] = neighbors
+        return sample,enc
+
+    def predict_measurements(self,obs,inputs,neighbors=None,*,evidence=None):
+        sample,enc = self.encode_measurements(obs,inputs,neighbors)
         pred = self.score_encoded(sample,enc,evidence=evidence)
         pred['slots'] = obs.ids
         return pred
