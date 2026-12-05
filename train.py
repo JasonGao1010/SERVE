@@ -4338,6 +4338,7 @@ def rule_fit(destination,mode,steps,seed):
         return [torch.from_numpy(np.concatenate(v)).cuda() for v in zip(*dataset)]
     x,ids,classes = pack(rows)
     h,j,_ = pack(probe)
+    ids,j = ids.long(),j.long()
     del rows,probe
     model.template_context.mean.copy_(x[:,40:48].mean(0))
     model.template_context.scale.copy_(x[:,40:48].std(0).clamp_min(1e-5))
