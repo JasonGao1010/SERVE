@@ -653,6 +653,9 @@ def load_model(path=ACCEPTED, *, init_seed=SEED):
     if saved.get("kind") == "unified-atg":
         model = UnifiedATG(saved["native_width"], saved["classes"]).cuda()
         model.load_state_dict(saved["model"])
+        model.readout = saved.get("readout", "density")
+        if model.readout not in {"density", "standardized"}:
+            raise ValueError("Unknown unified model readout")
         return model.eval()
     state = saved["model"]
     classes = state["input_mean"].numel() - 48 - 8
@@ -754,6 +757,7 @@ class UnifiedATG(nn.Module):
     def __init__(self, native_width, classes):
         super().__init__()
         self.native_width, self.classes = native_width, classes
+        self.readout = "density"
         inputs = native_width + classes
         self.appearance_dims = min(24, inputs)
         # An even latent width permits alternating invertible coordinate splits.
@@ -849,7 +853,13 @@ class UnifiedATG(nn.Module):
         patches = MetricNeighborhoods(observations)
         scores = []
         for rows in np.array_split(np.arange(len(observations.ids)), max(1, math.ceil(len(observations.ids)/512))):
-            scores.append(self.energy(*patches.measurements(rows))[0])
+            evidence = {} if self.readout == "standardized" else None
+            score, _ = self.energy(*patches.measurements(rows), evidence=evidence)
+            if evidence is not None:
+                # Keep posterior-weighted standardized residuals and the cost
+                # of assigning a query to modes disfavored by its context.
+                score = (evidence["residual"] + evidence["assignment"]).to(score.dtype)
+            scores.append(score)
         return dict(score=torch.cat(scores), logits=observations.logits,
                     semantic=observations.logits.argmax(1), slots=observations.ids)
 
