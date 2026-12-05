@@ -4667,6 +4667,8 @@ def geometry_compare(destination,paths,donor=False):
                 obs = geometry_observation(provider,sample)
         if host:
             native = p.adapted_observations(host,raw['xyzi'],raw['slots'])
+            if role=='dev' and not np.array_equal(native.logits.argmax(1).cpu(),sh['semantic']):
+                raise ValueError('Native observation class differs from the fixed host')
             measurements = native_measurements(native,np.arange(len(native.ids)))
         output = {}
         for owner,members in groups:
