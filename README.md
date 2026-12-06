@@ -64,6 +64,19 @@ python train.py predict SCAN.bin OUTPUT.scores --native-output OUTPUT.npz
 
 ## Compare a future candidate
 
+### Function-preserving unified A/T/G candidate
+
+The unified candidate starts from the complete connected-surface Native R3 checkpoint. Two learned point and voxel-cell encoders provide appearance and physical states. Shared attention first reads persistent appearance, geometry and joint template knowledge. Its outputs modify both appearance views, view variance, geometry, physical support and joint retrieval coordinates. After exact retrieval, the same attention verifies the four ordered joint identities. A context-only query predicts identity probabilities over the full bank from surrounding cells and range. These relations enter the pair verifier, neighborhood weights and connected-surface readout. Zero output projections preserve the original score inside this deployment path. The inherited metric and calibration statistics, host-conditioned geometry and historical checkpoint remain dependencies of this initialization.
+
+Export the zero-update candidate and compare it with the historical implementation on all observed slots. The official evaluator runs sampled normal calibration and complete Dev-192. The parity report includes intermediate differences, the historical pooled-score digest and alarm identities at the three fixed budgets.
+
+```bash
+python train.py train assets/runs/unified-init --method unified --steps 0 --seed 206
+python tests/native_parity.py --checkpoint assets/runs/unified-init/initial.pt --output assets/runs/unified-init-dev
+```
+
+### Previous candidate comparisons
+
 The first continuous normal-reference verification candidate completed its paired comparison and was marked **DISCARD**. It produced 0.1310% pooled AP against 0.3573% for trained V1. Its implementation is available via `train.py train --method verification`. The frozen evaluation and training outputs are retained locally in `assets/runs/verification-dev/` and `assets/runs/verification/`. [Method, normal learning and paired results](docs/normal-verification.md)
 
 The first candidate comparison uses `assets/runs/v1-dev` as its evaluation parent. After a KEEP, subsequent candidates compare with the latest kept evaluation. Preserve the trained V1 checkpoint and result as the initial reference. The evaluator reports official AP, AUROC, FPR95, recovery and scan-instance coverage at the three inlier FPR ceilings, and paired changes when a parent is supplied. Apply the selection rules in the research protocol and record the decision in the ledger. [Protocol](program.md) · [Ledger](results.tsv)

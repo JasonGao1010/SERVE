@@ -128,15 +128,53 @@ def native_measurements(obs, rows, context=False):
     return torch.cat(columns, 1), patch, points
 
 
-def native_components(model, x, patch):
+def native_components(model, x, patch, extensions=None):
     width = model.native_width
     detail = model.detail(x[:, width : width + 7])
     a = model.embedding(torch.cat((x[:, :width], detail), 1))
     logits = x[:, width + 7 : width + 7 + model.classes]
     physical = x[:, width + 7 + model.classes : width + 15 + model.classes]
-    b, v = model.other_view(a, logits, physical)
-    g, s = model.geometry_transfer(torch.cat((x[:, :width], physical), 1), patch)
-    return a + model.appearance_adapter(a), b + model.appearance_adapter(b), g, s, v
+    b, v = model.other_view(a, logits, physical, None if extensions is None else extensions["variance"])
+    g, s = model.geometry_transfer(torch.cat((x[:, :width], physical), 1), patch,
+                                   None if extensions is None else extensions["geometry"])
+    a, b = a + model.appearance_adapter(a), b + model.appearance_adapter(b)
+    if extensions is not None:
+        a = a + extensions["appearance"]
+        b = b + extensions["alternate"]
+        s = s + extensions["support"].reshape_as(s)
+    return a, b, g, s, v
+
+
+class RegionStatistics(torch.autograd.Function):
+    """Historical FP64 reductions, with derivatives for the selected order statistics.
+
+    Group and rank are discrete. At a tie use the original stable row order as
+    the selected subgradient. A constant group's standard deviation has zero
+    subgradient. All reductions run on CPU in original point order.
+    """
+
+    @staticmethod
+    def forward(ctx, score, group, counts):
+        values = score.detach().numpy()
+        mean = np.bincount(group, weights=values) / counts
+        variance = np.bincount(group, weights=values.astype(np.float64)**2) / counts - mean**2
+        std = np.sqrt(np.maximum(variance, 0))
+        order = np.lexsort((values, group))
+        starts = np.r_[0, np.cumsum(counts[:-1])]
+        ranks = ((counts[:, None] - 1) * np.array([0.25, 0.5, 0.75])).astype(int)
+        selected = order[starts[:, None] + ranks]
+        ctx.save_for_backward(score, *(torch.from_numpy(v) for v in
+                              (group.astype(np.int64, copy=False), counts, mean, std, selected)))
+        return torch.from_numpy(np.column_stack((mean, std, values[selected])).astype(np.float32))
+
+    @staticmethod
+    def backward(ctx, grad):
+        score, group, count, mean, std, selected = ctx.saved_tensors
+        g = grad.double()
+        scaled = torch.where(std > 0, g[:, 1] / std, 0.)
+        derivative = (g[group, 0] + scaled[group] * (score.double() - mean[group])) / count[group]
+        derivative.index_add_(0, selected.flatten(), g[:, 2:].reshape(-1))
+        return derivative.to(score), None, None
 
 
 def region_measurements(xyz, semantic, score, *, voxel=False):
@@ -179,13 +217,11 @@ def region_measurements(xyz, semantic, score, *, voxel=False):
     order = np.argsort(group, kind="stable")
     start = np.r_[0, np.cumsum(counts[:-1])]
     extent = np.maximum.reduceat(xyz[order],start,axis=0) - np.minimum.reduceat(xyz[order],start,axis=0)
-    avg = np.bincount(group, weights=score) / counts
-    var = np.maximum(np.bincount(group, weights=score.astype(np.float64)**2) / counts - avg**2, 0)
-    score_order = np.lexsort((score,group))
-    quantiles = score[score_order[start[:,None] + ((counts[:,None]-1)*np.array([0.25,0.5,0.75])).astype(int)]]
-    group_inputs = np.column_stack((np.log1p(counts), np.log1p(np.linalg.norm(extent[:,:2],axis=1)),
-                                    np.log1p(extent[:,2]), avg, np.sqrt(var), quantiles))
-    return group_inputs.astype(np.float32)[group]
+    shape_features = np.column_stack((np.log1p(counts), np.log1p(np.linalg.norm(extent[:, :2], axis=1)),
+                                      np.log1p(extent[:, 2]))).astype(np.float32)
+    statistics = RegionStatistics.apply(torch.as_tensor(score).cpu(), group, counts)
+    features = torch.cat((torch.from_numpy(shape_features), statistics), dim=1)[group]
+    return features.to(score.device) if torch.is_tensor(score) else features.numpy()
 
 
 class RegionReadout(nn.Module):
@@ -197,11 +233,12 @@ class RegionReadout(nn.Module):
         nn.init.zeros_(self.weights[-1].weight)
         nn.init.zeros_(self.weights[-1].bias)
 
-    def forward(self, point, region):
+    def forward(self, point, region, delta=None):
         # The bounded residual is zero at initialization. The mean and inner
         # quartiles provide four estimates of the region's persistent support.
         representatives = region[:, [3, 5, 6, 7]]
-        shifts = self.weights(torch.cat((point,region),1)).tanh()
+        logits = self.weights(torch.cat((point,region),1))
+        shifts = (logits if delta is None else logits + delta).tanh()
         return point[:,0] + ((representatives-point[:,:1])*shifts).mean(1)
 
 
@@ -229,11 +266,14 @@ class GeometryTransfer(nn.Module):
         nn.init.zeros_(self.excess.weight)
         nn.init.zeros_(self.excess.bias)
 
-    def forward(self, x, patch):
+    def forward(self, x, patch, direction_delta=None):
         x = ((x - self.location) / self.scale).clamp(-16, 16)
         tokens = self.point(patch)
         h = self.hidden(torch.cat((x, tokens.mean(1), tokens.amax(1)), 1))
-        return F.normalize(self.affine(x) + self.direction(h), dim=1), self.excess(h).flatten()
+        direction = self.affine(x) + self.direction(h)
+        if direction_delta is not None:
+            direction = direction + direction_delta
+        return F.normalize(direction, dim=1), self.excess(h).flatten()
 
 
 class OrderedNeighborhood(nn.Module):
@@ -243,7 +283,7 @@ class OrderedNeighborhood(nn.Module):
         super().__init__()
         self.mean_shift = nn.Parameter(torch.zeros((), dtype=torch.float64))
 
-    def forward(self, value, neighbors, valid, maximum=False):
+    def forward(self, value, neighbors, valid, maximum=False, order_weights=None):
         near = torch.as_tensor(neighbors, device=value.device)
         mask = torch.as_tensor(valid, device=value.device)
         values = torch.cat((value[:, None], value[near].masked_fill(~mask, torch.inf)), 1)
@@ -254,7 +294,14 @@ class OrderedNeighborhood(nn.Module):
         else:
             center = 0.5 * (ordered.gather(1, (count - 1) // 2) + ordered.gather(1, count // 2))
         mean = (value[:, None] + value[near].masked_fill(~mask, 0).sum(1, keepdim=True)) / count
-        return (center + self.mean_shift * (mean - center)).flatten()
+        base = center + self.mean_shift * (mean - center)
+        if order_weights is not None:
+            logits, fraction = order_weights
+            invalid = torch.arange(ordered.shape[1], device=value.device) >= count
+            weights = logits.expand_as(ordered).masked_fill(invalid, -torch.inf).softmax(1)
+            learned = (weights * ordered.masked_fill(invalid, 0)).sum(1, keepdim=True)
+            base = base + fraction * (learned - base)
+        return base.flatten()
 
 
 class NormalMemory(nn.Module):
@@ -351,10 +398,13 @@ class TemplateVerifier(nn.Module):
     def pooling_weights(self, z, keys, logits):
         return sum((logits + q).softmax(1) for q in self.context_logits(z, keys)) * 0.5
 
-    def relations(self, x, ids):
+    def relations(self, x, ids, query_delta=None, key_delta=None):
         z = (x - self.mean) / self.scale
         q = self.query(z[:, :-4])
         keys = self.template_keys()[ids]
+        if query_delta is not None:
+            q = q + query_delta
+            keys = keys + key_delta
         distance = self.distance(z[:, -4:, None])
         query = q[:, None, :].expand_as(keys)
         pair = self.match(torch.cat((query * keys, keys - query, distance), dim=-1))
@@ -362,8 +412,8 @@ class TemplateVerifier(nn.Module):
         attention = self.pooling_weights(z, keys, pair[:, :, 1])
         return q, support, attention
 
-    def forward(self, x, ids):
-        q, support, attention = self.relations(x, ids)
+    def forward(self, x, ids, query_delta=None, key_delta=None):
+        q, support, attention = self.relations(x, ids, query_delta, key_delta)
         return self.readout(
             torch.cat((q, (attention * support).sum(1, keepdim=True), support.mean(1, keepdim=True)), 1)
         ).flatten()
@@ -394,18 +444,20 @@ class JointVerifier(nn.Module):
     def forward(self, x, ids, evidence):
         return self.integrate(self.verifier(x, ids), evidence)
 
-    def integrate(self, surprise, evidence):
+    def integrate(self, surprise, evidence, readout=None):
         c = (surprise - self.offset) / self.width
         # R1's fourth (shape) branch is absent, including its learned shift.
         z = torch.cat((evidence, c[:, None], torch.zeros_like(c[:, None])), 1)
         shifts = self.readout.output(self.readout.features(z)).diagonal(dim1=1, dim2=2)
-        return (z[:, 2:5] + shifts[:, :3]).clamp(0, 1).sum(1)
+        values = z[:, 2:5] + shifts[:, :3]
+        terms = values.clamp(0, 1) if readout is None else readout.calibrate(values, slice(0, 3))
+        return terms.sum(1)
 
 
 def shortlist_local(model, enc, context, ranges, ids, joint, error, physical):
     """Verify the four current joint templates with separate appearance and physical queries."""
     memory = model.joint_memory
-    features = model.joint_features(enc["appearance"], enc["geometry"]).double().cpu()
+    features = model.joint_features(enc["appearance"], enc["geometry"], enc.get("joint_residual")).double().cpu()
     query = ((features - memory.center.cpu()) / memory.scale.cpu()) @ memory.transform.cpu()
     distances = torch.cat(
         [
@@ -419,9 +471,58 @@ def shortlist_local(model, enc, context, ranges, ids, joint, error, physical):
     d = (joint - q[3]) / (q[2] - q[0])
     residual = (error - e[3]) / (e[2] - e[0])
     z = torch.stack((torch.zeros_like(d), torch.zeros_like(d), d, residual), 1).float()
-    return torch.cat(
-        [model.shortlist(a, j, c) for a, j, c in zip(x.split(4096), ids.split(4096), z.split(4096))]
-    ).double()
+    scores, states = [], []
+    for start in range(0, len(x), 4096):
+        block = slice(start, start + 4096)
+        inputs, ordered, evidence = x[block], ids[block], z[block]
+        if "atg" in enc:
+            dq, dk, state = model.post_interaction(enc["atg"][block], ordered, context[block],
+                                                   physical[block], ranges[block])
+            response = model.shortlist.verifier(inputs, ordered, dq, dk)
+            scores.append(model.shortlist.integrate(response, evidence, model.extension_readout))
+            states.append(state)
+        else:
+            scores.append(model.shortlist(inputs, ordered, evidence))
+    return torch.cat(scores).double(), torch.cat(states) if states else None
+
+
+class LearnableReadout(nn.Module):
+    """Extend bounded evidence calibration, ordered spatial pooling and region selection.
+
+    Each calibrated channel interpolates between two monotone clipped ramps.
+    The mixing weights include the boundary zero exactly. The first ramp uses
+    the original shifts and scales upstream. Spatial changes are internal to
+    the inherited softmax and tanh, keeping their original ranges.
+    """
+
+    def __init__(self, width):
+        super().__init__()
+        self.mix = nn.Parameter(torch.zeros(4))
+        self.center = nn.Parameter(torch.full((4,), -0.25))
+        self.log_scale = nn.Parameter(torch.full((4,), math.log(1.5)))
+        self.geometry_mix = nn.Parameter(torch.zeros(()))
+        self.order_logits = nn.Parameter(torch.zeros(2, 9, dtype=torch.float64))
+        self.order_mix = nn.Parameter(torch.zeros(2, dtype=torch.float64))
+        self.edge_embed = nn.Linear(width, 16)
+        self.edge_gate = nn.Linear(32, 1, bias=False)
+        self.region_gate = nn.Linear(width, 4)
+        nn.init.zeros_(self.edge_gate.weight)
+        nn.init.zeros_(self.region_gate.weight)
+        nn.init.zeros_(self.region_gate.bias)
+
+    def calibrate(self, z, channels):
+        base = z.clamp(0, 1)
+        scale = self.log_scale[channels].clamp(-8, 8).exp().to(z)
+        other = ((z - self.center[channels].to(z)) / scale).clamp(0, 1)
+        return base + self.mix[channels].clamp(0, 1).to(z) * (other - base)
+
+    def order(self, index):
+        return self.order_logits[index], self.order_mix[index].clamp(0, 1)
+
+    def edge_delta(self, h, rows, neighbors):
+        center, other = h[rows, None], h[neighbors]
+        pair = torch.cat((center * other, other - center), dim=-1)
+        return self.edge_gate(pair).squeeze(-1)
 
 
 class NativeR3(nn.Module):
@@ -490,26 +591,34 @@ class NativeR3(nn.Module):
             surrounding.amax(-1), points[rows, :3].norm(dim=1)[:, None].expand_as(overlap) / 50,
         ), -1)
 
-    def spatial_prediction(self, edges, scores):
-        weights = self.edge_attention(edges).squeeze(-1).softmax(-1)
+    def spatial_prediction(self, edges, scores, delta=None):
+        logits = self.edge_attention(edges).squeeze(-1)
+        weights = (logits if delta is None else logits + delta).softmax(-1)
         return (weights * scores).sum(-1)
 
-    def other_view(self, a, logits, physical):
+    def other_view(self, a, logits, physical, variance_delta=None):
         unit = F.normalize(a, dim=1)
         x = torch.cat((unit, logits, physical), 1)
         correction = self.alternate(((x - self.input_mean) / self.input_scale).clamp(-16, 16))
         # The squared RMS radius can include positive conditional view variance.
-        return F.normalize(unit + correction[:, :48], dim=1), correction[:, 48].clamp_min(0)
+        variance = correction[:, 48]
+        if variance_delta is not None:
+            variance = variance + variance_delta.reshape_as(variance)
+        return F.normalize(unit + correction[:, :48], dim=1), variance.clamp_min(0)
 
     def predict(self, observations, *, evidence=None):
         inputs = native_measurements(observations, np.arange(len(observations.ids)))
         return self.predict_measurements(observations, inputs, evidence=evidence)
 
-    def encode_measurements(self, obs, inputs):
+    def encode_measurements(self, obs, inputs, extensions=None):
         if obs.features.shape[1] != self.native_width or obs.logits.shape[1] != self.classes:
             raise ValueError("Native features or vocabulary differ from this fitted semantic adapter")
         x, patch, points = inputs
-        values = [native_components(self, u, v) for u, v in zip(x.split(8192), patch.split(8192))]
+        values = []
+        for start in range(0, len(x), 8192):
+            block = slice(start, start + 8192)
+            delta = None if extensions is None else {k: v[block] for k, v in extensions.items()}
+            values.append(native_components(self, x[block], patch[block], delta))
         a, b, g, s = (torch.cat([r[j] for r in values]) for j in range(4))
         enc = dict(
             appearance=a,
@@ -530,13 +639,12 @@ class NativeR3(nn.Module):
         pred["slots"] = obs.ids
         return pred
 
-    def excess(self, value, q, index):
+    def excess(self, value, q, index, readout=None):
         # Preserve native scalar promotion before applying an adjustable affine
         # calibration and the inherited positive, bounded support transformation.
         z = (value - q[3]) / (q[2] - q[0])
-        return (
-            z * self.calibration_log_scale[index].to(z).exp() + self.calibration_shift[index].to(z)
-        ).clamp(0, 1)
+        z = z * self.calibration_log_scale[index].to(z).exp() + self.calibration_shift[index].to(z)
+        return z.clamp(0, 1) if readout is None else readout.calibrate(z, 3)
 
     @staticmethod
     def marginal(query, memory, alternate=None):
@@ -578,9 +686,10 @@ class NativeR3(nn.Module):
         ):
             radius, _ = self.marginal(a, self.appearance_memory, alt)
             radius = (radius.square() + enc["view_variance"][start : start + len(a)].double().cpu()).sqrt()
-            start += len(a)
             geo, _ = self.marginal(g, self.geometry_memory)
-            joint, ids = self.joint_memory(self.joint_features(a, g))
+            delta = enc["joint_residual"][start:start + len(a)] if "joint_residual" in enc else None
+            joint, ids = self.joint_memory(self.joint_features(a, g, delta))
+            start += len(a)
             parts.append(
                 torch.stack(
                     (radius.to(device) * self.view_affine[0] + self.view_affine[1], geo.to(device), joint), 1
@@ -590,9 +699,10 @@ class NativeR3(nn.Module):
         radius, geo, joint = torch.cat(parts).T
         return radius, geo, joint, torch.cat(refs)
 
-    def joint_features(self, appearance, geometry):
+    def joint_features(self, appearance, geometry, delta=None):
         a, g = self.shared_scene(appearance, geometry)
-        return torch.cat((F.normalize(appearance, dim=1), F.normalize(geometry, dim=1), a - g), dim=1)
+        features = torch.cat((F.normalize(appearance, dim=1), F.normalize(geometry, dim=1), a - g), dim=1)
+        return features if delta is None else features + delta
 
     def neighbor_residual(self, design, target):
         inputs = torch.as_tensor(design, device=target.device, dtype=torch.float32)
@@ -612,19 +722,26 @@ class NativeR3(nn.Module):
         near, dist = other_neighbors(xyz, 32)
         near, dist = near[:, :8], dist[:, :8]
         scale = np.interp(distance, self.range_centers.cpu().numpy(), self.range_scales.cpu().numpy())
-        smooth = self.neighborhood[0](raw / torch.as_tensor(scale, device=device), near, dist <= 1.0)
-        composed = self.neighborhood[1](smooth, near, dist <= 0.25, maximum=True)
+        readout = getattr(self, "extension_readout", None)
+        order = (None, None) if readout is None else (readout.order(0), readout.order(1))
+        smooth = self.neighborhood[0](raw / torch.as_tensor(scale, device=device), near, dist <= 1.0,
+                                      order_weights=order[0])
+        composed = self.neighborhood[1](smooth, near, dist <= 0.25, maximum=True, order_weights=order[1])
         low, mid, high = torch.quantile(composed, composed.new_tensor([0.25, 0.5, 0.75]))
         if high - low <= 1e-12:
             raise ValueError("Degenerate scan scale")
         appearance = (composed - mid) / (high - low)
         scale_support = enc["estimated_support"]
-        geom = torch.maximum(self.excess(geo, q[2], 0), scale_support)
+        distance_support = self.excess(geo, q[2], 0, readout)
+        geom = torch.maximum(distance_support, scale_support)
+        if readout is not None:
+            mean = (distance_support + scale_support) * 0.5
+            geom = geom + readout.geometry_mix.clamp(0, 1) * (mean - geom)
         design = neighbor_design(sample, enc, np.arange(len(xyz)))
         context = torch.as_tensor(design, device=device, dtype=energy.dtype)
         target = torch.cat([F.normalize(enc[k], dim=1) for k in ("appearance", "geometry")], 1)
         ranges = torch.linalg.vector_norm(sample["xyzi"][:, :3], dim=1)
-        local_score = shortlist_local(
+        local_score, relation = shortlist_local(
             self, enc, context, ranges, ids, joint, self.neighbor_residual(context, target), enc["physical"]
         )
         a = appearance * self.support_gain[0] + self.support_offset[0]
@@ -632,13 +749,18 @@ class NativeR3(nn.Module):
         semantic = energy.argmin(1)
         neighbors = torch.as_tensor(near, device=device, dtype=torch.long)
         probs = (-energy).softmax(1)
+        edge_state = readout.edge_embed(relation) if relation is not None else None
         blocks = []
         for rows in torch.arange(len(xyz), device=device).split(8192):
             ids_near = neighbors[rows]
             edges = self.edge_features(sample["xyzi"], probs, rows, ids_near)
-            blocks.append(self.spatial_prediction(edges, local_score[ids_near]))
+            delta = readout.edge_delta(edge_state, rows, ids_near) if relation is not None else None
+            blocks.append(self.spatial_prediction(edges, local_score[ids_near], delta))
         local = torch.cat(blocks)
         if evidence is not None:
+            evidence.update({k: enc[k] for k in ("appearance", "alternate_appearance", "geometry",
+                                                  "estimated_support", "view_variance", "physical")})
+            evidence.update(reference_context=context, range=ranges)
             evidence["neighbors"] = neighbors
             evidence.update(A=appearance, G=geom, local_score=local_score, spatial=local)
             evidence.update(
@@ -647,9 +769,9 @@ class NativeR3(nn.Module):
         score = (a + g + local).float()
         if self.use_region:
             point = torch.stack((score, a.float(), g.float(), local.float()), 1)
-            region = torch.as_tensor(region_measurements(xyz, semantic.detach().cpu().numpy(),
-                                     score.detach().cpu().numpy(), voxel=self.voxel_control), device=device)
-            score = self.region_readout(point, region)
+            region = region_measurements(xyz, semantic.detach().cpu().numpy(), score, voxel=self.voxel_control)
+            delta = readout.region_gate(relation) if relation is not None else None
+            score = self.region_readout(point, region, delta)
             if evidence is not None:
                 evidence.update(point_before_region=point, region=region)
         return dict(score=score, semantic=semantic, logits=-energy)
@@ -660,6 +782,10 @@ def load_model(path=ACCEPTED, *, init_seed=SEED):
     p.seed_all(init_seed)
     saved = torch.load(path, map_location="cpu", weights_only=True)
     kind = saved.get("kind")
+    if kind == "function-preserving-atg":
+        model = FunctionPreservingATG(saved["native_width"], saved["classes"], width=saved["width"])
+        model.load_state_dict(saved["model"])
+        return model.cuda().eval()
     if kind == "normal-verification":
         model = NormalVerification(saved["native_width"], saved["classes"], modes=saved["modes"],
                                    width=saved["width"])
@@ -1356,6 +1482,178 @@ class SupportEncoders(nn.Module):
         g, scales = self.physical(batch)
         g = g + self.g_reference(g0)
         return a0, g0, ha, self.g_residual(g), a, g, appearance, scales
+
+
+class RelativeMetric(nn.Module):
+    """Change a fitted metric W to W(I+D), with ||D||_2 < 1/2."""
+
+    def __init__(self, width):
+        super().__init__()
+        self.displacement = nn.Parameter(torch.zeros(width, width, dtype=torch.float64))
+
+    def forward(self, original):
+        delta = self.displacement
+        return original + original @ (0.5 * delta / (1 + torch.linalg.vector_norm(delta)))
+
+
+class ScanHierarchy(nn.Module):
+    """Aggregate learned appearance and raw-return states within nested metric cells."""
+
+    def __init__(self, native_width, classes, width):
+        super().__init__()
+        self.appearance = network(native_width + classes + 7, 2 * width, width)
+        self.point = network(6, width, width)
+        self.local = network(2 * width, 2 * width, width)
+        self.appearance_levels = nn.ModuleList(network(2 * width + 4, 2 * width, width) for _ in range(2))
+        self.physical_levels = nn.ModuleList(network(2 * width + 4, 2 * width, width) for _ in range(2))
+
+    def forward(self, observations, inputs):
+        measured, patch, points = inputs
+        # Omit the eight inherited physical moments from the appearance input.
+        appearance = self.appearance(measured[:, :-8])
+        local = []
+        for block in patch.split(2048):
+            fine = self.point(block)
+            local.append(self.local(torch.cat((fine.mean(1), fine.amax(1)), 1)))
+        geometry = torch.cat(local)
+        xyz = observations.xyz
+        for meters, appearance_level, physical_level in zip(
+            (0.35, 1.4), self.appearance_levels, self.physical_levels
+        ):
+            cells = np.floor(xyz.astype(np.float64) / meters).astype(np.int64)
+            cells -= cells.min(0)
+            key = np.ravel_multi_index(cells.T, tuple(cells.max(0) + 1))
+            _, inverse, counts = np.unique(key, return_inverse=True, return_counts=True)
+            order = torch.as_tensor(np.argsort(inverse, kind="stable"), device=points.device)
+            group = torch.as_tensor(inverse, device=points.device)
+            count = torch.as_tensor(counts, device=points.device)
+            features = torch.cat((appearance, geometry, points[:, :3]), 1)
+            mean = torch.segment_reduce(features[order], "mean", lengths=count)[group]
+            a, g, center = mean.split((appearance.shape[1], geometry.shape[1], 3), dim=1)
+            location = torch.cat(((points[:, :3] - center) / meters, count[group, None].log1p()), 1)
+            # Each scale conveys its own surface state and position within the cell.
+            # Appearance and raw geometry stay independent until template interaction.
+            appearance = appearance + appearance_level(torch.cat((appearance, a, location), 1))
+            geometry = geometry + physical_level(torch.cat((geometry, g, location), 1))
+        return torch.stack((appearance, geometry), 1)
+
+
+class FunctionPreservingATG(NativeR3):
+    """One native scoring graph with learned expansions before and after hard retrieval."""
+
+    def __init__(self, native_width, classes, width=64):
+        super().__init__(native_width, classes)
+        self.width = width
+        self.use_region = True
+        self.hierarchy = ScanHierarchy(native_width, classes, width)
+        self.bank_projection = nn.ModuleList(nn.Linear(size, width) for size in (48, 64, 128))
+        self.template_identity = nn.Parameter(torch.randn(3, 512, width) * 0.02)
+        self.template_pool = nn.Parameter(torch.randn(3, width) * 0.02)
+        self.role = nn.Parameter(torch.randn(6, width) * 0.02)
+        self.interaction = attention_block(width, 4)
+        self.expansion = nn.ModuleDict({
+            "appearance": nn.Linear(width, 48), "alternate": nn.Linear(width, 48),
+            "variance": nn.Linear(width, 1), "geometry": nn.Linear(width, 64),
+            "support": nn.Linear(width, 1), "joint_residual": nn.Linear(2 * width, 128),
+        })
+        self.blind_semantic = network(2 * (classes + 1), width, width)
+        self.blind_physical = network(9, width, width)
+        self.blind_query = nn.Linear(2 * width, width)
+        self.query_delta = nn.Linear(width + 1, 64)
+        self.key_delta = nn.Linear(width + 1, 64)
+        self.extension_readout = LearnableReadout(width)
+        self.register_buffer("reference_prior", torch.full((4, 512), 1. / 512))
+        for head in (*self.expansion.values(), self.query_delta, self.key_delta):
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+        for memory, name in self.metric_parameters():
+            size = getattr(memory, name).shape[1]
+            nn.utils.parametrize.register_parametrization(memory, name, RelativeMetric(size))
+            memory.parametrizations[name].original.requires_grad_(False)
+
+    def metric_parameters(self):
+        return ((self.appearance_memory, "metric"), (self.geometry_memory, "metric"),
+                (self.joint_memory, "transform"))
+
+    @classmethod
+    def from_reference(cls, reference, width=64, *, seed=SEED):
+        """Copy the full fitted graph, leaving expansion initialization reproducible."""
+        if type(reference) is not NativeR3 or not reference.use_region or reference.voxel_control:
+            raise ValueError("Unified initialization requires the connected-surface Native R3 model")
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(seed)
+            model = cls(reference.native_width, reference.classes, width)
+        state = model.state_dict()
+        source = reference.state_dict()
+        for key, value in source.items():
+            if key in ("appearance_memory.metric", "geometry_memory.metric", "joint_memory.transform"):
+                module, name = key.split(".")
+                key = f"{module}.parametrizations.{name}.original"
+            state[key] = value
+        model.load_state_dict(state, strict=True)
+        return model.to(reference.input_mean.device).train(reference.training)
+
+    def template_tokens(self):
+        banks = (self.appearance_memory.bank, self.geometry_memory.bank, self.joint_memory.bank)
+        keys = torch.stack([project(bank.float()) for project, bank in zip(self.bank_projection, banks)])
+        keys = keys + self.template_identity + self.role[2:5, None]
+        # One bank-wide normal knowledge token per role, independent of the scan.
+        weights = (keys * self.template_pool[:, None]).sum(2).div(math.sqrt(self.width)).softmax(1)
+        return keys, (keys * weights[:, :, None]).sum(1)
+
+    def pre_interaction(self, tokens, global_templates):
+        roles = tokens + self.role[None, :2]
+        inputs = torch.cat((roles, global_templates.expand(len(tokens), -1, -1)), 1)
+        return self.interaction(inputs)[:, :2]
+
+    def encode_measurements(self, obs, inputs):
+        tokens = self.hierarchy(obs, inputs)
+        _, global_templates = self.template_tokens()
+        tokens = torch.cat([self.pre_interaction(block, global_templates) for block in tokens.split(1024)])
+        a, g = tokens.unbind(1)
+        extensions = {name: self.expansion[name](a) for name in ("appearance", "alternate", "variance")}
+        extensions.update({name: self.expansion[name](g) for name in ("geometry", "support")})
+        for name in ("variance", "support"):
+            extensions[name] = extensions[name].flatten()
+        sample, enc = super().encode_measurements(obs, inputs, extensions=extensions)
+        enc["atg"] = tokens
+        enc["joint_residual"] = self.expansion["joint_residual"](tokens.flatten(1))
+        return sample, enc
+
+    def reference_range_bin(self, ranges):
+        cuts = (self.range_centers[1:] + self.range_centers[:-1]) * 0.5
+        return torch.bucketize(ranges.flatten().contiguous(), cuts.to(ranges))
+
+    def blind_context(self, context, physical, ranges, global_templates):
+        # The semantic and physical inputs are surrounding-cell statistics. Neither
+        # the center coordinate being matched nor its retrieved identities enter.
+        a = self.blind_semantic(context)
+        g = self.blind_physical(torch.cat((physical, ranges.reshape(-1, 1) / 50), 1))
+        tokens = self.pre_interaction(torch.stack((a, g), 1), global_templates)
+        return self.blind_query(tokens.flatten(1))
+
+    def context_distribution(self, context, physical, ranges, keys, global_templates):
+        query = self.blind_context(context, physical, ranges, global_templates)
+        log_prior = self.reference_prior[self.reference_range_bin(ranges)].log()
+        logits = log_prior + (query @ keys[2].T) / math.sqrt(self.width)
+        return query, log_prior, logits
+
+    def context_logits(self, context, physical, ranges):
+        return self.context_distribution(context, physical, ranges, *self.template_tokens())[2]
+
+    def post_interaction(self, tokens, ids, context, physical, ranges):
+        keys, global_templates = self.template_tokens()
+        query, log_prior, logits = self.context_distribution(context, physical, ranges, keys, global_templates)
+        conditional = logits.log_softmax(1)
+        ratio = (log_prior.gather(1, ids) - conditional.gather(1, ids)).unsqueeze(2)
+        # The same interaction weights now verify the four actual retrieved events.
+        # Query-conditioned token copies cannot modify a persistent metric coordinate.
+        joint = torch.cat((tokens, query[:, None] + self.role[5], keys[2][ids]), 1)
+        result = self.interaction(joint)
+        shared = result[:, 2]
+        q_delta = self.query_delta(torch.cat((shared, ratio.mean(1)), 1))
+        k_delta = self.key_delta(torch.cat((result[:, 3:], ratio), 2))
+        return q_delta, k_delta, shared
 
 
 class ComplementaryATG(nn.Module):
@@ -2505,6 +2803,231 @@ def fit_complementary(destination, seed, steps, seconds, resume=None, initializa
         peak_cuda_bytes=torch.cuda.max_memory_allocated(), peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
 
 
+@torch.no_grad()
+def unified_prior(model, reference, host, enrollment):
+    """Estimate the range-conditioned frequency of a uniformly drawn top-four identity."""
+    counts = torch.full_like(model.reference_prior, .5, dtype=torch.float64)
+    for frame, record in enrollment:
+        raw = p.read_normal_record(record)
+        obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
+        rows = p.normal_queries(frame, raw)
+        x, patch, points = native_measurements(obs, rows)
+        a, _, g, _, _ = native_components(reference, x, patch)
+        _, ids = reference.joint_memory(reference.joint_features(a, g))
+        bins = model.reference_range_bin(points[rows, :3].norm(dim=1))
+        indices = (bins[:, None] * counts.shape[1] + ids).flatten().cpu()
+        counts += torch.bincount(indices, minlength=counts.numel()).reshape_as(counts).to(counts) / 4
+    model.reference_prior.copy_(counts / counts.sum(1, keepdim=True))
+
+
+@torch.no_grad()
+def unified_crop(raw, full, world_center):
+    """Use the same physical location across frames. Retain scan-order IDs and full-host features."""
+    rotation, translation = raw["pose"][:3, :3], raw["pose"][:3, 3]
+    center = (world_center - translation) @ rotation
+    radius2 = np.square(full.xyz - center).sum(1)
+    # Keep surrounding observations available to inference, supervise the inner half only.
+    nearest = np.argsort(radius2, kind="stable")[:2048]
+    rows = np.sort(nearest)
+    interior = np.isin(rows, nearest[:len(rows)//2]) & raw["normal"][rows]
+    obs = p.PointObservations(full.xyz[rows], full.ids[rows], full.features[rows], full.logits[rows],
+                              full.vocabulary, None if full.intensity is None else full.intensity[rows])
+    allowed = raw["allowed"][rows]
+    labels = np.where(allowed.any(1), allowed.argmax(1), -1)
+    return obs, labels, interior
+
+
+@torch.no_grad()
+def unified_correspondences(frames, crops, records):
+    """Reuse the three-frame reciprocal plane check before supervising shared surface scores."""
+    parts = []
+    for frame, (obs, _, _), (raw, _) in zip(frames, crops, records):
+        patches = MetricNeighborhoods(obs)
+        normals, valid = [], []
+        for rows in np.array_split(np.arange(len(obs.ids)), math.ceil(len(obs.ids) / 256)):
+            physical = patches.measurements(rows)["physical"][:, 0].cpu().numpy()
+            plane, keep = verification_surface(physical)
+            normals.append(plane)
+            valid.append(keep)
+        rotation, translation = raw["pose"][:3, :3], raw["pose"][:3, 3]
+        parts.append(dict(world=obs.xyz @ rotation.T + translation, normal_world=np.concatenate(normals) @ rotation.T,
+                          surface_valid=np.concatenate(valid), frame=np.full(len(obs.ids), frame)))
+    data = {k: np.concatenate([part[k] for part in parts]) for k in parts[0]}
+    matches = verification_repeats(data, np.concatenate([crop[1] for crop in crops]))
+    first, second = len(crops[0][0].ids), len(crops[1][0].ids)
+    matches = matches[(matches[:, 0] < first) & (matches[:, 1] >= first) & (matches[:, 1] < first+second)]
+    left, right = matches.T
+    right = right - first
+    eligible = crops[0][2][left] & crops[1][2][right]
+    return left[eligible], right[eligible]
+
+
+def unified_metric_drift(current, fixed, rows, widths):
+    """RMS change of each deployed distance in units of its inherited normal interquartile width."""
+    names = ("appearance_radius", "geometry_distance", "joint_distance")
+    differences = torch.stack([(current[k][rows] - fixed[k][rows]) / w for k, w in zip(names, widths)])
+    return differences.square().mean(1).sqrt()
+
+
+def fit_unified(destination, seed, steps, seconds, checkpoint=None):
+    """Fit one stage with fixed reference identities on real normal observations from the optimizer split."""
+    import time
+
+    if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("Use a fresh destination, nonnegative steps and positive finite seconds")
+    if p.digest(APPEARANCE_SOURCE) != APPEARANCE_SOURCE_SHA:
+        raise ValueError("Function-preserving initialization requires the exact connected Native R3 source")
+    reference = load_model(APPEARANCE_SOURCE).eval().requires_grad_(False)
+    model = FunctionPreservingATG.from_reference(reference, seed=seed).eval()
+    device = reference.input_mean.device
+    completed = 0
+    if checkpoint is not None:
+        saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        if (saved.get("kind") != "function-preserving-atg" or saved.get("source_sha256") != APPEARANCE_SOURCE_SHA
+                or saved.get("seed") != seed or steps == 0):
+            raise ValueError("Resume requires a function-preserving checkpoint from this source and seed")
+        model.load_state_dict(saved["model"], strict=True)
+        completed = int(saved["steps"])
+    destination.mkdir(parents=True)
+
+    def save(name, updates):
+        temp = destination / (name + ".tmp")
+        try:
+            torch.save(dict(kind="function-preserving-atg", native_width=model.native_width, classes=model.classes,
+                            width=model.width, model=model.state_dict(), seed=seed, steps=updates,
+                            source_sha256=APPEARANCE_SOURCE_SHA, region_pooling="connected"), temp)
+            temp.replace(destination / name)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    if steps == 0:
+        save("initial.pt", 0)
+        return
+    host = p.FrozenHost()
+    enrollment, _, fit = normal_fit_groups(p.normal_populations()[0])
+    if completed == 0:
+        unified_prior(model, reference, host, enrollment)
+    fit = dict(fit)
+    starts = sorted(i for i in fit if i+1 in fit and i+2 in fit)
+    if not starts:
+        raise ValueError("No consecutive optimizer-frame triple for normal surface supervision")
+    widths = (reference.score_quantiles[1:, 2] - reference.score_quantiles[1:, 0]).detach()
+    if not torch.all(widths > 0):
+        raise ValueError("Invalid source distance widths")
+    # Only the active three scans and their current crop are retained. The host is frozen.
+    parameters = {k: v for k, v in model.named_parameters() if v.requires_grad}
+    optimizer = torch.optim.SGD(parameters.values(), lr=1.e-3)
+    initial = {k: v.detach().cpu().clone() for k, v in parameters.items()}
+    tasks = ("reference", "physical", "appearance", "repeat")
+    counts = {k: dict(proposals=0, accepted=0, observations=0, loss_sum=0.) for k in tasks}
+    group_gradients, seen, last_window = {}, set(), None
+    peak_drift = torch.zeros_like(widths)
+    started = time.perf_counter()
+    for step in range(completed, completed+steps):
+        window = step // len(tasks)
+        # One measured crop shared across four objectives. A checkpoint resumes at the same crop.
+        if last_window != window:
+            rng = np.random.default_rng([seed, window])
+            first = int(rng.choice(starts))
+            frames = (first, first+1, first+2)
+            seen.update(frames)
+            records = []
+            with torch.no_grad():
+                for frame in frames:
+                    raw = p.read_normal_record(fit[frame])
+                    records.append((raw, p.adapted_observations(host, raw["xyzi"], raw["slots"])))
+                raw, full = records[0]
+                center = full.xyz[rng.choice(p.normal_queries(first, raw))]
+                center = center @ raw["pose"][:3, :3].T + raw["pose"][:3, 3]
+                crops = [unified_crop(raw, full, center) for raw, full in records]
+                left, right = unified_correspondences(frames, crops, records)
+                obs, fine, inside = crops[0]
+                rows = np.flatnonzero(inside)
+                rows = np.sort(rng.choice(rows, size=min(128, len(rows)), replace=False))
+                if len(rows) < 2:
+                    raise ValueError("Normal crop lacks two eligible interior observations")
+                fixed = {}
+                reference.predict(obs, evidence=fixed)
+                repeat_target = reference.predict(crops[1][0])["score"][right] if len(left) else None
+                physical = MetricNeighborhoods(obs).measurements(rows)["physical"]
+                measured = physical_targets({"physical": physical}, {"physical": physical.roll(1, 0)})
+                labels = torch.as_tensor(fine[rows], device=device)
+                del records, raw, full, crops
+            last_window = window
+        evidence = {}
+        prediction = model.predict(obs, evidence=evidence)
+        with torch.no_grad():
+            drift_before = unified_metric_drift(evidence, fixed, rows, widths)
+        task = tasks[step % len(tasks)]
+        if task == "reference":
+            # Last column of each of the two surroundings blocks counts occupied neighboring cells.
+            context = evidence["reference_context"][rows]
+            available = (context[:, model.classes] > 0) | (context[:, -1] > 0)
+            logits = model.context_logits(context, evidence["physical"][rows], evidence["range"][rows])
+            terms = -logits.log_softmax(1).gather(1, fixed["reference_ids"][rows]).mean(1)[available]
+        elif task == "physical":
+            geom = evidence["geometry"][rows]
+            d2 = (geom - geom.roll(1, 0)).square().sum(1)
+            valid = measured.isfinite()
+            terms = F.smooth_l1_loss(d2[valid], measured[valid], reduction="none")
+        elif task == "appearance":
+            mapped = labels >= 0
+            a = F.normalize(evidence["appearance"][rows][mapped], dim=1)
+            same = labels[mapped, None] == labels[mapped][None, :]
+            eye = torch.eye(len(a), device=device, dtype=torch.bool)
+            same = same & ~eye
+            valid = same.any(1) & (~same & ~eye).any(1)
+            logits = (a @ a.T) / .2
+            terms = (logits.masked_fill(eye, -torch.inf)[valid].logsumexp(1)
+                     - logits.masked_fill(~same, -torch.inf)[valid].logsumexp(1))
+        else:
+            # Distinct registered observations. The partner's fixed source score anchors its scale and level.
+            terms = (F.smooth_l1_loss(prediction["score"][left], repeat_target, reduction="none")
+                     if repeat_target is not None else prediction["score"].new_empty(0))
+        report = counts[task]
+        if terms.numel():
+            loss = terms.mean()
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(parameters.values(), 5., error_if_nonfinite=True)
+            changed = {k: v.detach().clone() for k, v in parameters.items() if v.grad is not None}
+            for name in changed:
+                group = name.split(".")[0]
+                norm = float(parameters[name].grad.detach().norm())
+                group_gradients[group] = max(group_gradients.get(group, 0.), norm)
+            optimizer.step()
+            with torch.no_grad():
+                proposed = {}
+                model.predict(obs, evidence=proposed)
+                drift = unified_metric_drift(proposed, fixed, rows, widths)
+                # On this observed crop, respect 0.1 source IQR per role. When the current state
+                # already exceeds that budget on a new crop, an update may not increase that error.
+                accepted = torch.isfinite(drift).all() & (drift <= drift_before.clamp_min(.1)).all()
+                if not bool(accepted):
+                    for name, old in changed.items():
+                        parameters[name].copy_(old)
+                peak_drift = torch.maximum(peak_drift, drift if accepted else drift_before)
+            report["accepted"] += int(accepted)
+            report["proposals"] += 1
+            report["observations"] += len(terms)
+            report["loss_sum"] += float(loss.detach())
+        torch.cuda.synchronize(device)
+        if time.perf_counter()-started >= seconds:
+            break
+    updates = {}
+    for name, value in parameters.items():
+        group = name.split(".")[0]
+        updates[group] = updates.get(group, 0.) + (value.detach().cpu()-initial[name]).double().square().sum().item()
+    save("model.pt", step+1)
+    p.write_json(destination / "fit.json", dict(seed=seed, steps=step+1, starting_step=completed,
+                 source_sha256=APPEARANCE_SOURCE_SHA, tasks=counts, enrollment=[i for i, _ in enrollment],
+                 optimizer_frames=sorted(seen), source_distance_rms_budget_iqr=.1,
+                 observed_peak_rms_iqr=peak_drift.tolist(), maximum_clipped_parameter_grad=group_gradients,
+                 group_update_l2={k: math.sqrt(v) for k, v in updates.items()},
+                 crop_returns=2048, inner_returns=1024, primary_queries=128,
+                 optimizer="SGD", learning_rate=.001, gradient_clip=5., seconds=time.perf_counter()-started))
+
+
 class VerificationSampler:
     """Balance normal query classes and frames. Pair geometry within a scan and range stratum."""
     def __init__(self, data, labels, repeats):
@@ -3004,8 +3527,8 @@ if __name__ == "__main__":
         "train", help="Fit a detector on real STU inliers"
     )
     train.add_argument("destination", nargs="?", type=Path, default=p.ROOT / "assets/runs/candidate")
-    train.add_argument("--method", choices=("support", "verification"), default="support",
-                       help="Fit V1 complementary support or continuous normal-reference verification")
+    train.add_argument("--method", choices=("support", "verification", "unified"), default="support",
+                       help="Fit complementary support, normal verification or function-preserving A/T/G")
     train.add_argument("--steps", type=int, default=65536, help="Use 0 to export only the enrolled initial state")
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Start from an enrolled initial.pt or resume training.pt")
@@ -3030,7 +3553,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     p.configure_runtime()
     if args.command == "train":
-        if args.method == "verification":
+        if args.method == "unified":
+            if args.loss_weights is not None or args.initialization is not None:
+                parser.error("Unified A/T/G uses its native reference state and normal relation objectives")
+            fit_unified(args.destination, args.seed, args.steps, args.seconds, args.checkpoint)
+        elif args.method == "verification":
             if any(x is not None for x in (args.checkpoint, args.loss_weights, args.initialization)):
                 parser.error("Verification fits its own normal anchors, references and constraint risks")
             fit_verification(args.destination, args.seed, args.seconds, args.steps)
