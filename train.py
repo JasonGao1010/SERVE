@@ -1607,10 +1607,12 @@ class FunctionPreservingATG(NativeR3):
         return self.interaction(inputs)[:, :2]
 
     def encode_measurements(self, obs, inputs):
-        tokens = self.hierarchy(obs, inputs)
+        independent = self.hierarchy(obs, inputs)
+        a, g = independent.unbind(1)
         _, global_templates = self.template_tokens()
-        tokens = torch.cat([self.pre_interaction(block, global_templates) for block in tokens.split(1024)])
-        a, g = tokens.unbind(1)
+        tokens = torch.cat([self.pre_interaction(block, global_templates) for block in independent.split(1024)])
+        # The two absolute metrics keep their own observation paths even after
+        # fitting. Shared template knowledge changes the joint query and verifier.
         extensions = {name: self.expansion[name](a) for name in ("appearance", "alternate", "variance")}
         extensions.update({name: self.expansion[name](g) for name in ("geometry", "support")})
         for name in ("variance", "support"):
@@ -2804,17 +2806,22 @@ def fit_complementary(destination, seed, steps, seconds, resume=None, initializa
 
 
 @torch.no_grad()
-def unified_prior(model, reference, host, enrollment):
+def unified_prior(model, reference, host, enrollment, seed):
     """Estimate the range-conditioned frequency of a uniformly drawn top-four identity."""
     counts = torch.full_like(model.reference_prior, .5, dtype=torch.float64)
     for frame, record in enrollment:
         raw = p.read_normal_record(record)
-        obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
-        rows = p.normal_queries(frame, raw)
-        x, patch, points = native_measurements(obs, rows)
-        a, _, g, _, _ = native_components(reference, x, patch)
-        _, ids = reference.joint_memory(reference.joint_features(a, g))
-        bins = model.reference_range_bin(points[rows, :3].norm(dim=1))
+        full = p.adapted_observations(host, raw["xyzi"], raw["slots"])
+        rng = np.random.default_rng([seed, frame, 31])
+        center = full.xyz[rng.choice(p.normal_queries(frame, raw))]
+        center = center @ raw["pose"][:3, :3].T + raw["pose"][:3, 3]
+        obs, _, inside = unified_crop(raw, full, center)
+        rows = np.flatnonzero(inside)
+        inputs = native_measurements(obs, np.arange(len(obs.ids)))
+        sample, enc = reference.encode_measurements(obs, inputs)
+        _, ids = reference.joint_memory(reference.joint_features(enc["appearance"], enc["geometry"]))
+        ids = ids[rows]
+        bins = model.reference_range_bin(sample["xyzi"][rows, :3].norm(dim=1))
         indices = (bins[:, None] * counts.shape[1] + ids).flatten().cpu()
         counts += torch.bincount(indices, minlength=counts.numel()).reshape_as(counts).to(counts) / 4
     model.reference_prior.copy_(counts / counts.sum(1, keepdim=True))
@@ -2841,7 +2848,7 @@ def unified_crop(raw, full, world_center):
 def unified_correspondences(frames, crops, records):
     """Reuse the three-frame reciprocal plane check before supervising shared surface scores."""
     parts = []
-    for frame, (obs, _, _), (raw, _) in zip(frames, crops, records):
+    for frame, (obs, _, inside), (raw, _) in zip(frames, crops, records):
         patches = MetricNeighborhoods(obs)
         normals, valid = [], []
         for rows in np.array_split(np.arange(len(obs.ids)), math.ceil(len(obs.ids) / 256)):
@@ -2851,7 +2858,7 @@ def unified_correspondences(frames, crops, records):
             valid.append(keep)
         rotation, translation = raw["pose"][:3, :3], raw["pose"][:3, 3]
         parts.append(dict(world=obs.xyz @ rotation.T + translation, normal_world=np.concatenate(normals) @ rotation.T,
-                          surface_valid=np.concatenate(valid), frame=np.full(len(obs.ids), frame)))
+                          surface_valid=np.concatenate(valid) & inside, frame=np.full(len(obs.ids), frame)))
     data = {k: np.concatenate([part[k] for part in parts]) for k in parts[0]}
     matches = verification_repeats(data, np.concatenate([crop[1] for crop in crops]))
     first, second = len(crops[0][0].ids), len(crops[1][0].ids)
@@ -2906,7 +2913,7 @@ def fit_unified(destination, seed, steps, seconds, checkpoint=None):
     host = p.FrozenHost()
     enrollment, _, fit = normal_fit_groups(p.normal_populations()[0])
     if completed == 0:
-        unified_prior(model, reference, host, enrollment)
+        unified_prior(model, reference, host, enrollment, seed)
     fit = dict(fit)
     starts = sorted(i for i in fit if i+1 in fit and i+2 in fit)
     if not starts:
@@ -2922,6 +2929,7 @@ def fit_unified(destination, seed, steps, seconds, checkpoint=None):
     counts = {k: dict(proposals=0, accepted=0, observations=0, loss_sum=0.) for k in tasks}
     group_gradients, seen, last_window = {}, set(), None
     peak_drift = torch.zeros_like(widths)
+    ordered_changes, membership_changes, checked = 0, 0, 0
     started = time.perf_counter()
     for step in range(completed, completed+steps):
         window = step // len(tasks)
@@ -3002,11 +3010,16 @@ def fit_unified(destination, seed, steps, seconds, checkpoint=None):
                 drift = unified_metric_drift(proposed, fixed, rows, widths)
                 # On this observed crop, respect 0.1 source IQR per role. When the current state
                 # already exceeds that budget on a new crop, an update may not increase that error.
-                accepted = torch.isfinite(drift).all() & (drift <= drift_before.clamp_min(.1)).all()
-                if not bool(accepted):
+                accepted = bool(torch.isfinite(drift).all() & (drift <= drift_before.clamp_min(.1)).all())
+                if not accepted:
                     for name, old in changed.items():
                         parameters[name].copy_(old)
                 peak_drift = torch.maximum(peak_drift, drift if accepted else drift_before)
+                retained = (proposed if accepted else evidence)["reference_ids"][rows]
+                original = fixed["reference_ids"][rows]
+                ordered_changes += int((retained != original).any(1).sum())
+                membership_changes += int((retained.sort(1).values != original.sort(1).values).any(1).sum())
+                checked += len(rows)
             report["accepted"] += int(accepted)
             report["proposals"] += 1
             report["observations"] += len(terms)
@@ -3022,6 +3035,8 @@ def fit_unified(destination, seed, steps, seconds, checkpoint=None):
     p.write_json(destination / "fit.json", dict(seed=seed, steps=step+1, starting_step=completed,
                  source_sha256=APPEARANCE_SOURCE_SHA, tasks=counts, enrollment=[i for i, _ in enrollment],
                  optimizer_frames=sorted(seen), source_distance_rms_budget_iqr=.1,
+                 reference_checks=checked, ordered_identity_changes=ordered_changes,
+                 top_four_membership_changes=membership_changes,
                  observed_peak_rms_iqr=peak_drift.tolist(), maximum_clipped_parameter_grad=group_gradients,
                  group_update_l2={k: math.sqrt(v) for k, v in updates.items()},
                  crop_returns=2048, inner_returns=1024, primary_queries=128,
