@@ -6,6 +6,7 @@ norm of their positive standardized deficits alongside unchanged host semantics.
 """
 
 import argparse
+import hashlib
 import math
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,9 @@ import prepare as p
 from prepare import GRID_SIZE, SEED
 
 ACCEPTED = p.ROOT / "assets/runs/region-repeat/model.pt"
+ACCEPTED_SHA = "d7e523eca37570d3ed4e103fe74e72d10e69badaf0480aec725e25b0e8cc9c33"
+SUPPORT_CONTROLS = ("reference-compatible", "marginal", "donor-context", "donor-reference")
+OBJECTIVE_NAMES = ("disc", "cover", "rel", "support", "pres")
 
 
 def network(inputs, hidden, outputs):
@@ -659,6 +663,16 @@ def load_model(path=ACCEPTED, *, init_seed=SEED):
         model = ComplementaryATG(saved["native_width"], saved["classes"],
                                  inherited=saved["inherited"], modes=saved["modes"])
         model.load_state_dict(saved["model"])
+        # Existing checkpoints fitted their context scales with uniform event mass.
+        model.support.weighted_event = saved.get("weighted_event", False)
+        model.control = saved.get("control", "full")
+        if model.control == "reference-compatible":
+            reference = NativeR3(model.native_width, model.classes)
+            reference.load_state_dict(saved["reference_model"])
+            reference.use_region = True
+            model.reference_readout = reference.requires_grad_(False)
+        elif model.control not in ("full", *SUPPORT_CONTROLS):
+            raise ValueError(f"Unknown support control {model.control}")
         return model.cuda().eval()
     if kind == "unified-atg":
         raise ValueError("This is an archived density checkpoint. Use train.py at revision 36f23ca.")
@@ -687,6 +701,39 @@ def load_model(path=ACCEPTED, *, init_seed=SEED):
     return model
 
 
+def export_control(source, destination, control):
+    """Export one fixed-weight intervention for evaluation with unchanged prepare.py."""
+    if control not in SUPPORT_CONTROLS or destination.exists():
+        raise ValueError("Choose a supported control and a fresh checkpoint path")
+    # An optimizer can atomically replace training.pt. Read and identify one open file.
+    with source.open("rb") as stream:
+        source_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        stream.seek(0)
+        saved = torch.load(stream, map_location="cpu", weights_only=True)
+    if saved.get("kind") != "complementary-support" or saved.get("control", "full") != "full":
+        raise ValueError("A control requires a full complementary-support checkpoint")
+    fields = ("kind", "native_width", "classes", "inherited", "modes", "model",
+              "initialization", "steps", "seed", "loss_weights")
+    payload = {key: saved[key] for key in fields if key in saved}
+    payload.update(control=control, weighted_event=saved.get("weighted_event", False),
+                   source_checkpoint=source_digest)
+    if control == "reference-compatible":
+        if not saved["inherited"] or p.digest(ACCEPTED) != ACCEPTED_SHA:
+            raise ValueError("Reference compatibility requires the accepted appearance coordinate and checkpoint")
+        ref = load_model(ACCEPTED).cpu()
+        for name in ("detail", "embedding", "appearance_adapter"):
+            for key, tensor in getattr(ref, name).state_dict().items():
+                if not torch.equal(tensor, saved["model"][f"encoders.{name}.{key}"]):
+                    raise ValueError("The candidate's fixed appearance coordinate differs from the reference")
+        payload.update(reference_model=ref.state_dict(), reference_checkpoint=ACCEPTED_SHA)
+    with destination.open("xb") as stream:
+        try:
+            torch.save(payload, stream)
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
+
+
 def euclidean_rows(query, bank):
     # Direct differences retain small distances between nearly equal coordinates.
     return torch.cdist(query, bank, compute_mode="donot_use_mm_for_euclid_dist")
@@ -697,6 +744,15 @@ def anchored_distance(base, learned):
     # first derivatives. The mean reproduces the anchor exactly in floating point.
     rms = torch.linalg.vector_norm(torch.stack((base, learned)), dim=0) / math.sqrt(2)
     return torch.where(base == learned, base * .5 + learned * .5, rms)
+
+
+def mode_occupancy(ids, groups, modes):
+    """Count assigned returns and distinct source scans for every bank identity."""
+    scans, inverse = groups.unique(sorted=True, return_inverse=True)
+    counts = torch.bincount(ids * len(scans) + inverse, minlength=modes * len(scans))
+    counts = counts.reshape(modes, len(scans))
+    return dict(points=counts.sum(1).tolist(), scans=(counts > 0).sum(1).tolist(),
+                total_points=len(ids), total_scans=len(scans))
 
 
 class AnchoredMetric(nn.Module):
@@ -747,16 +803,22 @@ class AnchoredMetric(nn.Module):
         self.pooled_spread.fill_(spread if spread > 0 else 1.)
         self.radius.fill_(radius)
         self.spread.fill_(self.pooled_spread.item())
-        individual = 0
-        for mode in winners.unique().tolist():
-            observed = winners == mode
-            if group[observed].unique().numel() >= 20:
-                upper, scale = support_quantiles(distances[observed])
+        coverage = mode_occupancy(winners, group, len(self.anchors))
+        reasons = []
+        for mode, scans in enumerate(coverage["scans"]):
+            reason = "unobserved" if scans == 0 else "fewer_than_20_scans"
+            if scans >= 20:
+                upper, scale = support_quantiles(distances[winners == mode])
+                reason = "zero_mode_iqr"
                 if scale > 0:
                     self.radius[mode], self.spread[mode] = upper, scale
-                    individual += 1
+                    reason = "individual"
+            reasons.append(reason)
+        individual = reasons.count("individual")
         return dict(available=bool(self.available), individual_modes=individual,
-                    pooled_modes=len(self.anchors)-individual, pooled_spread=spread, pooled_estimator=source)
+                    pooled_modes=len(self.anchors)-individual, pooled_spread=spread, pooled_estimator=source,
+                    pooled_radius=radius, occupancy=coverage, scale_reason=reasons,
+                    radius=self.radius.tolist(), spread=self.spread.tolist())
 
 
 def support_quantiles(values):
@@ -822,6 +884,7 @@ class SupportSystem(nn.Module):
     def __init__(self, a_dims, g_dims, width, classes, modes=512):
         super().__init__()
         self.modes, self.classes = modes, classes
+        self.weighted_event = True
         self.a = AnchoredMetric(a_dims, modes)
         self.g = AnchoredMetric(g_dims, modes)
         self.register_buffer("joint_anchors", torch.zeros(modes, a_dims + g_dims))
@@ -857,7 +920,7 @@ class SupportSystem(nn.Module):
         return torch.cat((a0 / math.sqrt(a0.shape[1]), g0 / math.sqrt(g0.shape[1])), 1)
 
     @torch.no_grad()
-    def enroll(self, a0, g0, labels, ranges):
+    def enroll(self, a0, g0, labels, ranges, groups=None):
         labels, ranges = labels.long().flatten(), ranges.flatten()
         if not (len(a0) == len(g0) == len(labels) == len(ranges)) or (
                 (labels < -1) | (labels >= self.classes)).any():
@@ -865,13 +928,16 @@ class SupportSystem(nn.Module):
         if not all(value.isfinite().all() for value in (a0, g0, ranges)):
             raise ValueError("Nonfinite normal enrollment observations")
         joint = self.joint_coordinates(a0, g0)
+        exemplars = []
         for values, bank, tags in ((a0, self.a.anchors, self.class_a),
                                    (g0, self.g.anchors, self.class_g)):
             rows = normal_exemplars(values, labels, self.modes)
             bank.copy_(values[rows])
             tags.copy_(labels[rows])
+            exemplars.append(rows)
         joint_rows = normal_exemplars(joint, labels, self.modes)
         self.joint_anchors.copy_(joint[joint_rows])
+        exemplars.append(joint_rows)
         assignments = []
         for values, bank in ((a0, self.a.anchors), (g0, self.g.anchors), (joint, self.joint_anchors)):
             assignments.append(torch.cat([euclidean_rows(b, bank).argmin(1) for b in values.split(512)]))
@@ -901,8 +967,14 @@ class SupportSystem(nn.Module):
         hist = torch.bincount(bins * self.modes + rid, minlength=4*self.modes).reshape(4, self.modes)
         # Jeffreys smoothing gives every reference positive mass even in an empty range bin.
         self.prior.copy_((hist + .5) / (hist.sum(1, keepdim=True) + self.modes * .5))
-        return dict(templates_per_role=self.modes, pairs=len(observed), represented_classes=len(class_pairs),
-                    occupied_joint=int(rid.unique().numel()), range_cuts=self.range_cuts.tolist())
+        report = dict(templates_per_role=self.modes, pairs=len(observed), represented_classes=len(class_pairs),
+                      occupied_joint=int(rid.unique().numel()), range_cuts=self.range_cuts.tolist())
+        if groups is not None:
+            report["occupancy"] = {
+                role: dict(**mode_occupancy(ids, groups, self.modes), source_frame=groups[rows].tolist(),
+                           source_row=rows.tolist(), source_class=labels[rows].tolist())
+                for role, ids, rows in zip(("appearance", "geometry", "joint"), assignments, exemplars)}
+        return report
 
     @torch.no_grad()
     def fit_marginal_scales(self, a0, g0, group):
@@ -948,7 +1020,7 @@ class SupportSystem(nn.Module):
         return torch.logsumexp(log_probability.gather(1, event), dim=1)
 
     def forward(self, a0, g0, ha, hg, a_token, g_token, joint, ctx, ranges, ctx_valid=None,
-                *, marginals=None, retrieved=None):
+                *, marginals=None, retrieved=None, donor_event=None):
         m = self.marginals(a0, g0, ha, hg) if marginals is None else marginals
         restricted = self.retrieve(a0, g0, m) if retrieved is None else retrieved
         za, zg = m["za"], m["zg"]
@@ -960,13 +1032,27 @@ class SupportSystem(nn.Module):
         # The source token in each conditional is blind to the opposite modality.
         log_g = (a_token @ kg.T / factor).log_softmax(1)
         log_a = (g_token @ ka.T / factor).log_softmax(1)
-        log_joint = (joint @ kr.T / factor - m["joint_distance"] +
-                     log_a[:, self.role_pair[0]] + log_g[:, self.role_pair[1]]).log_softmax(1)
-        event = log_joint.argsort(dim=1, descending=True, stable=True)[:, :min(4, self.modes)]
+        joint_logits = (joint @ kr.T / factor - m["joint_distance"] +
+                        log_a[:, self.role_pair[0]] + log_g[:, self.role_pair[1]])
+        routing = joint_logits if self.weighted_event else joint_logits.log_softmax(1)
+        event = routing.argsort(dim=1, descending=True, stable=True)[:, :min(4, self.modes)]
+        # A randomly retained member of the retrieved set defines a weighted
+        # event. Uniform mass keeps every selected normal explanation present.
+        # Both measures below use exactly the same query-specific memberships.
+        membership = joint_logits.gather(1, event).softmax(1) * .5 + .5 / event.shape[1]
+        if donor_event is not None:
+            event, membership = event[donor_event], membership[donor_event]
         bins = torch.bucketize(ranges.flatten().contiguous(), self.range_cuts)
         log_prior = self.prior[bins].log()
         log_ctx = (log_prior + ctx @ kr.T / factor).log_softmax(1)
-        ratio = self.log_event(log_prior, event) - self.log_event(log_ctx, event)
+        if self.weighted_event:
+            log_weight = membership.log()
+            prior_mass = torch.logsumexp(log_prior.gather(1, event) + log_weight, dim=1)
+            context_mass = torch.logsumexp(log_ctx.gather(1, event) + log_weight, dim=1)
+            ratio = prior_mass - context_mass
+        else:
+            # Checkpoints fitted to the original set-mass witness retain its scale.
+            ratio = self.log_event(log_prior, event) - self.log_event(log_ctx, event)
         if ctx_valid is None:
             ctx_valid = torch.ones_like(ratio, dtype=torch.bool)
         ctx_valid = ctx_valid.reshape(-1).bool()
@@ -978,11 +1064,12 @@ class SupportSystem(nn.Module):
         deficits = torch.cat((av[:, None], gv[:, None], rel), 1).masked_fill(~flags, 0.)
         return dict(score=torch.linalg.vector_norm(deficits.relu(), dim=1), deficits=deficits,
                     available=flags, aid=aid, gid=gid, gap=gap, context_ratio=ratio, context_valid=ctx_valid,
-                    event=event, log_ctx=log_ctx, log_a=log_a, log_g=log_g,
+                    event=event, membership=membership, joint_logits=joint_logits,
+                    log_ctx=log_ctx, log_a=log_a, log_g=log_g,
                     target_event=restricted[2], target_a=m["base_a"].argmin(1),
                     target_g=m["base_g"].argmin(1), za=za, zg=zg, a0=a0, g0=g0, ha=ha, hg=hg)
 
-    def objective(self, out, labels, tau=.5):
+    def objective(self, out, labels, tau=.5, weights=None):
         """Five real-normal objectives, with no independent anomaly classification head."""
         labels = labels.long().flatten()
         if (labels < -1).any() or (labels >= self.classes).any():
@@ -1015,14 +1102,21 @@ class SupportSystem(nn.Module):
         # Use observed opposite-modality assignments and the surrounding-only
         # predictor. The center stream sees the retrieved references directly.
         event = out["target_event"]
-        rel = F.nll_loss(out["log_a"], out["target_a"]) + F.nll_loss(out["log_g"], out["target_g"])
+        a_to_g = F.nll_loss(out["log_g"], out["target_g"])
+        g_to_a = F.nll_loss(out["log_a"], out["target_a"])
         context_rows = out["context_valid"]
+        context = zero
         if context_rows.any():
-            rel = rel - self.log_event(out["log_ctx"][context_rows], event[context_rows]).mean()
+            context = -self.log_event(out["log_ctx"][context_rows], event[context_rows]).mean()
+        rel = g_to_a + a_to_g + context
         pres = (self.a.preservation(out["a0"], out["ha"]) +
                 self.g.preservation(out["g0"], out["hg"]))
-        return dict(loss=disc + cover + rel + support + pres, disc=disc, cover=cover,
-                    rel=rel, support=support, pres=pres)
+        terms = dict(disc=disc, cover=cover, rel=rel, support=support, pres=pres)
+        weights = objective_weights(weights)
+        loss = sum(weights[name] * terms[name] for name in OBJECTIVE_NAMES)
+        return dict(loss=loss, **terms, rel_a_to_g=a_to_g, rel_g_to_a=g_to_a, rel_context=context,
+                    disc_points=valid.sum() if len(covered) > 1 else valid.new_zeros((), dtype=torch.long),
+                    context_points=context_rows.sum())
 
 
 class MetricNeighborhoods:
@@ -1241,17 +1335,21 @@ class SupportEncoders(nn.Module):
         shape = torch.cat((mean, spread, cross_spread, remission), dim=2).flatten(1)
         return a, torch.cat((shape, batch["center"]), 1)
 
-    def forward(self, batch):
-        a0, g0 = self.anchors(batch)
+    def appearance_features(self, batch, a0):
         center = self.semantic(batch["native"])
         neighbors = self.semantic(batch["semantic"])
         valid = F.pad(batch["context_valid"], (1, 0), value=True)
         appearance = self.semantic_attention(torch.cat((center[:, None], neighbors), 1),
                                              src_key_padding_mask=~valid)
+        a = appearance[:, 0] + self.a_reference(a0)
+        return a, appearance, self.a_residual(a)
+
+    def forward(self, batch):
+        a0, g0 = self.anchors(batch)
+        a, appearance, ha = self.appearance_features(batch, a0)
         g, scales = self.physical(batch)
         g = g + self.g_reference(g0)
-        a = appearance[:, 0] + self.a_reference(a0)
-        return a0, g0, self.a_residual(a), self.g_residual(g), a, g, appearance, scales
+        return a0, g0, ha, self.g_residual(g), a, g, appearance, scales
 
 
 class ComplementaryATG(nn.Module):
@@ -1261,6 +1359,7 @@ class ComplementaryATG(nn.Module):
         super().__init__()
         self.native_width, self.classes = native_width, classes
         self.inherited, self.modes = inherited, modes
+        self.control = "full"
         width = 96
         self.encoders = SupportEncoders(native_width, classes, width, inherited)
         self.support = SupportSystem(48, 32, width, classes, modes=modes)
@@ -1270,6 +1369,31 @@ class ComplementaryATG(nn.Module):
         self.context_geometry = network(8, width, width)
         self.context_range = network(1, width, width)
         self.context_norm = nn.LayerNorm(width)
+
+    def predict_reference(self, observations, *, evidence=None):
+        """Use the candidate's first-view appearance inside the accepted operator graph.
+
+        In this comparison both searches and the joint verifier see the adapted
+        first view. The alternate view, physical coordinates, reference banks and
+        spatial operators retain their accepted definitions. Zero residual makes
+        every downstream input identical, including before hard retrieval.
+        """
+        ref = self.reference_readout
+        rows = np.arange(len(observations.ids))
+        sample, enc = ref.encode_measurements(observations, native_measurements(observations, rows))
+        patches = MetricNeighborhoods(observations)
+        adapted = []
+        for start in range(0, len(rows), 256):
+            block = rows[start:start+256]
+            base = enc["appearance"][block]
+            _, _, delta = self.encoders.appearance_features(patches.measurements(block), base)
+            adapted.append(base + delta)
+        enc["appearance"] = torch.cat(adapted)
+        if evidence is not None:
+            evidence["first_view"] = enc["appearance"]
+        result = ref.score_encoded(sample, enc, evidence=evidence)
+        result["slots"] = observations.ids
+        return result
 
     def interact(self, a, g, keys, retrieved, valid):
         # Attention updates query-specific copies. Persistent normal keys and
@@ -1285,7 +1409,7 @@ class ComplementaryATG(nn.Module):
         summary = torch.cat([tokens[:, 0], tokens[:, g_start], *(x.mean(1) for x in spans)], 1)
         return self.joint(summary)
 
-    def forward(self, batch):
+    def forward(self, batch, *, donor_context=None, donor_event=None):
         a0, g0, ha, hg, a, g, appearance, scales = self.encoders(batch)
         marginal = self.support.marginals(a0, g0, ha, hg)
         retrieved = self.support.retrieve(a0, g0, marginal)
@@ -1298,10 +1422,12 @@ class ComplementaryATG(nn.Module):
         # Infer a separate shortlist solely from surrounding returns and range.
         # This invokes the same attention and projection on blind observations,
         # so even hard observed-event retrieval leaves a continuous score path.
-        ctx_a = self.encoders.semantic(batch["semantic"])
-        ctx_g = self.context_geometry(batch["context_geometry"])
+        surroundings = slice(None) if donor_context is None else donor_context
+        ctx_a = self.encoders.semantic(batch["semantic"][surroundings])
+        ctx_g = self.context_geometry(batch["context_geometry"][surroundings])
+        ctx_valid = valid[surroundings]
         r = self.context_range(batch["range"][:, None] / 50)
-        weights = valid.to(r.dtype)
+        weights = ctx_valid.to(r.dtype)
         weights = (weights / weights.sum(1, keepdim=True).clamp_min(1))[:, :, None]
         a_mean = (ctx_a * weights).sum(1) + r
         g_mean = (ctx_g * weights).sum(1) + r
@@ -1313,7 +1439,7 @@ class ComplementaryATG(nn.Module):
         ctx_ids = shortlist((a_mean, g_mean, (a_mean + g_mean) / 2))
         blind_a = torch.cat((a_mean[:, None], ctx_a), 1)
         blind_g = torch.cat((g_mean[:, None], ctx_g), 1)
-        blind_valid = F.pad(valid, (1, 0), value=True).repeat(1, 2)
+        blind_valid = F.pad(ctx_valid, (1, 0), value=True).repeat(1, 2)
         ctx = self.context_norm(self.interact(blind_a, blind_g, keys, ctx_ids, blind_valid))
         # Cross-role conditionals reuse the same trained interaction as the
         # full observation, with the entire target modality absent. Persistent
@@ -1325,20 +1451,83 @@ class ComplementaryATG(nn.Module):
         from_a = self.interact(appearance, r[:, None], keys, a_ids, a_valid)
         from_g = self.interact(r[:, None], g_tokens, keys, g_ids, g_valid)
         return self.support(a0, g0, ha, hg, from_a, from_g, joint, ctx, batch["range"],
-                            valid.any(1), marginals=marginal, retrieved=retrieved)
+                            ctx_valid.any(1), marginals=marginal, retrieved=retrieved, donor_event=donor_event)
 
     def predict(self, observations):
         if observations.features.shape[1] != self.native_width or observations.logits.shape[1] != self.classes:
             raise ValueError("Frozen host dimensions differ from the fitted support model")
-        scores = []
-        if len(observations.ids):
-            patches = MetricNeighborhoods(observations)
-            for start in range(0, len(observations.ids), 256):
-                rows = np.arange(start, min(start + 256, len(observations.ids)))
-                scores.append(self(patches.measurements(rows))["score"])
-        score = torch.cat(scores) if scores else observations.logits.new_empty(0)
-        return dict(score=score, logits=observations.logits,
-                    semantic=observations.logits.argmax(1), slots=observations.ids)
+        n = len(observations.ids)
+        logits = observations.logits
+        scores = logits.new_empty(n)
+        result = dict(score=scores, logits=logits, semantic=logits.argmax(1), slots=observations.ids)
+        is_donor = self.control.startswith("donor-")
+        if is_donor:
+            result["donor_matched"] = np.zeros(n, dtype=bool)
+        if not n:
+            return result
+        if self.control == "reference-compatible":
+            return self.predict_reference(observations)
+        if self.control not in ("full", *SUPPORT_CONTROLS):
+            raise ValueError(f"Unknown support control {self.control}")
+        patches = MetricNeighborhoods(observations)
+        if is_donor:
+            # At most 49 IDs are excluded (center plus three 16-point
+            # patches). A scale with more references always has usable context.
+            # For small clouds match the complete scale-availability pattern.
+            availability = np.full(n, 7 if self.support.rel_available[1] else 0, dtype=np.uint8)
+            if availability[0] and min(map(len, patches.references)) <= 49:
+                for i in range(0, n, 256):
+                    rows = np.arange(i, min(i + 256, n))
+                    valid = patches.measurements(rows)["context_valid"].cpu().numpy()
+                    availability[rows] = valid @ np.array([1, 2, 4], dtype=np.uint8)
+            # Use the identical device, dtype and range calculation as measurements().
+            xyz = torch.as_tensor(patches.xyzi[:, :3], device=logits.device)
+            ranges = torch.linalg.vector_norm(xyz, dim=1)
+            bins = torch.bucketize(ranges, self.support.range_cuts)
+            batches = matched_donor_batches(observations.ids, observations.xyz, ranges.cpu().numpy(),
+                                           bins.cpu().numpy(), availability)
+        else:
+            batches = ((np.arange(i, min(i + 256, n)), None) for i in range(0, n, 256))
+        for rows, donor in batches:
+            args = {}
+            if is_donor:
+                result["donor_matched"][rows] = donor != np.arange(len(rows))
+                key = "donor_context" if self.control == "donor-context" else "donor_event"
+                args[key] = torch.as_tensor(donor, device=logits.device)
+            out = self(patches.measurements(rows), **args)
+            if self.control == "marginal":
+                scores[rows] = torch.linalg.vector_norm(out["deficits"][:, :2].relu(), dim=1)
+            else:
+                scores[rows] = out["score"]
+        return result
+
+
+def matched_donor_batches(slots, xyz, ranges, bins, availability, batch_size=256):
+    """Keep scan-level donor matches fixed under batching and preserve slot identity.
+
+    For each context mask and acquisition bin, split range-sorted returns into windows of at
+    most 64. Half-rotate the azimuth order within a window. Unavailable rows
+    and singletons retain genuine inputs. No labels or scores enter matching.
+    """
+    if batch_size < 64:
+        raise ValueError("Each inference batch must hold a complete 64-return matching window")
+    azimuth = np.arctan2(xyz[:, 1], xyz[:, 0])
+    chunks, permutations, count = [], [], 0
+    for pattern in np.unique(availability):
+        for bucket in np.unique(bins[availability == pattern]):
+            ids = np.flatnonzero((bins == bucket) & (availability == pattern))
+            ids = ids[np.lexsort((slots[ids], ranges[ids]))]
+            for window in np.array_split(ids, math.ceil(len(ids) / 64)):
+                if count + len(window) > batch_size:
+                    yield np.concatenate(chunks), np.concatenate(permutations)
+                    chunks, permutations, count = [], [], 0
+                window = window[np.lexsort((slots[window], azimuth[window]))]
+                index = np.arange(len(window)) + count
+                permutations.append(np.roll(index, len(window) // 2) if pattern else index)
+                chunks.append(window)
+                count += len(window)
+    if chunks:
+        yield np.concatenate(chunks), np.concatenate(permutations)
 
 
 def normal_fit_groups(fit):
@@ -1392,7 +1581,7 @@ def normal_batch(data, rows, device):
 
 
 @torch.no_grad()
-def fit_normal_support(model, enrollment, statistics, stat_frames, device):
+def fit_normal_support(model, enrollment, statistics, bank_frames, stat_frames, device):
     stored, labels, _ = enrollment
     if not model.inherited:
         model.encoders.fit_appearance(torch.from_numpy(stored["native"]).to(device))
@@ -1406,15 +1595,21 @@ def fit_normal_support(model, enrollment, statistics, stat_frames, device):
             g.append(geometry)
         return torch.cat(a), torch.cat(g)
 
+    def scan_groups(labels, frames):
+        per_scan, remainder = divmod(len(labels), len(frames))
+        if remainder or len(set(frames)) != len(frames):
+            raise ValueError("Normal observations lost their source scan identity")
+        return torch.tensor(frames, device=device).repeat_interleave(per_scan)
+
+    if set(bank_frames) & set(stat_frames):
+        raise ValueError("Enrollment and scale observations must come from disjoint scans")
     model.eval()
     a, g = anchors(stored)
     banks = model.support.enroll(a, g, torch.from_numpy(labels).to(device),
-                                 torch.from_numpy(stored["range"]).reshape(-1).to(device))
+                                 torch.from_numpy(stored["range"]).reshape(-1).to(device),
+                                 groups=scan_groups(labels, bank_frames))
     data, stat_labels, _ = statistics
-    per_scan, remainder = divmod(len(stat_labels), len(stat_frames))
-    if remainder:
-        raise ValueError("Scale observations lost their source scan identity")
-    groups = torch.tensor(stat_frames, device=device).repeat_interleave(per_scan)
+    groups = scan_groups(stat_labels, stat_frames)
     a, g = anchors(data)
     margins = model.support.fit_marginal_scales(a, g, groups)
     values = {key: [] for key in ("gap", "context_ratio", "context_valid")}
@@ -1426,22 +1621,107 @@ def fit_normal_support(model, enrollment, statistics, stat_frames, device):
     return dict(templates=banks, marginal_scales=margins, relation_scales=relations)
 
 
-def fit_complementary(destination, seed, steps, seconds, resume=None, initialization=None):
+def objective_weights(values=None):
+    if values is None:
+        return dict.fromkeys(OBJECTIVE_NAMES, 1.)
+    if isinstance(values, dict):
+        if set(values) != set(OBJECTIVE_NAMES):
+            raise ValueError("Expected a weight for each of the five normal objectives")
+        values = [values[key] for key in OBJECTIVE_NAMES]
+    weights = dict(zip(OBJECTIVE_NAMES, map(float, values), strict=True))
+    if not any(weights.values()) or not all(math.isfinite(v) and v >= 0 for v in weights.values()):
+        raise ValueError("Objective weights must be finite and nonnegative with at least one positive weight")
+    return weights
+
+
+class ObjectiveStep:
+    """Measure the five task gradients on one optimizer batch and the ensuing parameter displacement."""
+
+    def __init__(self, model, terms):
+        groups = {}
+        for name, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            parts = name.split(".")
+            role = parts[0]
+            if role == "encoders":
+                role = "geometry" if parts[1] in {"physical", "g_reference", "g_residual"} else "appearance"
+            elif role == "support":
+                role = "metric_" + parts[1] if parts[1] in {"a", "g"} else "templates"
+            elif role in {"interaction", "joint", "role"}:
+                role = "shared_interaction"
+            elif role.startswith("context_"):
+                role = "context"
+            groups.setdefault(role, []).append(param)
+        self.sizes = {role: sum(p.numel() for p in params) for role, params in groups.items()}
+        self.params = [p for params in groups.values() for p in params]
+        self.before = torch.cat([p.detach().flatten() for p in self.params])
+        gradients = []
+        for name in OBJECTIVE_NAMES:
+            # autograd.grad leaves optimizer .grad fields untouched. Unused
+            # parameters contribute zeros in the common parameter coordinate system.
+            derivatives = (torch.autograd.grad(terms[name], self.params, allow_unused=True, retain_graph=True)
+                           if terms[name].requires_grad else [None] * len(self.params))
+            gradients.append(torch.cat([(torch.zeros_like(p) if d is None else d).flatten()
+                                        for p, d in zip(self.params, derivatives)]))
+        self.gradients = torch.stack(gradients)
+
+    @torch.no_grad()
+    def report(self, weights):
+        # AdamW's observed descent includes clipping, moment history and weight decay.
+        # Its cosine with a task gradient is positive for local first-order descent.
+        descent = self.before - torch.cat([p.detach().flatten() for p in self.params])
+        vectors = torch.cat((self.gradients, descent[None]), dim=0)
+        grams = {}
+        for (role, _), part in zip(self.sizes.items(), vectors.split(list(self.sizes.values()), dim=1)):
+            part = part.double()
+            grams[role] = (part @ part.T).cpu().numpy()
+        grams["all"] = sum(grams.values())
+        reports = {}
+        for role, gram in grams.items():
+            norms = np.sqrt(np.diag(gram).clip(0))
+            def cosine(i, j):
+                denominator = norms[i] * norms[j]
+                return float(np.clip(gram[i, j] / denominator, -1, 1)) if denominator > 0 else None
+            reports[role] = dict(
+                gradient_norm={name: float(norms[i]) for i, name in enumerate(OBJECTIVE_NAMES)},
+                weighted_gradient_norm={name: float(norms[i] * weights[name]) for i, name in enumerate(OBJECTIVE_NAMES)},
+                gradient_cosine={f"{left}/{right}": cosine(i, j) for i, left in enumerate(OBJECTIVE_NAMES)
+                                 for j, right in enumerate(OBJECTIVE_NAMES) if j > i},
+                update_norm=float(norms[-1]),
+                descent_cosine={name: cosine(i, -1) for i, name in enumerate(OBJECTIVE_NAMES)})
+        return reports
+
+
+def fit_complementary(destination, seed, steps, seconds, resume=None, initialization=None, loss_weights=None):
     """Fit one declared normal-only candidate. Formal development evaluation is separate."""
     import resource
     import time
 
-    if destination.exists() or steps < 1 or not math.isfinite(seconds) or seconds <= 0:
-        raise ValueError("Use a fresh destination and a positive finite fit allocation")
+    if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0 or (resume and steps == 0):
+        raise ValueError("Use a fresh destination, positive finite seconds, and positive steps for a resume")
     saved = torch.load(resume, map_location="cpu", weights_only=True) if resume else None
+    weights = objective_weights(loss_weights)
+    if initialization == "reference":  # Legacy spelling for partial appearance transfer.
+        initialization = "appearance-transfer"
     if saved is not None:
-        if saved.get("kind") != "complementary-support" or saved.get("seed") != seed or "optimizer" not in saved:
-            raise ValueError("Resume requires a complementary training checkpoint from the same seed")
-        if initialization is not None and initialization != saved["initialization"]:
+        enrolled = saved.get("stage") == "enrolled" and saved.get("steps") == 0
+        if (saved.get("kind") != "complementary-support" or saved.get("seed") != seed
+                or saved.get("control", "full") != "full" or not (enrolled or "optimizer" in saved)):
+            raise ValueError("Resume requires an enrolled or optimizer checkpoint from the same seed")
+        previous_weights = objective_weights(saved.get("loss_weights"))
+        if "optimizer" in saved and loss_weights is not None and weights != previous_weights:
+            raise ValueError("Objective weights cannot change when resuming an optimizer")
+        if loss_weights is None:
+            weights = previous_weights
+        saved_init = saved["initialization"]
+        if saved_init == "reference":
+            saved_init = "appearance-transfer"
+        if initialization is not None and initialization != saved_init:
             raise ValueError("Initialization cannot change when resuming")
-        initialization = saved["initialization"]
-    initialization = initialization or "reference"
-    if initialization not in {"reference", "independent"}:
+        initialization = saved_init
+    initialization = initialization or "appearance-transfer"
+    if initialization not in {"appearance-transfer", "independent"}:
         raise ValueError("Unknown initialization")
 
     p.seed_all(seed)
@@ -1459,25 +1739,30 @@ def fit_complementary(destination, seed, steps, seconds, resume=None, initializa
         widths = bank_data[2]
         if scale_data[2] != widths:
             raise ValueError("Native interface changed between template and scale groups")
-        if initialization == "reference":
+        if initialization == "appearance-transfer":
+            if p.digest(ACCEPTED) != ACCEPTED_SHA:
+                raise ValueError("Accepted appearance transfer checkpoint changed")
             model = load_model(ACCEPTED, init_seed=seed).to_complementary(modes=modes).to(device)
         else:
             model = ComplementaryATG(*widths, modes=modes).to(device)
         if widths != (model.native_width, model.classes):
             raise ValueError("Reference and frozen normal observations disagree on the native interface")
-        enrollment_report = fit_normal_support(model, bank_data, scale_data, populations["scale"], device)
+        enrollment_report = fit_normal_support(model, bank_data, scale_data, populations["enrollment"],
+                                               populations["scale"], device)
         del bank_data, scale_data
     else:
-        if saved["populations"] != populations or saved["inherited"] != (initialization == "reference"):
+        if saved["populations"] != populations or saved["inherited"] != (initialization == "appearance-transfer"):
             raise ValueError("Normal fit populations or initialization changed since the checkpoint")
         widths = (saved["native_width"], saved["classes"])
         model = ComplementaryATG(*widths, inherited=saved["inherited"], modes=modes).to(device)
         model.load_state_dict(saved["model"])
+        model.support.weighted_event = saved.get("weighted_event", False)
         enrollment_report = saved["enrollment"]
 
     destination.mkdir(parents=True)
-    metadata = dict(kind="complementary-support", native_width=widths[0], classes=widths[1],
-                    modes=modes, inherited=initialization == "reference", initialization=initialization)
+    metadata = dict(kind="complementary-support", native_width=widths[0], classes=widths[1], loss_weights=weights,
+                    modes=modes, inherited=model.inherited, initialization=initialization,
+                    weighted_event=model.support.weighted_event)
     def save(name, step, **extra):
         path = destination / name
         tmp = path.with_suffix(".tmp")
@@ -1488,7 +1773,10 @@ def fit_complementary(destination, seed, steps, seconds, resume=None, initializa
             tmp.unlink(missing_ok=True)
 
     if saved is None:
-        save("initial.pt", 0)
+        save("initial.pt", 0, stage="enrolled", populations=populations, enrollment=enrollment_report,
+             torch_rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state(device))
+        if steps == 0:
+            return
     fit_data, fit_labels, fit_widths = normal_measurements(optimizer_scans, host)
     probe_data, probe_labels, probe_widths = normal_measurements(probe, host)
     del host
@@ -1498,10 +1786,13 @@ def fit_complementary(destination, seed, steps, seconds, resume=None, initializa
     optimizer = torch.optim.AdamW((v for v in model.parameters() if v.requires_grad),
                                   lr=0.00025, weight_decay=0.01)
     previous_steps = 0
+    objective_steps = []
     if saved is not None:
-        optimizer.load_state_dict(saved["optimizer"])
+        if "optimizer" in saved:
+            optimizer.load_state_dict(saved["optimizer"])
+            rng.bit_generator.state = saved["rng"]
         previous_steps = saved["steps"]
-        rng.bit_generator.state = saved["rng"]
+        objective_steps = saved.get("objective_steps", [])
         torch.set_rng_state(saved["torch_rng"])
         torch.cuda.set_rng_state(saved["cuda_rng"], device)
         del saved
@@ -1543,13 +1834,17 @@ def fit_complementary(destination, seed, steps, seconds, resume=None, initializa
                 result["marginal_modes"][name] = {
                     key: np.bincount(ids[mask], minlength=modes).tolist() for key, mask in
                     (("selected", slice(None)), ("available", available[:, j]), ("positive_deficits", positive[:, j]))}
+                scan_mode = (rows // 4096) * modes + ids
+                result["marginal_modes"][name]["distinct_scans"] = np.bincount(
+                    np.unique(scan_mode) % modes, minlength=modes).tolist()
+            result["scans"] = int(np.unique(rows // 4096).size)
         return result
 
     before = {n: v.detach().cpu().clone() for n, v in model.named_parameters() if v.requires_grad}
     def role(name):
         return ".".join(name.split(".")[:2])
     gradients = {role(n): 0. for n in before}
-    history = [dict(step=previous_steps, optimizer_seconds=0., probe=diagnose(probe_rows))]
+    history = [dict(step=previous_steps, optimizer_seconds=0., probe=diagnose(probe_rows, detailed=True))]
     prep = time.perf_counter() - start
     elapsed = last_report = 0.
     for local_step in range(1, steps + 1):
@@ -1561,9 +1856,19 @@ def fit_complementary(destination, seed, steps, seconds, resume=None, initializa
             group["lr"] = 0.00025 * min(step / 128, 1.)
         optimizer.zero_grad(set_to_none=True)
         output = model(normal_batch(fit_data, rows, device))
-        terms = model.support.objective(output, torch.from_numpy(fit_labels[rows]).to(device))
+        terms = model.support.objective(output, torch.from_numpy(fit_labels[rows]).to(device), weights=weights)
+        # Geometrically spaced diagnostics reuse this exact training batch and graph.
+        # Charge their extra backwards to wall time outside the optimizer-time budget.
+        measurement = None
+        diagnostic_seconds = 0.
+        if step in (1, 8, 32, 128, 512, 2048, 8192, 32768, 65536) or local_step in (1, steps):
+            torch.cuda.synchronize()
+            diagnostic_start = time.perf_counter()
+            measurement = ObjectiveStep(model, terms)
+            torch.cuda.synchronize()
+            diagnostic_seconds = time.perf_counter() - diagnostic_start
         terms["loss"].backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 5., error_if_nonfinite=True)
+        preclip_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 5., error_if_nonfinite=True)
         if local_step in (1, 8, 32, 128) or local_step % 512 == 0:
             for name, param in model.named_parameters():
                 if param.grad is not None:
@@ -1571,16 +1876,23 @@ def fit_complementary(destination, seed, steps, seconds, resume=None, initializa
                     gradients[key] = max(gradients[key], param.grad.detach().norm().item())
         optimizer.step()
         torch.cuda.synchronize()
-        elapsed += time.perf_counter() - begin
+        elapsed += time.perf_counter() - begin - diagnostic_seconds
+        if measurement is not None:
+            diagnostic_start = time.perf_counter()
+            entry = dict(step=step, points=len(rows), objectives={k: v.detach().item() for k, v in terms.items()},
+                         preclip_norm=preclip_norm.item(), clip_limit=5., groups=measurement.report(weights))
+            entry["measurement_seconds"] = diagnostic_seconds + time.perf_counter() - diagnostic_start
+            objective_steps.append(entry)
+            del measurement
         if local_step == 1 or elapsed - last_report >= 60 or elapsed >= seconds or local_step == steps:
-            diagnostic = diagnose(probe_rows)
+            diagnostic = diagnose(probe_rows, detailed=(elapsed >= seconds or local_step == steps))
             history.append(dict(step=step, optimizer_seconds=elapsed, probe=diagnostic,
                                 objectives={k: float(v.detach()) for k, v in terms.items()}))
             print(f"Complementary support update {step}, optimizer {elapsed:.1f}s, "
                   f"normal probe score {diagnostic['mean_score']:.4f}", flush=True)
             save("training.pt", step, optimizer=optimizer.state_dict(), rng=rng.bit_generator.state,
                  torch_rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state(device),
-                 enrollment=enrollment_report, populations=populations)
+                 enrollment=enrollment_report, populations=populations, objective_steps=objective_steps)
             last_report = elapsed
         if elapsed >= seconds:
             break
@@ -1591,6 +1903,7 @@ def fit_complementary(destination, seed, steps, seconds, resume=None, initializa
             changes[role(name)] += float((param.detach().cpu() - before[name]).square().sum())
     save("model.pt", step)
     p.write_json(destination / "fit.json", dict(seed=seed, steps=local_step, cumulative_steps=step,
+        loss_weights=weights, objective_steps=objective_steps,
         initialization=initialization, enrollment=enrollment_report, scans=populations, batch=batch_size,
         template_points=len(enrollment)*1024, scale_points=len(statistics)*1024, optimizer_points=len(fit_labels),
         probe_points=len(probe_labels), mapped_fit=int((fit_labels >= 0).sum()),
@@ -1641,12 +1954,18 @@ if __name__ == "__main__":
         "train", help="Fit complementary support on real STU inliers"
     )
     train.add_argument("destination", nargs="?", type=Path, default=p.ROOT / "assets/runs/candidate")
-    train.add_argument("--steps", type=int, default=65536)
+    train.add_argument("--steps", type=int, default=65536, help="Use 0 to export only the enrolled initial state")
     train.add_argument("--seconds", type=float, default=1800)
-    train.add_argument("--checkpoint", type=Path, help="Resume a complementary-support training.pt")
-    train.add_argument("--initialization", choices=("reference", "independent"),
-                       help="Use accepted appearance coordinates (default) or independent normal initialization")
+    train.add_argument("--checkpoint", type=Path, help="Start from an enrolled initial.pt or resume training.pt")
+    train.add_argument("--loss-weights", type=float, nargs=5, metavar=tuple(name.upper() for name in OBJECTIVE_NAMES),
+                       help="Declared loss weights (default: all ones; resume reuses checkpoint weights)")
+    train.add_argument("--initialization", choices=("appearance-transfer", "independent", "reference"),
+                       help="Transfer only first-view appearance (default) or use independent normal initialization")
     train.add_argument("--seed", type=int, default=SEED)
+    control = commands.add_parser("control", help="Export a fixed-weight comparison for the official evaluator")
+    control.add_argument("source", type=Path)
+    control.add_argument("output", type=Path)
+    control.add_argument("--view", required=True, choices=SUPPORT_CONTROLS)
     score = commands.add_parser("evaluate", help="Evaluate on fixed Dev-192 with sampled normal calibration")
     score.add_argument("destination", nargs="?", type=Path, default=p.ROOT / "assets/runs/evaluation")
     score.add_argument("--parent", type=Path, help="Completed parent evaluation for paired comparisons")
@@ -1659,7 +1978,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     p.configure_runtime()
     if args.command == "train":
-        fit_complementary(args.destination, args.seed, args.steps, args.seconds, args.checkpoint, args.initialization)
+        fit_complementary(args.destination, args.seed, args.steps, args.seconds, args.checkpoint,
+                          args.initialization, args.loss_weights)
+    elif args.command == "control":
+        export_control(args.source, args.output, args.view)
     elif args.command == "evaluate":
         p.evaluate(load_model(args.checkpoint), args.checkpoint, args.destination, args.parent)
     else:

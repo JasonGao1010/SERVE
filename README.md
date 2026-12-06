@@ -19,7 +19,7 @@ The accepted checkpoint is `assets/runs/region-repeat/model.pt` (SHA-256 `d7e523
 
 The active research implementation follows **Template-guided Complementary Support Learning**. The frozen semantic host supplies native features and logits. An appearance encoder and a raw-return geometry encoder retrieve independent normal templates. Shared interaction uses center observations, neighboring structure and template identities to assess their relationship. Four signed deficits measure appearance, geometry, the extra cost of an observed normal pairing and the surrounding context's support for the retrieved event. Each point's anomaly score is the Euclidean norm of their positive parts. Native semantics and slot order pass through unchanged. [Method and derivation](docs/category-support.md)
 
-**Autonomous research is paused.** The candidate has no trained checkpoint or measured AP from this implementation. The 48.0015% result and default prediction checkpoint belong to the accepted reference.
+**Review status.** This revision has normal-data diagnostics and regression checks. The candidate has no trained research checkpoint or measured Dev-192 AP. The 48.0015% result and default prediction checkpoint belong to the accepted reference.
 
 ## Usage
 
@@ -32,15 +32,35 @@ python train.py predict SCAN.bin OUTPUT.scores --native-output OUTPUT.npz
 
 The input is little-endian float32 XYZI. The output has one float32 score per original slot, with zero in empty slots. The optional NPZ also stores observed slot IDs, native logits, semantic predictions and scores. An existing host can call `load_model(checkpoint).predict(observations)` with point-aligned observations under `torch.inference_mode()`.
 
-Once a research run is authorized, the fitting and formal evaluation entry points are
+For a future authorized comparison, first export the enrolled state with zero optimizer updates. Fit the candidate starting from that exact checkpoint. Commands below assume fresh output paths and the original seed.
 
 ```bash
-python train.py train assets/runs/complementary --initialization reference --seed 206 --seconds 1800
+python train.py train assets/runs/enrolled --initialization appearance-transfer --steps 0 --seed 206
+python prepare.py evaluate assets/runs/enrolled-dev \
+    --checkpoint assets/runs/enrolled/initial.pt --parent assets/runs/region-repeat-dev
+python train.py train assets/runs/complementary --checkpoint assets/runs/enrolled/initial.pt --seed 206 --seconds 1800
 python prepare.py evaluate assets/runs/complementary-dev \
-    --checkpoint assets/runs/complementary/model.pt --parent assets/runs/region-repeat-dev
+    --checkpoint assets/runs/complementary/model.pt --parent assets/runs/enrolled-dev
 ```
 
-Use fresh output directories. A fresh reference-initialized fit transfers the accepted first-view appearance encoder. Use `--initialization independent` for the normal-only alternative without inherited enhancement weights. The fit exports `initial.pt` after enrollment and scale estimation, `model.pt` after learning, and `training.pt` with optimizer and sampling state. Use `python train.py train NEW_DIRECTORY --checkpoint PATH/training.pt --seed ORIGINAL_SEED` to continue the same fit. The zero-update checkpoint is independently evaluable with the same fixed command. The retired conditional-density training and its checkpoints can be reproduced with the source at `36f23ca`.
+| Comparison | Checkpoint or view | Interpretation |
+|---|---|---|
+| Accepted reference | `assets/runs/region-repeat/model.pt` | Fixed measured 48.0015% AP |
+| Function-preserving control | `reference-compatible` from `initial.pt` | Candidate appearance residual inside the accepted graph, exactly zero at initialization |
+| Enrolled full candidate | `initial.pt` | New representations, templates, relations and readout before gradient updates |
+| Learned full candidate | `model.pt` | Effect of training relative to that same enrolled state |
+| Independent supports | `marginal` from `model.pt` | Retains A and G, removes both relational constraints |
+| Matched relation controls | `donor-context`, `donor-reference` from `model.pt` | Replace surrounding evidence or the retrieved weighted event separately, with fixed model parameters |
+
+Export a control and use the same official evaluator. For a trained intervention the parent is the full trained evaluation. For the zero-update compatible control use the accepted evaluation as its parent.
+
+```bash
+python train.py control assets/runs/complementary/model.pt assets/runs/complementary/donor-context.pt --view donor-context
+python prepare.py evaluate assets/runs/donor-context-dev \
+    --checkpoint assets/runs/complementary/donor-context.pt --parent assets/runs/complementary-dev
+```
+
+Use `--initialization independent` to fit a native appearance projection from normal enrollment scans. `appearance-transfer` is the default, and the older spelling `reference` is accepted for compatibility. To resume optimizer state, use `--checkpoint PATH/training.pt` with the original seed. The five entries of `--loss-weights` correspond to discrimination, coverage, relations, full support and metric preservation. Pre-update and trained checkpoints use the same readout and fitted scales. The archived density implementation is available at `36f23ca`. [Normal template coverage](docs/normal-coverage.md)
 
 ## Workspace
 

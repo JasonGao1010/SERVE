@@ -1,9 +1,5 @@
 # Autonomous LiDAR anomaly research
 
-## Execution status
-
-Autonomous research is paused. The workspace implements the supplied complementary-support derivation. Training, normal enrollment for a research checkpoint, formal evaluation, candidate selection and independent confirmation await a separate start request. The commands and budgets below apply once a campaign is authorized.
-
 ## Goal
 
 Reach at least **70.0% official pooled AP on fixed Dev-192**, starting from the current accepted model. Maximize AP subject to the architecture, supervision and input contract below. This is a development target, not a claim about full validation, hidden testing or generalization. A numerical target is necessary but insufficient for completion: the architecture must also satisfy the final-model requirements. Never optimize an alternative metric in place of AP. Preserve useful low-false-alarm recovery, calibration and practical inference cost; do not trade away the research contribution for a score.
@@ -29,6 +25,12 @@ Retrieve a normal mode across every eligible identity in each modality. Each exa
 Joint learning uses smooth class-restricted compatibility energies for mapped normals, absolute coverage for all eligible normals, both directions of genuine reference correspondence, the context event, the smooth full-support cost and preservation of normal metric structure. Keep fit-derived tolerances and assignment targets fixed across each comparison. Measure template utilization, coverage of rare and unmapped inliers, leakage paths, gradient reach and actual parameter updates. Compare genuine against matched donor inputs and fully joint against partially frozen optimization as needed.
 
 Keep the exact accepted reference state, the enrolled relaxation state before gradient updates and the learned relaxation state separately identifiable. Verify per-point reference equivalence on the permitted interface. The new raw physical representation, template enrollment, relation computation and readout can all change ranking at the transition. Only a matched ablation can isolate the effect of one of these changes. Record what is inherited and compare with independent normal initialization. Density and reconstruction experiments remain archived. The equations, AP conditions and limitations are in [the method derivation](docs/category-support.md).
+
+### First attribution comparisons
+
+Use the accepted connected-surface result as the fixed baseline. For a fresh appearance-transfer candidate, export the enrolled zero-update state, measure it against that baseline, and compare the trained candidate to **that same enrolled checkpoint** with paired returns. The reference-compatible view retains the accepted spatial readout, geometry and banks and injects the candidate's first-view appearance residual before retrieval. At zero residual it gives the exact accepted function. The nonnegative four-deficit score has its own zero-update ranking.
+
+From the same trained checkpoint compare the full score with the marginal-only score, the matched donor-context score and the matched donor-reference score. Change one evidence source per comparison. Use the fixed evaluator and its normal calibration protocol in each case. Review per-template scale support, matching coverage, loss magnitudes, per-term gradients and actual optimizer updates alongside AP. The first comparison isolates the aggregate transition in representation, templates and readout. The trained-versus-enrolled comparison isolates learning conditional on that transition.
 
 ## Strong unified architecture research
 
