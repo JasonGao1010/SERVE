@@ -15,24 +15,32 @@ The accepted model adds a learned connected-surface readout to Native R3 with sp
 
 The accepted checkpoint is `assets/runs/region-repeat/model.pt` (SHA-256 `d7e523eca37570d3ed4e103fe74e72d10e69badaf0480aec725e25b0e8cc9c33`, candidate source `1c81a1c`). Complete Dev-192 AP is 48.0015%, AUROC is 98.7898% and FPR95 is 5.8106%. At 1,889 false alarms the model recovered 3,728 anomaly returns across 133 scan-instances. The paired AP change from spatial attention was +0.2995 percentage points (95% sequence interval +0.0691 to +0.4077). The development target is 70.0%.
 
-The active design discussion is [learning complementary evidence for category support](docs/category-support.md). Density training commands below reproduce the archived experiment.
+## Complementary support candidate
 
-## Run
+The active research implementation follows **Template-guided Complementary Support Learning**. The frozen semantic host supplies native features and logits. An appearance encoder and a raw-return geometry encoder retrieve independent normal templates. Shared interaction uses center observations, neighboring structure and template identities to assess their relationship. Four signed deficits measure appearance, geometry, the extra cost of an observed normal pairing and the surrounding context's support for the retrieved event. Each point's anomaly score is the Euclidean norm of their positive parts. Native semantics and slot order pass through unchanged. [Method and derivation](docs/category-support.md)
 
-Use the CUDA environment in `requirements.txt`, the frozen host and current enhancement weights above and STU under `~/Data/STU` (override with `STU_ROOT`). From the project root on this machine:
+**Autonomous research is paused.** The candidate has no trained checkpoint or measured AP from this implementation. The 48.0015% result and default prediction checkpoint belong to the accepted reference.
+
+## Usage
+
+The commands use the CUDA environment in `requirements.txt`, the frozen host above and STU under `~/Data/STU` (overridable with `STU_ROOT`). Prediction on an individual scan uses the accepted reference by default.
 
 ```bash
 source ~/Study/CVPR/.venv/bin/activate
-python prepare.py
 python train.py predict SCAN.bin OUTPUT.scores --native-output OUTPUT.npz
-python train.py train assets/runs/unified-density --seed 206 --seconds 1800
-python prepare.py evaluate assets/runs/unified-density-dev \
-    --checkpoint assets/runs/unified-density/model.pt --parent assets/runs/region-repeat-dev
 ```
 
-Use fresh output paths. Prediction reads little-endian float32 XYZI, writes a float32 score per input slot and fills empty slots with zero. The optional NPZ stores observed slot IDs, logits, semantic classes and scores. With point-aligned observations from an existing host, call `load_model().predict(observations)` under `torch.inference_mode()` for independent enhancement inference.
+The input is little-endian float32 XYZI. The output has one float32 score per original slot, with zero in empty slots. The optional NPZ also stores observed slot IDs, native logits, semantic predictions and scores. An existing host can call `load_model(checkpoint).predict(observations)` with point-aligned observations under `torch.inference_mode()`.
 
-Training builds the unified A/T/G candidate from official STU inliers. Its checkpoint is independent of the accepted detector. A saved `training.pt` resumes the same optimizer, templates and sampling stream with `train --checkpoint` and the original seed. The earlier connected-surface training recipe is available at revision `1c81a1c`. Prediction defaults to the accepted checkpoint. Evaluation runs the sampled normal calibration and complete Dev-192, retaining eligible scores for paired comparisons. Large assets stay local.
+Once a research run is authorized, the fitting and formal evaluation entry points are
+
+```bash
+python train.py train assets/runs/complementary --initialization reference --seed 206 --seconds 1800
+python prepare.py evaluate assets/runs/complementary-dev \
+    --checkpoint assets/runs/complementary/model.pt --parent assets/runs/region-repeat-dev
+```
+
+Use fresh output directories. A fresh reference-initialized fit transfers the accepted first-view appearance encoder. Use `--initialization independent` for the normal-only alternative without inherited enhancement weights. The fit exports `initial.pt` after enrollment and scale estimation, `model.pt` after learning, and `training.pt` with optimizer and sampling state. Use `python train.py train NEW_DIRECTORY --checkpoint PATH/training.pt --seed ORIGINAL_SEED` to continue the same fit. The zero-update checkpoint is independently evaluable with the same fixed command. The retired conditional-density training and its checkpoints can be reproduced with the source at `36f23ca`.
 
 ## Workspace
 
