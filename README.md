@@ -1,67 +1,74 @@
 # SERVE
 
-The initial detector is **Native R3**, a pointwise LiDAR anomaly enhancement of frozen STU-adapted LitePT. It encodes the native point appearance and raw local geometry, retrieves four joint normal templates and scores each return using their compatibility and the two marginal supports. Native semantic logits and original point slots pass through unchanged.
+SERVE scores category anomalies in a single LiDAR scan. **V1 is the trained Template-guided Complementary Support Learning model** from source revision `440a3c8`. An appearance encoder reads features and logits from the frozen STU-adapted LitePT host. A separate geometry encoder reads raw returns at three spatial scales. The model compares each return with normal templates and measures four deficits: appearance coverage, geometry coverage, compatibility of their pairing and neighborhood support for the retrieved references. Its anomaly score is the Euclidean norm of the positive standardized deficits. The host's semantic output and the original return order are preserved. [Method and derivation](docs/category-support.md)
 
-| Initial asset | Identity |
+## V1 baseline
+
+The official Dev-192 report for trained V1 supplies the starting AP, AUROC and FPR95 for this series. Pooled AP is the primary metric, with a development target of 70%. The enrolled state measures the same model before optimizer updates and provides the paired control for the effect of normal-only training. The experiment ledger records the results and decisions. [Ledger](results.tsv)
+
+| State | Pooled AP | AUROC | FPR95 | Anomaly returns at 0.01% inlier FPR | Scan-instances hit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Enrolled, zero updates | 0.7129% | 84.3597% | 100.0000% | 0 | 0 |
+| Trained V1 (baseline) | 0.3573% | 79.7925% | 100.0000% | 54 | 17 |
+
+Both operating points have 1,889 false alarms. Training changed pooled AP by -0.3555 percentage points (95% paired sequence bootstrap interval -0.5187 to -0.1847, 1,000 draws). Seed 206 completed 28,572 updates of 128 normal queries, sampling 3,657,216 examples (3.97 equivalent passes).
+
+Trained V1 assigns exactly zero to 2,660 of the 8,450 anomaly returns. Positive scores alone recover 68.52% of anomalies. Reaching 95% recall in the official ROC calculation includes the zero-score tie and therefore every inlier.
+
+| Local directory under `assets/runs/` | Contents |
 | --- | --- |
-| Enhancement | `assets/runs/rules/native-r3/model.pt` · SHA-256 `3275fe114dbc0a026f08abc93432f5635da2e9bca73f6a2323413deb3fd4ead0` |
-| Frozen host | `assets/host.pt` · extracted from the adapted semantic weights of `64e0d3a97a625627c3d55308f35ef30676e21dfdf8f24becde8c663821d22b41` |
-| Source lineage | Native R3 at Git revision `6cfbe34aac42451e3b42b5af60fb4739c86adc63`; accepted extracted source at `c40999f6934e4e10761e2cc9777df808d7e690fe`. |
-| Fixed development result | AP 47.6619%, AUROC 98.7561%, FPR95 5.8080%. At 0.01% inlier FPR, 1,889 false alarms, 3,693 anomaly returns and 125 scan-instances. |
+| `v1-init/` | `initial.pt`, the enrolled state with fixed normal banks and support scales |
+| `v1-init-dev/` | Official Dev-192 evaluation of the enrolled state |
+| `v1/` | `model.pt` for prediction, `training.pt` for resuming optimization, and `fit.json` for training diagnostics |
+| `v1-dev/` | Official trained evaluation, including `result.json`, point signatures, pooled scores and the paired comparison with the enrolled state |
 
-## Accepted architecture
+## Inputs and populations
 
-The accepted model adds a learned connected-surface readout to Native R3 with spatial attention. Touching 0.3 m voxels with the same native prediction form a component. A point's appearance, geometry and local verification interact with component extent and the distribution of point scores. Training uses repeated observations of official STU inliers. At inference it scores a single scan. The prior attention checkpoint remains available at `assets/runs/spatial-attention/model.pt`.
+Use the CUDA environment specified in [requirements.txt](requirements.txt). The local environment is `~/Study/CVPR/.venv`. The STU dataset defaults to `~/Data/STU`; set `STU_ROOT` to use another location. The frozen inputs live outside the run directories.
 
-The accepted checkpoint is `assets/runs/region-repeat/model.pt` (SHA-256 `d7e523eca37570d3ed4e103fe74e72d10e69badaf0480aec725e25b0e8cc9c33`, candidate source `1c81a1c`). Complete Dev-192 AP is 48.0015%, AUROC is 98.7898% and FPR95 is 5.8106%. At 1,889 false alarms the model recovered 3,728 anomaly returns across 133 scan-instances. The paired AP change from spatial attention was +0.2995 percentage points (95% sequence interval +0.0691 to +0.4077). The development target is 70.0%.
+| Required input | Identity and use |
+| --- | --- |
+| `assets/host.pt` | Frozen semantic host. SHA-256 `f895d4ccef45774b438e8fb60467eca8b19906bd42255463597a34bbc2d566b0`. |
+| `assets/appearance-source.pt` | Source checkpoint for the 48-dimensional first-view appearance coordinate at enrollment. SHA-256 `d7e523eca37570d3ed4e103fe74e72d10e69badaf0480aec725e25b0e8cc9c33`. |
+| `data/` | Fixed manifests for normal training, calibration and development evaluation. |
 
-## Complementary support candidate
+- **Normal fitting.** Sequence 206 frames 0–349 supply 45 enrollment scans, 45 scale-estimation scans, 225 optimizer scans and 35 read-only probe scans. Enrollment and scale estimation each use 1,024 normal queries per scan. The optimizer and probe populations each use 4,096 per scan. The host saw sequence 206 during its own training.
+- **Calibration.** A fixed sample of 32 scans spans the 682 frames of sequence 201. The evaluator measures strict exceedance of the higher empirical 99th percentile and transfer between temporal strata. Sequence 201 has prior decoder-selection and calibration exposure.
+- **Dev-192.** The evaluator pools 18,904,679 eligible returns, including 8,450 positives, in 192 fixed scans from 14 sequences. It applies the official 2.5–50 m range and five-anomaly minimum per scan. Previously exposed development data support model comparison. The remaining 1,768 validation frames and the hidden test are reserved. [Benchmark and selection rules](program.md)
 
-The active research implementation follows **Template-guided Complementary Support Learning**. The frozen semantic host supplies native features and logits. An appearance encoder and a raw-return geometry encoder retrieve independent normal templates. Shared interaction uses center observations, neighboring structure and template identities to assess their relationship. Four signed deficits measure appearance, geometry, the extra cost of an observed normal pairing and the surrounding context's support for the retrieved event. Each point's anomaly score is the Euclidean norm of their positive parts. Native semantics and slot order pass through unchanged. [Method and derivation](docs/category-support.md)
+## Reproduce the baseline
 
-**Review status.** This revision has normal-data diagnostics and regression checks. The candidate has no trained research checkpoint or measured Dev-192 AP. The 48.0015% result and default prediction checkpoint belong to the accepted reference.
-
-## Usage
-
-The commands use the CUDA environment in `requirements.txt`, the frozen host above and STU under `~/Data/STU` (overridable with `STU_ROOT`). Prediction on an individual scan uses the accepted reference by default.
+Run these commands in order from the Git root. `run` names a new prefix so all four output directories can be created without disturbing the baseline. Both evaluation commands call the official evaluator in `prepare.py`. The first evaluation has no parent. The trained evaluation pairs the same point slots with their enrolled scores.
 
 ```bash
 source ~/Study/CVPR/.venv/bin/activate
+run=assets/runs/reproduce-v1
+
+python train.py train "${run}-init" --initialization appearance-transfer --steps 0 --seed 206
+python train.py evaluate "${run}-init-dev" --checkpoint "${run}-init/initial.pt"
+python train.py train "${run}" --checkpoint "${run}-init/initial.pt" --seed 206 --seconds 1800
+python prepare.py evaluate "${run}-dev" --checkpoint "${run}/model.pt" --parent "${run}-init-dev"
+```
+
+The 1,800-second budget applies to optimizer time. Input preparation, probes and extra diagnostic backward passes add wall time. A time-limited repeat can complete a different number of updates. Use `fit.json` to compare actual training exposure. It reports objective values, gradient norms and cosines, parameter updates, normal-probe coverage, wall time and peak memory. To resume optimization, pass the original seed and a saved `training.pt` to `train` with a fresh destination.
+
+## Predict a scan
+
+Prediction defaults to `assets/runs/v1/model.pt`. An input scan contains little-endian float32 XYZI records. Use new output filenames.
+
+```bash
 python train.py predict SCAN.bin OUTPUT.scores --native-output OUTPUT.npz
 ```
 
-The input is little-endian float32 XYZI. The output has one float32 score per original slot, with zero in empty slots. The optional NPZ also stores observed slot IDs, native logits, semantic predictions and scores. An existing host can call `load_model(checkpoint).predict(observations)` with point-aligned observations under `torch.inference_mode()`.
+`OUTPUT.scores` contains one little-endian float32 value per input slot, including zero for empty slots. The optional NPZ stores the original slot count, observed slot IDs, host logits, semantic predictions and observed-point scores. An application with matching point-aligned host observations can call `train.load_model(checkpoint).predict(observations)` under `torch.inference_mode()`.
 
-For a future authorized comparison, first export the enrolled state with zero optimizer updates. Fit the candidate starting from that exact checkpoint. Commands below assume fresh output paths and the original seed.
+## Compare a future candidate
 
-```bash
-python train.py train assets/runs/enrolled --initialization appearance-transfer --steps 0 --seed 206
-python prepare.py evaluate assets/runs/enrolled-dev \
-    --checkpoint assets/runs/enrolled/initial.pt --parent assets/runs/region-repeat-dev
-python train.py train assets/runs/complementary --checkpoint assets/runs/enrolled/initial.pt --seed 206 --seconds 1800
-python prepare.py evaluate assets/runs/complementary-dev \
-    --checkpoint assets/runs/complementary/model.pt --parent assets/runs/enrolled-dev
-```
-
-| Comparison | Checkpoint or view | Interpretation |
-|---|---|---|
-| Accepted reference | `assets/runs/region-repeat/model.pt` | Fixed measured 48.0015% AP |
-| Function-preserving control | `reference-compatible` from `initial.pt` | Candidate appearance residual inside the accepted graph, exactly zero at initialization |
-| Enrolled full candidate | `initial.pt` | New representations, templates, relations and readout before gradient updates |
-| Learned full candidate | `model.pt` | Effect of training relative to that same enrolled state |
-| Independent supports | `marginal` from `model.pt` | Retains A and G, removes both relational constraints |
-| Matched relation controls | `donor-context`, `donor-reference` from `model.pt` | Replace surrounding evidence or the retrieved weighted event separately, with fixed model parameters |
-
-Export a control and use the same official evaluator. For a trained intervention the parent is the full trained evaluation. For the zero-update compatible control use the accepted evaluation as its parent.
+The first candidate comparison uses `assets/runs/v1-dev` as its evaluation parent. After a KEEP, subsequent candidates compare with the latest kept evaluation. Preserve the trained V1 checkpoint and result as the initial reference. The evaluator reports official AP, AUROC, FPR95, recovery and scan-instance coverage at the three inlier FPR ceilings, and paired changes when a parent is supplied. Apply the selection rules in the research protocol and record the decision in the ledger. [Protocol](program.md) · [Ledger](results.tsv)
 
 ```bash
-python train.py control assets/runs/complementary/model.pt assets/runs/complementary/donor-context.pt --view donor-context
-python prepare.py evaluate assets/runs/donor-context-dev \
-    --checkpoint assets/runs/complementary/donor-context.pt --parent assets/runs/complementary-dev
+python prepare.py evaluate assets/runs/candidate-dev \
+    --checkpoint assets/runs/candidate/model.pt --parent assets/runs/v1-dev
 ```
 
-Use `--initialization independent` to fit a native appearance projection from normal enrollment scans. `appearance-transfer` is the default, and the older spelling `reference` is accepted for compatibility. To resume optimizer state, use `--checkpoint PATH/training.pt` with the original seed. The five entries of `--loss-weights` correspond to discrimination, coverage, relations, full support and metric preservation. Pre-update and trained checkpoints use the same readout and fitted scales. The archived density implementation is available at `36f23ca`. [Normal template coverage](docs/normal-coverage.md)
-
-## Workspace
-
-`train.py` contains the evolving enhancement. `prepare.py` owns the frozen host, point interface, fixed populations and metrics. [program.md](program.md) defines the research contract. [results.tsv](results.tsv) and [docs/](docs/) retain experimental decisions and scientific findings. `data/` contains source manifests, `vendor/` the third-party implementation and official metrics, and `reference/` the original paper result and configuration. Historical commands in reports and the ledger use the source revision recorded with each experiment. The last combined implementation and its original README are available at `6cfbe34`.
+Fixed-weight diagnostic views are available through `python train.py control SOURCE OUTPUT --view VIEW`. `marginal` uses appearance and geometry coverage alone. `donor-context` substitutes matched neighborhood evidence, and `donor-reference` substitutes the matched reference event. `reference-compatible` tests the learned first-view appearance residual inside its source model. The trained V1 decision uses the full four-deficit model.

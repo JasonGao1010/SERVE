@@ -10,11 +10,11 @@ import prepare as p
 import train
 
 
-@unittest.skipUnless(train.ACCEPTED.exists() and torch.cuda.is_available(), "requires the accepted CUDA reference")
+@unittest.skipUnless(train.APPEARANCE_SOURCE.exists() and torch.cuda.is_available(), "requires the CUDA appearance source")
 class ReferenceTests(unittest.TestCase):
     @torch.inference_mode()
     def test_exported_compatible_control_preserves_the_reference_at_zero_only(self):
-        ref = train.load_model()
+        ref = train.load_model(train.APPEARANCE_SOURCE)
         candidate = ref.to_complementary(modes=8)
         rng = np.random.default_rng(4)
         xyz = rng.normal(size=(96, 3)).astype(np.float32)
@@ -37,7 +37,7 @@ class ReferenceTests(unittest.TestCase):
         for name in ("score", "logits", "semantic"):
             torch.testing.assert_close(result[name], expected[name], rtol=0, atol=0)
         np.testing.assert_array_equal(result["slots"], expected["slots"])
-        # The accepted banks and readout stay fixed. Perturbing only the
+        # The source banks and readout stay fixed. Perturbing only the
         # candidate's residual must change the reference-compatible predictions.
         loaded.encoders.a_residual.bias[0] += 2
         self.assertFalse(torch.equal(loaded.predict(obs)["score"], expected["score"]))

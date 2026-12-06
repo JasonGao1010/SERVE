@@ -1,6 +1,6 @@
 """Template-guided complementary support for pointwise LiDAR anomaly ranking.
 
-NativeR3 retains the accepted connected-surface reference. The candidate learns
+NativeR3 supplies the frozen appearance-transfer coordinate. The V1 model learns
 normal appearance, physical and relational support and returns the Euclidean
 norm of their positive standardized deficits alongside unchanged host semantics.
 """
@@ -19,8 +19,9 @@ from scipy.spatial.distance import cdist
 import prepare as p
 from prepare import GRID_SIZE, SEED
 
-ACCEPTED = p.ROOT / "assets/runs/region-repeat/model.pt"
-ACCEPTED_SHA = "d7e523eca37570d3ed4e103fe74e72d10e69badaf0480aec725e25b0e8cc9c33"
+ACCEPTED = p.ROOT / "assets/runs/v1/model.pt"
+APPEARANCE_SOURCE = p.ROOT / "assets/appearance-source.pt"
+APPEARANCE_SOURCE_SHA = "d7e523eca37570d3ed4e103fe74e72d10e69badaf0480aec725e25b0e8cc9c33"
 SUPPORT_CONTROLS = ("reference-compatible", "marginal", "donor-context", "donor-reference")
 OBJECTIVE_NAMES = ("disc", "cover", "rel", "support", "pres")
 
@@ -718,14 +719,14 @@ def export_control(source, destination, control):
     payload.update(control=control, weighted_event=saved.get("weighted_event", False),
                    source_checkpoint=source_digest)
     if control == "reference-compatible":
-        if not saved["inherited"] or p.digest(ACCEPTED) != ACCEPTED_SHA:
-            raise ValueError("Reference compatibility requires the accepted appearance coordinate and checkpoint")
-        ref = load_model(ACCEPTED).cpu()
+        if not saved["inherited"] or p.digest(APPEARANCE_SOURCE) != APPEARANCE_SOURCE_SHA:
+            raise ValueError("Reference compatibility requires the frozen appearance source checkpoint")
+        ref = load_model(APPEARANCE_SOURCE).cpu()
         for name in ("detail", "embedding", "appearance_adapter"):
             for key, tensor in getattr(ref, name).state_dict().items():
                 if not torch.equal(tensor, saved["model"][f"encoders.{name}.{key}"]):
                     raise ValueError("The candidate's fixed appearance coordinate differs from the reference")
-        payload.update(reference_model=ref.state_dict(), reference_checkpoint=ACCEPTED_SHA)
+        payload.update(reference_model=ref.state_dict(), reference_checkpoint=APPEARANCE_SOURCE_SHA)
     with destination.open("xb") as stream:
         try:
             torch.save(payload, stream)
@@ -1740,9 +1741,9 @@ def fit_complementary(destination, seed, steps, seconds, resume=None, initializa
         if scale_data[2] != widths:
             raise ValueError("Native interface changed between template and scale groups")
         if initialization == "appearance-transfer":
-            if p.digest(ACCEPTED) != ACCEPTED_SHA:
-                raise ValueError("Accepted appearance transfer checkpoint changed")
-            model = load_model(ACCEPTED, init_seed=seed).to_complementary(modes=modes).to(device)
+            if p.digest(APPEARANCE_SOURCE) != APPEARANCE_SOURCE_SHA:
+                raise ValueError("Frozen appearance source checkpoint changed")
+            model = load_model(APPEARANCE_SOURCE, init_seed=seed).to_complementary(modes=modes).to(device)
         else:
             model = ComplementaryATG(*widths, modes=modes).to(device)
         if widths != (model.native_width, model.classes):
