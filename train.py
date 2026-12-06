@@ -2930,6 +2930,8 @@ def fit_unified(destination, seed, steps, seconds, checkpoint=None):
     group_gradients, seen, last_window = {}, set(), None
     peak_drift = torch.zeros_like(widths)
     ordered_changes, membership_changes, checked = 0, 0, 0
+    largest_score_shift = 0.
+    optimizer_seconds = 0.
     started = time.perf_counter()
     for step in range(completed, completed+steps):
         window = step // len(tasks)
@@ -2955,13 +2957,15 @@ def fit_unified(destination, seed, steps, seconds, checkpoint=None):
                 if len(rows) < 2:
                     raise ValueError("Normal crop lacks two eligible interior observations")
                 fixed = {}
-                reference.predict(obs, evidence=fixed)
+                fixed_score = reference.predict(obs, evidence=fixed)["score"]
                 repeat_target = reference.predict(crops[1][0])["score"][right] if len(left) else None
                 physical = MetricNeighborhoods(obs).measurements(rows)["physical"]
                 measured = physical_targets({"physical": physical}, {"physical": physical.roll(1, 0)})
                 labels = torch.as_tensor(fine[rows], device=device)
                 del records, raw, full, crops
             last_window = window
+        torch.cuda.synchronize(device)
+        before_update = time.perf_counter()
         evidence = {}
         prediction = model.predict(obs, evidence=evidence)
         with torch.no_grad():
@@ -3006,11 +3010,12 @@ def fit_unified(destination, seed, steps, seconds, checkpoint=None):
             optimizer.step()
             with torch.no_grad():
                 proposed = {}
-                model.predict(obs, evidence=proposed)
+                proposed_score = model.predict(obs, evidence=proposed)["score"]
                 drift = unified_metric_drift(proposed, fixed, rows, widths)
                 # On this observed crop, respect 0.1 source IQR per role. When the current state
                 # already exceeds that budget on a new crop, an update may not increase that error.
-                accepted = bool(torch.isfinite(drift).all() & (drift <= drift_before.clamp_min(.1)).all())
+                accepted = bool(torch.isfinite(proposed_score).all() & torch.isfinite(drift).all()
+                                & (drift <= drift_before.clamp_min(.1)).all())
                 if not accepted:
                     for name, old in changed.items():
                         parameters[name].copy_(old)
@@ -3020,12 +3025,15 @@ def fit_unified(destination, seed, steps, seconds, checkpoint=None):
                 ordered_changes += int((retained != original).any(1).sum())
                 membership_changes += int((retained.sort(1).values != original.sort(1).values).any(1).sum())
                 checked += len(rows)
+                score = proposed_score if accepted else prediction["score"]
+                largest_score_shift = max(largest_score_shift, float((score[rows] - fixed_score[rows]).abs().max()))
             report["accepted"] += int(accepted)
             report["proposals"] += 1
             report["observations"] += len(terms)
             report["loss_sum"] += float(loss.detach())
         torch.cuda.synchronize(device)
-        if time.perf_counter()-started >= seconds:
+        optimizer_seconds += time.perf_counter() - before_update
+        if optimizer_seconds >= seconds:
             break
     updates = {}
     for name, value in parameters.items():
@@ -3036,11 +3044,12 @@ def fit_unified(destination, seed, steps, seconds, checkpoint=None):
                  source_sha256=APPEARANCE_SOURCE_SHA, tasks=counts, enrollment=[i for i, _ in enrollment],
                  optimizer_frames=sorted(seen), source_distance_rms_budget_iqr=.1,
                  reference_checks=checked, ordered_identity_changes=ordered_changes,
-                 top_four_membership_changes=membership_changes,
+                 top_four_membership_changes=membership_changes, largest_observed_normal_score_shift=largest_score_shift,
                  observed_peak_rms_iqr=peak_drift.tolist(), maximum_clipped_parameter_grad=group_gradients,
                  group_update_l2={k: math.sqrt(v) for k, v in updates.items()},
                  crop_returns=2048, inner_returns=1024, primary_queries=128,
-                 optimizer="SGD", learning_rate=.001, gradient_clip=5., seconds=time.perf_counter()-started))
+                 optimizer="SGD", learning_rate=.001, gradient_clip=5., optimizer_seconds=optimizer_seconds,
+                 seconds=time.perf_counter()-started))
 
 
 class VerificationSampler:
