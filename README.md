@@ -64,6 +64,8 @@ python train.py predict SCAN.bin OUTPUT.scores --native-output OUTPUT.npz
 
 ## Compare a future candidate
 
+The first continuous normal-reference verification candidate completed its paired comparison and was marked **DISCARD**. It produced 0.1310% pooled AP against 0.3573% for trained V1. Its implementation is available via `train.py train --method verification`. The frozen evaluation and training outputs are retained locally in `assets/runs/verification-dev/` and `assets/runs/verification/`. [Method, normal learning and paired results](docs/normal-verification.md)
+
 The first candidate comparison uses `assets/runs/v1-dev` as its evaluation parent. After a KEEP, subsequent candidates compare with the latest kept evaluation. Preserve the trained V1 checkpoint and result as the initial reference. The evaluator reports official AP, AUROC, FPR95, recovery and scan-instance coverage at the three inlier FPR ceilings, and paired changes when a parent is supplied. Apply the selection rules in the research protocol and record the decision in the ledger. [Protocol](program.md) · [Ledger](results.tsv)
 
 ```bash
