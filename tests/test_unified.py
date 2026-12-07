@@ -24,7 +24,6 @@ class UnifiedPredictionTests(unittest.TestCase):
             torch.random.default_generator.manual_seed(718)
             cls.reference = train.NativeR3(width, classes).eval()
             cls.reference.load_state_dict({k: state[k] for k in cls.reference.state_dict()})
-            cls.reference.use_region = True
             xyz = np.random.default_rng(731).normal(size=(173, 3)).astype(np.float32)
             cls.obs = prepare.PointObservations(xyz, np.arange(len(xyz)) * 2,
                                                 torch.randn(len(xyz), width), torch.randn(len(xyz), classes),
@@ -76,6 +75,34 @@ class UnifiedPredictionTests(unittest.TestCase):
         for name in ("appearance_radius", "geometry_distance"):
             torch.testing.assert_close(before[name], after[name], rtol=0, atol=0)
         self.assertFalse(torch.equal(before["joint_distance"], after["joint_distance"]))
+
+
+class TrainingObservationTests(unittest.TestCase):
+    def test_physical_target_is_a_symmetric_distance_on_observed_patches(self):
+        rng = np.random.default_rng(2)
+        xyz = rng.uniform(-.32, .32, (48, 3)).astype(np.float32)
+        obs = prepare.PointObservations(xyz, np.arange(len(xyz)), torch.zeros(len(xyz), 2),
+                                        torch.zeros(len(xyz), 2), ("a", "b"))
+        rows = np.array([13, 4, 9, 13, 1])
+        observed = train.physical_patches(obs, rows)
+        other = observed.roll(1, 0)
+        torch.testing.assert_close(train.physical_targets(observed, observed), torch.zeros(len(rows)))
+        distance = train.physical_targets(observed, other)
+        self.assertTrue((distance >= 0).all())
+        self.assertTrue((distance > 0).any())
+        torch.testing.assert_close(distance, train.physical_targets(other, observed))
+        self.assertTrue(torch.isnan(train.physical_targets(observed, torch.zeros_like(observed))).all())
+
+    def test_repeats_require_three_stable_scans(self):
+        frames = np.repeat(np.arange(3), 3)
+        world = np.tile(np.array([[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]]), (3, 1))
+        world[[4, 7], 2] = [.1, .2]
+        data = dict(frame=frames, world=world, normal_world=np.tile([0., 0., 1.], (9, 1)),
+                    surface_valid=np.ones(9, dtype=bool))
+        labels = np.array([-1, 0, 1, -1, 0, 1, -1, 0, 2])
+        np.testing.assert_array_equal(train.surface_repeats(data, labels), [[0, 3], [3, 6]])
+        separated = dict(data, frame=frames * 2)
+        self.assertEqual(train.surface_repeats(separated, labels).shape, (0, 2))
 
 
 class RegionGradientTests(unittest.TestCase):

@@ -1,5 +1,7 @@
 # Template-guided Complementary Support Learning
 
+This report describes the V1 complementary-support baseline at source revision `440a3c8`. [Current model](../README.md)
+
 The model tests whether known normal objects can explain a return's appearance, physical observations and relationships with its surroundings. An unfamiliar object can look plausible to a semantic host while lacking a physical or relational explanation. An unusual surface can still belong to a known object. Both cases matter to the ranking.
 
 ## Observations, normal support and the frozen host

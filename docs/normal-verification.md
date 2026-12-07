@@ -1,10 +1,12 @@
 # Template-guided Complementary Normal Verification
 
+This report describes the normal-verification comparison at source revision `b2a150e`. [Current model](../README.md)
+
 ## Question and comparison
 
 Can a model trained to verify actual normal references improve continuous anomaly ranking on fixed Dev-192? The single comparison uses trained V1 as its parent. V1 assigns a common zero score to 2,660 of the 8,450 anomalous returns. With those ties and the positive/zero partition fixed, even perfect ordering of its positive-score returns would cap official AP at 68.5348%. Its observed AP was 0.3573%. The bound identifies a limitation of that particular score vector. It does not apportion the observed error among the encoder, references and readout.
 
-The candidate changes the representation, template enrollment, training objectives and readout together. A paired difference measures their combined effect. Use the same normal splits, seed 206, a batch of 128 primary queries, an optimizer budget of 1,800 seconds and the complete official Dev-192 evaluation. Compare the final trained checkpoint once with the retained V1 scores. The primary metric is pooled AP. Apply the existing paired and operating-point decision criteria. The 32 sequence-201 calibration frames, Dev-192 labels and the remaining validation frames supply no fit targets. [V1 baseline](../README.md) · [Evaluation and selection protocol](../program.md)
+The candidate changes the representation, template enrollment, training objectives and readout together. A paired difference measures their combined effect. Use the same normal splits, seed 206, a batch of 128 primary queries, an optimizer budget of 1,800 seconds and the complete official Dev-192 evaluation. Compare the final trained checkpoint once with the retained V1 scores. The primary metric is pooled AP. Apply the existing paired and operating-point decision criteria. The 32 sequence-201 calibration frames, Dev-192 labels and the remaining validation frames supply no fit targets. [V1 baseline](category-support.md) · [Evaluation and selection protocol](../program.md)
 
 ## What a score measures
 
