@@ -1,0 +1,68 @@
+"""Compare trained fields on the same independent normal peer slots and physical units."""
+import argparse
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+from scipy.special import logsumexp
+import torch
+
+from template_enrollment import train,p
+
+
+@torch.inference_mode()
+def run(control,candidate,output):
+    if output.exists():
+        raise FileExistsError(output)
+    root=p.ROOT/"assets/runs"
+    models=[train.load_model(path) for path in (control,candidate)]
+    scale=models[0].shortlist.verifier.compatibility.scale.cpu().numpy()
+    np.testing.assert_allclose(scale,models[1].shortlist.verifier.compatibility.scale.cpu().numpy(),atol=2.e-6,rtol=0)
+    fit,probe,_=p.normal_populations()
+    records=dict(fit+probe)
+    host=p.FrozenHost()
+    result=dict(checkpoints=[p.digest(path) for path in (control,candidate)],panels={},advance=True)
+    for folder in ("normal-tail","normal-tail-later"):
+        d=train.registered_panel(root/folder,2,records)
+        values=[[],[]]
+        classes=[defaultdict(list),defaultdict(list)]
+        used=[]
+        for f in np.unique(d["frame"]):
+            if f==289:
+                continue
+            mask=d["frame"]==f
+            used.append(int(f))
+            raw=p.read_normal_record(records[f])
+            obs=p.adapted_observations(host,raw["xyzi"],raw["slots"])
+            inputs=train.native_measurements(obs,np.arange(len(obs.ids)))
+            ix=np.searchsorted(obs.ids,d["slot"][mask])
+            np.testing.assert_array_equal(obs.ids[ix],d["slot"][mask])
+            y=d["peer_label"][mask]
+            mapped=y>=0
+            for i,model in enumerate(models):
+                ev={}
+                pred=model.predict_measurements(obs,inputs,evidence=ev)
+                assert np.array_equal(pred["slots"],obs.ids) and torch.equal(pred["logits"],obs.logits)
+                assert torch.isfinite(pred["score"]).all()
+                ids=ev["reference_ids"][ix].cpu().numpy()
+                v=model.shortlist.verifier
+                means=v.compatibility.profiles.cpu().numpy()[ids]
+                prob=v.relation.classes.cpu().numpy()[ids].mean(1)
+                err=(((d["peer_measured"][mask,None]-means)/scale)**2).mean(2)/2
+                loss=-np.log(prob[mapped,y[mapped]])
+                values[i].append([float((np.log(4)-logsumexp(-err,axis=1)).mean()),float(loss.mean())])
+                for k in np.unique(y[mapped]):
+                    classes[i][int(k)].extend(loss[y[mapped]==k].tolist())
+        scores=[list(np.mean(v,axis=0))+[float(np.mean([np.mean(vals) for vals in by_class.values()]))]
+                for v,by_class in zip(values,classes)]
+        result["panels"][folder]=dict(frames=used,physical_micro_macro=scores)
+        result["advance"]=result["advance"] and bool((np.array(scores[1])<scores[0]).all())
+    p.write_json(output,result)
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    for arg in ("control","candidate","output"):
+        parser.add_argument(arg,type=Path)
+    args=parser.parse_args()
+    run(args.control,args.candidate,args.output)
