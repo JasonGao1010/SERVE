@@ -13,7 +13,7 @@ from train import p
 
 
 @torch.inference_mode()
-def run(out,candidate=None):
+def run(out,candidate=None,profile_controls=False):
     if out.exists():
         raise FileExistsError(out)
     root=p.ROOT/"assets/runs"
@@ -46,6 +46,12 @@ def run(out,candidate=None):
         for pooled in (False,True):
             mu,prior=train.enrollment_profiles(x,physical,allowed,chosen,pooled)
             specs[name+("_pooled" if pooled else "_single")]=(x[chosen],mu,prior)
+            if pooled and profile_controls:
+                assignment=train.enrollment_assignment(x,x[chosen])
+                counts=np.bincount(assignment,weights=allowed.sum(1),minlength=len(chosen))
+                hist=allowed[chosen]*counts[:,None]
+                single=(hist+1/hist.shape[1])/(hist.sum(1,keepdims=True)+1)
+                specs[name+"_count_matched"]=(x[chosen],mu,single)
     np.testing.assert_allclose(specs["original_single"][2],v.relation.classes.cpu().numpy(),atol=1.e-7)
     deployed = train.load_model(candidate) if candidate else None
     if deployed is not None:
@@ -89,6 +95,14 @@ def run(out,candidate=None):
                 metrics[name]=dict(physical=float((np.log(4)-logsumexp(-error,axis=1)).mean()),
                     semantic=float(nll.mean()),per_class={int(k):[int((classes==k).sum()),float(nll[classes==k].sum())]
                                                          for k in np.unique(classes)})
+                if profile_controls:
+                    # Conditional semantic evidence from geometry, keeping all four class marginals fixed.
+                    for side,observed in (("source",d["measured"][mask]),("peer",d["peer_measured"][mask])):
+                        z=-np.square((observed[:,None]-means[ids])/scale).mean(2)/2
+                        log_weight=z-logsumexp(z,axis=1,keepdims=True)
+                        log_class=np.log(prior[ids[mapped],label[mapped,None]])
+                        combined=-logsumexp(log_weight[mapped]+log_class,axis=1)
+                        metrics[name][side+"_gain"]=float((nll-combined).mean())
             panel[frame]=metrics
         result["panels"][folder]=panel
     if candidate:
@@ -100,5 +114,6 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out",type=Path)
     parser.add_argument("--candidate",type=Path)
+    parser.add_argument("--profile-controls",action="store_true")
     args=parser.parse_args()
-    run(args.out,args.candidate)
+    run(args.out,args.candidate,args.profile_controls)
