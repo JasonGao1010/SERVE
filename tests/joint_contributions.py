@@ -1,6 +1,5 @@
 """Restore each learned functional role at fixed inputs and measure its contribution to normal scores."""
 import argparse
-import json
 from pathlib import Path
 import sys
 

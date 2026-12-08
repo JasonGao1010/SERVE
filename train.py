@@ -2139,7 +2139,9 @@ def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent
     fit = dict(normal_fit_groups(p.normal_populations()[0])[2])
     starts = [i for i in fit if i < 207 and i+1 in fit and i+2 in fit]
     host = p.FrozenHost()
+    started = time.perf_counter()
     initial = {k:v.detach().clone() for k,v in model.named_parameters()}
+    max_gradient = {k:0. for k in initial}
     history = []
     for step in range(steps):
         rng = np.random.default_rng([seed, step, 1181])
@@ -2192,10 +2194,14 @@ def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
+        for name,parameter in model.named_parameters():
+            if parameter.grad is not None:
+                max_gradient[name] = max(max_gradient[name],float(parameter.grad.norm()))
         optimizer.step()
         history.append([frame,len(rows),len(left),float(loss.detach())])
     save_unified(model,destination/"model.pt",seed,saved_steps+steps,objective=("normal-field" if independent else ("explain" if explain else ("pooled" if pooled else "joint"))),normal_initialization=independent,starting_checkpoint=origin)
-    p.write_json(destination/"fit.json",dict(history=history, updates={k:float((v.detach()-initial[k]).norm())
+    p.write_json(destination/"fit.json",dict(history=history,max_gradient=max_gradient,seconds=time.perf_counter()-started,
+                 peak_cuda_bytes=torch.cuda.max_memory_allocated(), updates={k:float((v.detach()-initial[k]).norm())
                  for k,v in model.named_parameters()}))
 
 
