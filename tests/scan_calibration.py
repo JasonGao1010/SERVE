@@ -23,7 +23,8 @@ def run(output):
         raise FileExistsError(output)
     fit, probe, _ = p.normal_populations()
     training = [(f,r) for f,r in train.normal_fit_groups(fit)[2] if f<210 and f%10 in (3,6)]
-    assert len(training)==30
+    probe = [(f,r) for f,r in probe if f>=219]
+    assert len(training)==30 and [f for f,_ in probe]==list(range(219,350,10))
     model = train.load_model(train.DEFAULT_CHECKPOINT)
     host = p.FrozenHost()
     features, targets = [], []
