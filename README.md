@@ -54,3 +54,7 @@ The official evaluator calibrates on 32 sampled scans from sequence 201 and meas
 | Unified A/T/G, zero updates | `589188a` | 48.0015% | INITIAL |
 
 The historical reports describe the earlier models and their scientific comparisons. Their local checkpoints and evaluation records remain under `assets/runs/`. Each ledger row identifies the source revision for its original command. [V1 method](docs/category-support.md) · [Normal verification](docs/normal-verification.md) · [Ledger](results.tsv)
+
+## Template prediction study
+
+The `witness` command compares what center measurements, ordinary spatial pooling and template-specific neighbor selection can predict about a later normal LiDAR scan. The study includes a direct geometric persistence control, a fresh temporal holdout and instructions for reproducing both comparisons. [Method, results and limitations](docs/template-witness.md)

@@ -6,7 +6,9 @@ source as a teacher. Deployment loads the unified weights directly.
 """
 
 import argparse
+import json
 import math
+import time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
@@ -1146,8 +1148,6 @@ def unified_metric_drift(current, fixed, rows, widths):
 
 def fit_unified(destination, seed, steps, seconds, checkpoint=None):
     """Fit one stage with fixed reference identities on real normal observations from the optimizer split."""
-    import time
-
     if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Use a fresh destination, nonnegative steps and positive finite seconds")
     reference = _load_reference()
@@ -1350,6 +1350,355 @@ def predict_scan(model, scan, output, native_output):
             )
 
 
+def _witness_mlp(inputs, width, outputs):
+    return nn.Sequential(nn.Linear(inputs, width), nn.SiLU(), nn.Linear(width, outputs))
+
+
+class WitnessPool(nn.Module):
+    """All keys and values use observed neighbors and their position relative to the query."""
+    def __init__(self, center_dim, edge_dim, width):
+        super().__init__()
+        self.center = _witness_mlp(center_dim, width, width)
+        self.edge = nn.Sequential(nn.Linear(edge_dim, 2 * width), nn.SiLU(),
+                                  nn.Linear(2 * width, 2 * width))
+
+    def encode(self, x, edges):
+        key, value = self.edge(edges).chunk(2, dim=-1)
+        return self.center(x), key, value
+
+    @staticmethod
+    def weights(query, key, valid):
+        logits = query @ key.transpose(1, 2) / math.sqrt(key.shape[-1])
+        # Empty neighborhoods have zero evidence for every mode.
+        return logits.masked_fill(~valid[:, None], torch.finfo(logits.dtype).min).softmax(-1) * valid[:, None]
+
+
+class WitnessPatternHead(nn.Module):
+    """An unrestricted categorical distribution over 16 joint witness outcomes."""
+    def __init__(self, center_dim, edge_dim, width):
+        super().__init__()
+        self.pool = WitnessPool(center_dim, edge_dim, width)
+        self.readout = _witness_mlp(2 * width + 1, width, 16)
+
+    def forward(self, center, edges, valid):
+        h, key, value = self.pool.encode(center, edges)
+        weights = self.pool.weights(h[:, None], key, valid)
+        count = valid.sum(1, keepdim=True).to(h).log1p()
+        return self.readout(torch.cat((h, (weights @ value).squeeze(1), count), -1))
+
+
+class WitnessPredictor(nn.Module):
+    """Templates are latent predictive components. Their parameters do not identify physical surfaces."""
+    def __init__(self, kind, appearance_dim, geometry_dim, edge_dim, width, modes=4):
+        super().__init__()
+        self.kind = kind
+        self.appearance_dim = appearance_dim
+        self.geometry_dim = geometry_dim
+        self.register_buffer("patterns", ((torch.arange(16)[:, None] >> torch.arange(4)) & 1).float())
+        center_dim = appearance_dim + geometry_dim
+        if kind == "center":
+            self.center = nn.Sequential(nn.Linear(center_dim, width), nn.SiLU(),
+                                        nn.Linear(width, width), nn.SiLU(), nn.Linear(width, 16))
+        elif kind == "additive":
+            position_dim = edge_dim - center_dim
+            self.appearance = WitnessPatternHead(appearance_dim, appearance_dim + position_dim, width)
+            self.geometry = WitnessPatternHead(geometry_dim, geometry_dim + position_dim, width)
+        elif kind == "joint":
+            self.joint = WitnessPatternHead(center_dim, edge_dim, width)
+        elif kind in ("template_shared", "template_routed"):
+            self.pool = WitnessPool(center_dim, edge_dim, width)
+            self.templates = nn.Parameter(torch.randn(modes, width) / math.sqrt(width))
+            self.gate = nn.Linear(width, modes)
+            self.readout = _witness_mlp(3 * width + 1, width, 4)
+        else:
+            raise ValueError(f"Unrecognized witness model {kind!r}")
+
+    def zero_residual(self):
+        """Initialize physical-baseline corrections without perturbing the latent representations."""
+        if self.kind == "joint":
+            head = self.joint.readout[-1]
+        elif self.kind in ("template_shared", "template_routed"):
+            head = self.readout[-1]
+        else:
+            raise ValueError("Residual comparison requires a joint or template model")
+        nn.init.zeros_(head.weight)
+        nn.init.zeros_(head.bias)
+
+    def forward(self, a, g, edges, valid, y, mask, swap=False, *, base_logits=None):
+        x = torch.cat((a, g), -1)
+        if self.kind in ("template_shared", "template_routed"):
+            h, key, value = self.pool.encode(x, edges)
+            log_gate = self.gate(h).log_softmax(-1)
+            gates = log_gate.exp()
+            templates = self.templates.expand(len(h), -1, -1)
+            query = h[:, None] + templates
+            if self.kind == "template_shared":
+                # Only the neighbor query is shared. Both variants consume identical
+                # template identities, gate weights, values, masks and target-free features.
+                query = (query * gates[:, :, None]).sum(1, keepdim=True)
+            weights = self.pool.weights(query, key, valid).expand(-1, templates.shape[1], -1)
+            if swap:
+                weights = weights.roll(1, dims=1)
+            count = valid.sum(1).to(h).log1p()[:, None, None].expand(-1, templates.shape[1], -1)
+            block = torch.cat((h[:, None].expand_as(templates), weights @ value, templates, count), -1)
+            logits = self.readout(block)
+            if base_logits is not None:
+                logits = logits + base_logits[:, None, :]
+            terms = -F.binary_cross_entropy_with_logits(logits, y[:, None].expand_as(logits), reduction="none")
+            # Marginalize missing sectors within each component, then marginalize
+            # the single shared surface identity once for the complete observation.
+            log_joint = log_gate + (terms * mask[:, None]).sum(-1)
+            return (-log_joint.logsumexp(1), (gates[:, :, None] * logits.sigmoid()).sum(1),
+                    gates, log_joint.softmax(1), weights)
+        if self.kind == "center":
+            logits = self.center(x)
+        elif self.kind == "joint":
+            logits = self.joint(x, edges, valid)
+        else:
+            boundary = self.appearance_dim
+            position = edges[:, :, boundary + self.geometry_dim:]
+            a_edges = torch.cat((edges[:, :, :boundary], position), -1)
+            g_edges = edges[:, :, boundary:]
+            logits = self.appearance(a, a_edges, valid) + self.geometry(g, g_edges, valid)
+        if base_logits is not None:
+            # The independent Bernoulli pattern log probability equals this energy
+            # minus a query-wise constant. log_softmax normalizes the corrected joint.
+            logits = logits + base_logits @ self.patterns.T
+        log_prob = logits.log_softmax(-1)
+        consistent = ((self.patterns[None] == y[:, None]) | ~mask[:, None]).all(-1)
+        nll = -log_prob.masked_fill(~consistent, -torch.inf).logsumexp(-1)
+        return nll, log_prob.exp() @ self.patterns, None, None, None
+
+
+def _witness_matched_widths(dims, kinds, template_width):
+    def size(kind, width):
+        return sum(p.numel() for p in WitnessPredictor(kind, *dims, width).parameters())
+    target = size("template_routed", template_width)
+    out = {}
+    for kind in kinds:
+        if kind.startswith("template"):
+            width = template_width
+        else:
+            low, high = 1, template_width
+            while size(kind, high) < target:
+                high *= 2
+            while high - low > 1:
+                middle = (high + low) // 2
+                if size(kind, middle) < target:
+                    low = middle
+                else:
+                    high = middle
+            width = min((low, high), key=lambda w: abs(size(kind, w) - target))
+        out[kind] = dict(width=width, parameters=size(kind, width))
+    return out
+
+
+def fit_witness_residual(data, fit, test, frames, base_logits, near_boundary, destination, *,
+                         seeds=(206, 207, 208), exposures=(240, 960), batch=128, num_threads=2):
+    """Fit paired residuals above the fixed first-scan persistence probability on the same centers."""
+
+    destination = Path(destination)
+    if destination.exists():
+        raise FileExistsError(destination)
+    base = torch.as_tensor(base_logits, dtype=torch.float32)
+    boundary = torch.as_tensor(near_boundary, dtype=torch.bool)
+    if base.shape != data[-1].shape or boundary.shape != base.shape or not base.isfinite().all():
+        raise ValueError("Physical logits and first-scan boundary flags must align with all four target sectors")
+    if (len(exposures) != 2 or not 0 < exposures[0] < exposures[1] or not len(fit) or not len(test)
+            or not data[-1][fit].any(1).all() or not data[-1][test].any()
+            or np.intersect1d(frames[fit], frames[test]).size):
+        raise ValueError("Residual fit requires measured outcomes, disjoint frames and increasing exposures")
+    kinds = ("joint", "template_shared", "template_routed")
+    dims = tuple(x.shape[-1] for x in data[:3])
+    frame_ids, inverse = np.unique(frames[test], return_inverse=True)
+    report = dict(frame_ids=frame_ids.tolist(), frame_columns=["queries", "sectors", "nll_sum", "brier_sum",
+                  "boundary_sectors", "boundary_brier_sum"], fit_queries=len(fit), test_queries=len(test),
+                  batch=batch, exposures=list(exposures), seeds=list(seeds), threads=num_threads,
+                  optimizer="AdamW", lr=.002, weight_decay=.0001, runs=[])
+
+    @torch.inference_mode()
+    def evaluate(model=None, *, swap=False, verify=False, anchored=True):
+        totals = np.zeros((len(frame_ids), 6))
+        error = np.zeros(2)
+        for start in range(0, len(test), 512):
+            ix = test[start:start + 512]
+            inputs = [x[ix] for x in data]
+            y, mask = inputs[-2:]
+            b = base[ix].double()
+            nll = (F.binary_cross_entropy_with_logits(b, y.double(), reduction="none") * mask).sum(1)
+            prob = b.sigmoid()
+            if model is not None:
+                fitted_nll, fitted_prob = model(*inputs, base_logits=base[ix] if anchored else None, swap=swap)[:2]
+                if verify:
+                    error = np.maximum(error, [(fitted_prob - prob).abs().max().item(), (fitted_nll - nll).abs().max().item()])
+                nll, prob = fitted_nll.double(), fitted_prob.double()
+            subset = mask & boundary[ix]
+            brier = (prob - y).square()
+            values = torch.stack((torch.ones_like(nll), mask.sum(1), nll * mask.any(1),
+                                  (brier * mask).sum(1), subset.sum(1), (brier * subset).sum(1)), 1)
+            np.add.at(totals, inverse[start:start + len(ix)], values.numpy())
+        if verify and (error[0] > 2.e-6 or error[1] > 2.e-5):
+            raise ValueError(f"Initial physical-baseline predictions diverged: {error.tolist()}")
+        _, sectors, nll, brier, ambiguous, conditional = totals.sum(0)
+        result = dict(nll=nll / sectors, brier=brier / sectors, sectors=int(sectors),
+                      boundary_brier=conditional / ambiguous if ambiguous else None,
+                      boundary_sectors=int(ambiguous), frame_totals=totals.tolist())
+        if verify:
+            result["max_absolute_initial_error"] = dict(prob=error[0], joint_nll=error[1])
+        return result
+
+    threads = torch.get_num_threads()
+    started = time.perf_counter()
+    torch.set_num_threads(num_threads)
+    try:
+        with torch.random.fork_rng(devices=[]):
+            specs = report["specs"] = _witness_matched_widths(dims, kinds, 24)
+            report["physical"] = evaluate()
+            for seed in seeds:
+                rng = np.random.default_rng(seed)
+                count = exposures[-1] * batch
+                order = np.concatenate([rng.permutation(fit) for _ in range(math.ceil(count / len(fit)))])[:count]
+                run = dict(seed=seed, distinct_fit_queries=len(np.unique(order)), training_sectors=int(data[-1][order].sum()), models={})
+                for name in (*kinds, "joint_unanchored"):
+                    anchored = name != "joint_unanchored"
+                    kind = name if anchored else "joint"
+                    torch.random.default_generator.manual_seed(seed)
+                    model = WitnessPredictor(kind, *dims, specs[kind]["width"])
+                    record = run["models"][name] = {}
+                    if anchored:
+                        model.zero_residual()
+                        record["initial"] = evaluate(model, verify=True)["max_absolute_initial_error"]
+                    optimizer = torch.optim.AdamW(model.parameters(), lr=.002, weight_decay=.0001)
+                    for step, ix in enumerate(order.reshape(-1, batch), 1):
+                        inputs = [x[ix] for x in data]
+                        optimizer.zero_grad(set_to_none=True)
+                        loss = model(*inputs, base_logits=base[ix] if anchored else None)[0].sum() / inputs[-1].sum()
+                        loss.backward()
+                        optimizer.step()
+                        if step in exposures:
+                            record[str(step)] = evaluate(model, anchored=anchored)
+                            if kind == "template_routed":
+                                run["models"].setdefault("template_routed_swap", {})[str(step)] = evaluate(model, swap=True)
+                report["runs"].append(run)
+    finally:
+        torch.set_num_threads(threads)
+    report["seconds"] = time.perf_counter() - started
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    with destination.open("x", encoding="utf-8") as output:
+        output.write(serialized)
+    return report
+
+
+def run_witness_models(dataset_path, result_path, *, seeds=(206, 207, 208), steps=960, batch=128,
+                       template_width=24, num_threads=2, short_steps=None):
+    """Fit three paired CPU replicates and save compact outcomes. All model choices precede evaluation."""
+    if not seeds or len(set(seeds)) != len(seeds) or min(steps, batch, template_width, num_threads) < 1:
+        raise ValueError("Witness model seeds must be distinct, and budgets must be positive")
+    short_steps = min(240, steps // 4) if short_steps is None else short_steps
+    if not 0 <= short_steps < steps:
+        raise ValueError("The short fit must precede the primary fit")
+    if Path(result_path).exists():
+        raise FileExistsError(f"Witness model output already exists: {result_path}")
+    previous_threads = torch.get_num_threads()
+    torch.set_num_threads(num_threads)
+    try:
+        with torch.random.fork_rng(devices=[]):
+            return _fit_witness_models(dataset_path, result_path, seeds, steps, batch, template_width, short_steps)
+    finally:
+        torch.set_num_threads(previous_threads)
+
+
+def _fit_witness_models(dataset_path, result_path, seeds, steps, batch, template_width, short_steps):
+    import witness
+
+    start = time.perf_counter()
+    data, fit, test, frames = witness.model_inputs(dataset_path)
+    dims = (data[0].shape[-1], data[1].shape[-1], data[2].shape[-1])
+    kinds = ("center", "additive", "joint", "template_shared", "template_routed")
+    specs = _witness_matched_widths(dims, kinds, template_width)
+    sparse_cut = data[3].shape[1] // 2
+    result = dict(objective="masked joint log likelihood per measured sector (natural logarithms)",
+                  frame_columns=["queries", "witnessed_queries", "sectors", "nll_sum", "brier_sum",
+                                 "entropy_sum", "predicted_positive_sum", "positive_sum", "mean_marginal_entropy_sum"],
+                  frame_ids=np.unique(frames[test]).tolist(), specs=specs, seeds=list(seeds),
+                  fit_queries=len(fit), test_queries=len(test), sparse_neighbor_cutoff=sparse_cut,
+                  steps=steps, short_steps=short_steps, batch=batch, neighbor_slots=data[3].shape[1], optimizer="AdamW", lr=.002, weight_decay=.0001,
+                  template_count=4, template_width=template_width, num_threads=torch.get_num_threads(), runs=[])
+    for seed in seeds:
+        rng = np.random.default_rng(seed)
+        exposure = steps * batch
+        batches = np.concatenate([rng.permutation(fit) for _ in range(math.ceil(exposure / len(fit)))])[:exposure].reshape(steps, batch)
+        row = dict(seed=seed, distinct_fit_queries=len(np.unique(batches)),
+                   total_training_sectors=int(data[-1].sum(1)[batches.flatten()].sum()), models={})
+        for kind in kinds:
+            torch.random.default_generator.manual_seed(seed)
+            model = WitnessPredictor(kind, *dims, specs[kind]["width"])
+            optimizer = torch.optim.AdamW(model.parameters(), lr=.002, weight_decay=.0001)
+            model.train()
+            fit_start = time.perf_counter()
+            training_window = min(30, steps)
+            first_nll = last_nll = 0.
+            first_bits = last_bits = 0
+            screen_seconds = 0.
+            short_metrics = None
+            for step, ix in enumerate(batches, start=1):
+                inputs = [x[ix] for x in data]
+                nll = model(*inputs)[0]
+                loss = nll.sum() / inputs[-1].sum()
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                optimizer.step()
+                if step <= training_window or step > steps - training_window:
+                    raw_nll, observed_bits = float(nll.detach().sum()), int(inputs[-1].sum())
+                    if step <= training_window:
+                        first_nll += raw_nll
+                        first_bits += observed_bits
+                    if step > steps - training_window:
+                        last_nll += raw_nll
+                        last_bits += observed_bits
+                if step == short_steps:
+                    screen_start = time.perf_counter()
+                    model.eval()
+                    early = witness.predict_rows(model, data, test)
+                    measured = data[-1][test].numpy()
+                    n_measured = int(measured.sum())
+                    early_nll = early["nll"][measured.any(1)].sum()
+                    early_brier = (((early["prob"].astype(np.float64) - data[-2][test].numpy()) ** 2) * measured).sum()
+                    short_metrics = dict(steps=step, nll=float(early_nll / n_measured),
+                                         brier=float(early_brier / n_measured), measured_sectors=n_measured)
+                    model.train()
+                    screen_seconds = time.perf_counter() - screen_start
+            fit_seconds = time.perf_counter() - fit_start - screen_seconds
+            model.eval()
+            held = witness.predict_rows(model, data, test)
+            if kind == "center":
+                train_p = witness.predict_rows(model, data, fit)["prob"]
+                cutoff = float(np.quantile(witness.marginal_entropy(train_p).mean(1), .75))
+                ambiguous = witness.marginal_entropy(held["prob"]).mean(1) >= cutoff
+                row["fit_center_entropy_q75"] = cutoff
+            record = witness.prediction_summary(held, data, test, frames, sparse_cut, ambiguous)
+            if kind != "center":
+                record["context_availability"] = witness.context_availability(model, data, test)
+            record.update(fit_seconds=fit_seconds, short_evaluation_seconds=screen_seconds, short_evaluation=short_metrics,
+                          training_window_steps=training_window, first_window_fit_nll=first_nll / first_bits,
+                          last_window_fit_nll=last_nll / last_bits)
+            row["models"][kind] = record
+            if kind == "template_routed":
+                swapped = witness.predict_rows(model, data, test, swap=True)
+                row["models"]["template_routed_swap"] = witness.prediction_summary(swapped, data, test, frames, sparse_cut, ambiguous)
+        result["runs"].append(row)
+    with np.load(dataset_path, allow_pickle=False) as source:
+        result["physical_controls"] = witness.witness_controls({k: source[k] for k in source.files})
+    result["seconds"] = time.perf_counter() - start
+    destination = Path(result_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(result, indent=2, allow_nan=False) + "\n"
+    with destination.open("x", encoding="utf-8") as output:
+        output.write(serialized)
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1371,9 +1720,31 @@ if __name__ == "__main__":
     predict.add_argument("--native-output", type=Path)
     for command in (score, predict):
         command.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
+    study = commands.add_parser("witness", help="Compare normal surface predictors on held-out revisits")
+    study.add_argument("destination", type=Path, help="Fresh directory for observations and predictive results")
+    study.add_argument("--observations", type=Path, help="Reuse an explicitly supplied witness observation archive")
+    study.add_argument("--residual-from", type=Path, help="Fit corrections to measured geometry using the original study's fit rows")
     args = parser.parse_args()
     p.configure_runtime()
-    if args.command == "train":
+    if args.command == "witness":
+        import witness
+
+        args.destination.mkdir(parents=True, exist_ok=False)
+        observations = args.observations
+        if observations is None:
+            observations = args.destination / "observations.npz"
+            witness.collect_witness_observations(observations, fresh_holdout=args.residual_from is not None)
+        output = args.destination / "result.json"
+        if args.residual_from is None:
+            run_witness_models(observations, output)
+        else:
+            inputs = witness.residual_inputs(args.residual_from, observations)
+            fit_witness_residual(*inputs, output)
+            counts = witness.count_persistence(args.residual_from, observations)
+            with (args.destination / "counts.json").open("x", encoding="utf-8") as stream:
+                json.dump(counts, stream, indent=2, allow_nan=False)
+                stream.write("\n")
+    elif args.command == "train":
         fit_unified(args.destination, args.seed, args.steps, args.seconds, args.checkpoint)
     elif args.command == "evaluate":
         p.evaluate(load_model(args.checkpoint), args.checkpoint, args.destination, args.parent)
