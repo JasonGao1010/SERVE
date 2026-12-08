@@ -2310,10 +2310,7 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, repea
             records = []
             for f in frames:
                 raw = p.read_normal_record(fit[f])
-                # Only migrated cross-scan score regression needs native features on the peer.
-                needs_host = f == frame or (f == frame+1 and parent is not None and not explain)
-                obs = p.adapted_observations(host, raw["xyzi"], raw["slots"]) if needs_host else raw_observations(raw)
-                records.append((raw, obs))
+                records.append((raw, p.adapted_observations(host, raw["xyzi"], raw["slots"])))
             raw, full = records[0]
             center = full.xyz[rng.choice(p.normal_queries(frame,raw))] @ raw["pose"][:3,:3].T + raw["pose"][:3,3]
             crops = [unified_crop(r,o,center) for r,o in records]
