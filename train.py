@@ -392,7 +392,7 @@ class TemplateVerifier(nn.Module):
     def pooling_weights(self, z, keys, logits):
         return sum((logits + q).softmax(1) for q in self.context_logits(z, keys)) * 0.5
 
-    def relations(self, x, ids, query_delta=None, key_delta=None):
+    def relations(self, x, ids, query_delta=None, key_delta=None, *, measured=None, neighborhood=None, record=None):
         z = (x - self.mean) / self.scale
         q = self.query(z[:, :-4])
         keys = self.template_keys()[ids]
@@ -404,10 +404,25 @@ class TemplateVerifier(nn.Module):
         pair = self.match(torch.cat((query * keys, keys - query, distance), dim=-1))
         support = pair[:, :, 0]
         attention = self.pooling_weights(z, keys, pair[:, :, 1])
+        if measured is not None:
+            base = support
+            correction = self.compatibility(measured, neighborhood, ids, z[:, -4:], q, keys)
+            support = base + correction
+            if record is not None:
+                # The inherited readout increases anomaly surprise as these responses rise.
+                # Use the opposite orientation for normal physical agreement.
+                prior = self.compatibility.agreement(measured, ids)
+                # Use the numerical clip of the physical persistence control. The same
+                # correction that raises deployed surprise lowers predicted future agreement.
+                physical_logit = torch.logit(prior.double(), eps=1.e-12).to(correction) - correction
+                record.append(dict(logits=-support, anchored_logits=physical_logit, physical_prior=prior,
+                                   correction=correction, base=-base, surprise=support, attention=attention, distance=x[:, -4:],
+                                   query=q, measured=measured, neighborhood=neighborhood, keys=keys))
         return q, support, attention
 
-    def forward(self, x, ids, query_delta=None, key_delta=None):
-        q, support, attention = self.relations(x, ids, query_delta, key_delta)
+    def forward(self, x, ids, query_delta=None, key_delta=None, *, measured=None, neighborhood=None, record=None):
+        q, support, attention = self.relations(x, ids, query_delta, key_delta, measured=measured,
+                                               neighborhood=neighborhood, record=record)
         return self.readout(
             torch.cat((q, (attention * support).sum(1, keepdim=True), support.mean(1, keepdim=True)), 1)
         ).flatten()
@@ -450,7 +465,7 @@ class JointVerifier(nn.Module):
         return terms.sum(1)
 
 
-def shortlist_local(model, enc, context, ranges, ids, joint, error, physical, *, term_blocks=None):
+def shortlist_local(model, enc, context, ranges, ids, joint, error, physical, *, term_blocks=None, record=None):
     """Verify the four current joint templates with separate appearance and physical queries."""
     memory = model.joint_memory
     features = model.joint_features(enc["appearance"], enc["geometry"], enc.get("joint_residual")).double().cpu()
@@ -474,7 +489,8 @@ def shortlist_local(model, enc, context, ranges, ids, joint, error, physical, *,
         if "atg" in enc:
             dq, dk, state = model.post_interaction(enc["atg"][block], ordered, context[block],
                                                    physical[block], ranges[block])
-            response = model.shortlist.verifier(inputs, ordered, dq, dk)
+            response = model.shortlist.verifier(inputs, ordered, dq, dk, measured=enc["observed_support"][block],
+                                               neighborhood=enc["neighbor_support"][block], record=record)
             states.append(state)
         else:
             response = model.shortlist.verifier(inputs, ordered)
@@ -574,8 +590,7 @@ class NativeR3(nn.Module):
             surrounding.amax(-1), points[rows, :3].norm(dim=1)[:, None].expand_as(overlap) / 50,
         ), -1)
 
-    def spatial_prediction(self, edges, scores, delta=None, *, weight_blocks=None):
-        logits = self.edge_attention(edges).squeeze(-1)
+    def spatial_prediction(self, logits, scores, delta=None, *, weight_blocks=None):
         weights = (logits if delta is None else logits + delta).softmax(-1)
         if weight_blocks is not None:
             weight_blocks.append(weights)
@@ -618,8 +633,12 @@ class NativeR3(nn.Module):
         sample = dict(xyzi=points)
         return sample, enc
 
-    def predict_measurements(self, obs, inputs, *, evidence=None, decomposition=None):
+    def predict_measurements(self, obs, inputs, *, evidence=None, decomposition=None, reference_context=None):
         sample, enc = self.encode_measurements(obs, inputs)
+        if reference_context is not None:
+            if reference_context.shape != (len(obs.ids), 2 * (self.classes + 1)):
+                raise ValueError("Precomputed full-scan reference context is not aligned with source rows")
+            enc["reference_context"] = reference_context
         pred = self.score_encoded(sample, enc, evidence=evidence, decomposition=decomposition)
         pred["slots"] = obs.ids
         return pred
@@ -722,32 +741,46 @@ class NativeR3(nn.Module):
         if readout is not None:
             mean = (distance_support + scale_support) * 0.5
             geom = geom + readout.geometry_mix.clamp(0, 1) * (mean - geom)
-        design = neighbor_design(sample, enc, np.arange(len(xyz)))
-        context = torch.as_tensor(design, device=device, dtype=energy.dtype)
+        context = enc.get("reference_context")
+        if context is None:
+            design = neighbor_design(sample, enc, np.arange(len(xyz)))
+            context = torch.as_tensor(design, device=device, dtype=energy.dtype)
         target = torch.cat([F.normalize(enc[k], dim=1) for k in ("appearance", "geometry")], 1)
         ranges = torch.linalg.vector_norm(sample["xyzi"][:, :3], dim=1)
+        neighbors = torch.as_tensor(near, device=device, dtype=torch.long)
+        probs = (-energy).softmax(1)
+        row_blocks = torch.arange(len(xyz), device=device).split(8192)
+        # Compute the eight shared affinities once. Before verification these weights pool
+        # observations, independent of template and score. The inherited spatial readout
+        # can subsequently refine the same logits with the verifier's joint relation.
+        logits = torch.cat([self.edge_attention(self.edge_features(sample["xyzi"], probs, rows, neighbors[rows])
+                                                ).squeeze(-1) for rows in row_blocks])
+        if "observed_support" in enc:
+            enc["neighbor_support"] = torch.cat([(logits[rows].softmax(1)[:, :, None]
+                                                  * enc["observed_support"][neighbors[rows]]).sum(1)
+                                                 for rows in row_blocks])
         term_blocks = [] if decomposition is not None else None
+        record = [] if evidence is not None else None
         local_score, relation = shortlist_local(
             self, enc, context, ranges, ids, joint, self.neighbor_residual(context, target), enc["physical"],
-            term_blocks=term_blocks
+            term_blocks=term_blocks, record=record
         )
         a = appearance * self.support_gain[0] + self.support_offset[0]
         g = geom * self.support_gain[1] + self.support_offset[1]
         semantic = energy.argmin(1)
-        neighbors = torch.as_tensor(near, device=device, dtype=torch.long)
-        probs = (-energy).softmax(1)
         edge_state = readout.edge_embed(relation) if relation is not None else None
         blocks = []
         weight_blocks = [] if decomposition is not None else None
-        for rows in torch.arange(len(xyz), device=device).split(8192):
+        for rows in row_blocks:
             ids_near = neighbors[rows]
-            edges = self.edge_features(sample["xyzi"], probs, rows, ids_near)
             delta = readout.edge_delta(edge_state, rows, ids_near) if relation is not None else None
-            blocks.append(self.spatial_prediction(edges, local_score[ids_near], delta, weight_blocks=weight_blocks))
+            blocks.append(self.spatial_prediction(logits[rows], local_score[ids_near], delta, weight_blocks=weight_blocks))
         local = torch.cat(blocks)
         if evidence is not None:
             evidence.update({k: enc[k] for k in ("appearance", "alternate_appearance", "geometry",
                                                   "estimated_support", "view_variance", "physical")})
+            if record:
+                evidence["compatibility"] = {k: torch.cat([r[k] for r in record]) for k in record[0]}
             evidence.update(reference_context=context, range=ranges)
             evidence["neighbors"] = neighbors
             evidence.update(A=appearance, G=geom, local_score=local_score, spatial=local)
@@ -785,6 +818,64 @@ class RelativeMetric(nn.Module):
         return original + original @ (0.5 * delta / (1 + torch.linalg.vector_norm(delta)))
 
 
+def occupied_cells(xyz, meters):
+    cells = np.floor(xyz.astype(np.float64) / meters).astype(np.int64)
+    cells -= cells.min(0)
+    key = np.ravel_multi_index(cells.T, tuple(cells.max(0) + 1))
+    _, inverse, counts = np.unique(key, return_inverse=True, return_counts=True)
+    order = np.argsort(inverse, kind="stable")
+    return inverse, counts, order
+
+
+def cell_support(xyz, inverse, counts, order):
+    """Cell count, horizontal extent, vertical relief and RMS orthogonal plane departure (metres).
+
+    The minimum eigenvalue of centered metric covariance is the least-squares plane residual variance.
+    Fewer than four returns always admit a plane through every observed point.
+    """
+    starts = np.r_[0, counts.cumsum()[:-1]]
+    ordered = xyz[order].astype(np.float64)
+    center = np.add.reduceat(ordered, starts, axis=0) / counts[:, None]
+    offsets = ordered - np.repeat(center, counts, axis=0)
+    outer = offsets[:, :, None] * offsets[:, None, :]
+    covariance = np.add.reduceat(outer, starts, axis=0) / counts[:, None, None]
+    spread = covariance.diagonal(axis1=1, axis2=2)
+    thickness = np.zeros(len(counts))
+    valid = counts >= 4
+    thickness[valid] = np.sqrt(np.linalg.eigvalsh(covariance[valid])[:, 0].clip(min=0))
+    evidence = np.column_stack((np.log1p(counts), np.sqrt(spread[:, :2].sum(1)), np.sqrt(spread[:, 2]), thickness))
+    return evidence[inverse].astype(np.float32)
+
+
+def measured_support(xyz):
+    return np.column_stack([cell_support(xyz, *occupied_cells(xyz, width)) for width in (0.35, 1.4)])
+
+
+class PhysicalCompatibility(nn.Module):
+    """Learn how observed support changes each existing verifier response on its own absolute scale."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("profiles", torch.zeros(512, 8))
+        self.register_buffer("scale", torch.ones(8))
+        # Constant, standardized log distance and query-key agreement condition
+        # the intercept and coefficient of each squared physical deviation.
+        self.coefficients = nn.Parameter(torch.zeros(3, 17))
+
+    def agreement(self, measured, ids):
+        residual = (measured[:, None] - self.profiles[ids]) / self.scale
+        return (-0.5 * residual.square().mean(2)).exp()
+
+    def forward(self, measured, neighborhood, ids, distance, query, keys):
+        means = self.profiles[ids]
+        center_delta = (measured[:, None] - means) / self.scale
+        neighbor_delta = (neighborhood[:, None] - means) / self.scale
+        physical = F.pad(torch.cat((center_delta.square(), neighbor_delta.square()), 2), (1, 0), value=1.)
+        relation = torch.stack((torch.ones_like(distance), distance,
+                                F.cosine_similarity(query[:, None], keys, dim=2)), dim=2)
+        return ((relation @ self.coefficients) * physical).sum(2)
+
+
 class ScanHierarchy(nn.Module):
     """Aggregate learned appearance and raw-return states within nested metric cells."""
 
@@ -806,14 +897,13 @@ class ScanHierarchy(nn.Module):
             local.append(self.local(torch.cat((fine.mean(1), fine.amax(1)), 1)))
         geometry = torch.cat(local)
         xyz = observations.xyz
+        support = []
         for meters, appearance_level, physical_level in zip(
             (0.35, 1.4), self.appearance_levels, self.physical_levels
         ):
-            cells = np.floor(xyz.astype(np.float64) / meters).astype(np.int64)
-            cells -= cells.min(0)
-            key = np.ravel_multi_index(cells.T, tuple(cells.max(0) + 1))
-            _, inverse, counts = np.unique(key, return_inverse=True, return_counts=True)
-            order = torch.as_tensor(np.argsort(inverse, kind="stable"), device=points.device)
+            inverse, counts, indices = occupied_cells(xyz, meters)
+            support.append(cell_support(xyz, inverse, counts, indices))
+            order = torch.as_tensor(indices, device=points.device)
             group = torch.as_tensor(inverse, device=points.device)
             count = torch.as_tensor(counts, device=points.device)
             features = torch.cat((appearance, geometry, points[:, :3]), 1)
@@ -824,7 +914,7 @@ class ScanHierarchy(nn.Module):
             # Appearance and raw geometry stay independent until template interaction.
             appearance = appearance + appearance_level(torch.cat((appearance, a, location), 1))
             geometry = geometry + physical_level(torch.cat((geometry, g, location), 1))
-        return torch.stack((appearance, geometry), 1)
+        return torch.stack((appearance, geometry), 1), torch.as_tensor(np.column_stack(support), device=points.device)
 
 
 class FunctionPreservingATG(NativeR3):
@@ -850,6 +940,7 @@ class FunctionPreservingATG(NativeR3):
         self.query_delta = nn.Linear(width + 1, 64)
         self.key_delta = nn.Linear(width + 1, 64)
         self.extension_readout = LearnableReadout(width)
+        self.shortlist.verifier.compatibility = PhysicalCompatibility()
         self.register_buffer("reference_prior", torch.full((4, 512), 1. / 512))
         for head in (*self.expansion.values(), self.query_delta, self.key_delta):
             nn.init.zeros_(head.weight)
@@ -895,7 +986,7 @@ class FunctionPreservingATG(NativeR3):
         return self.interaction(inputs)[:, :2]
 
     def encode_measurements(self, obs, inputs):
-        independent = self.hierarchy(obs, inputs)
+        independent, measured = self.hierarchy(obs, inputs)
         a, g = independent.unbind(1)
         _, global_templates = self.template_tokens()
         tokens = torch.cat([self.pre_interaction(block, global_templates) for block in independent.split(1024)])
@@ -907,6 +998,7 @@ class FunctionPreservingATG(NativeR3):
             extensions[name] = extensions[name].flatten()
         sample, enc = super().encode_measurements(obs, inputs, extensions=extensions)
         enc["atg"] = tokens
+        enc["observed_support"] = measured
         enc["joint_residual"] = self.expansion["joint_residual"](tokens.flatten(1))
         return sample, enc
 
@@ -946,6 +1038,14 @@ class FunctionPreservingATG(NativeR3):
         return q_delta, k_delta, shared
 
 
+def restore_unified(model, state):
+    """Older unified exports predate the zero-initialized physical response correction."""
+    prefix = "shortlist.verifier.compatibility."
+    if not any(name.startswith(prefix) for name in state):
+        state = {**state, **{name: t for name, t in model.state_dict().items() if name.startswith(prefix)}}
+    model.load_state_dict(state, strict=True)
+
+
 def load_model(path=DEFAULT_CHECKPOINT, *, init_seed=SEED):
     """Load the unified pointwise detector for prediction or official evaluation."""
     p.configure_runtime()
@@ -954,7 +1054,7 @@ def load_model(path=DEFAULT_CHECKPOINT, *, init_seed=SEED):
     if saved.get("kind") != "function-preserving-atg":
         raise ValueError("Expected a function-preserving A/T/G checkpoint")
     model = FunctionPreservingATG(saved["native_width"], saved["classes"], width=saved["width"])
-    model.load_state_dict(saved["model"])
+    restore_unified(model, saved["model"])
     return model.cuda().eval()
 
 
@@ -1164,6 +1264,17 @@ def unified_metric_drift(current, fixed, rows, widths):
     return differences.square().mean(1).sqrt()
 
 
+def save_unified(model, path, seed, steps, **details):
+    temp = path.with_suffix(".tmp")
+    try:
+        torch.save(dict(kind="function-preserving-atg", native_width=model.native_width, classes=model.classes,
+                        width=model.width, model=model.state_dict(), seed=seed, steps=steps,
+                        source_sha256=APPEARANCE_SOURCE_SHA, region_pooling="connected", **details), temp)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def fit_unified(destination, seed, steps, seconds, checkpoint=None):
     """Fit one stage with fixed reference identities on real normal observations from the optimizer split."""
     if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
@@ -1177,22 +1288,12 @@ def fit_unified(destination, seed, steps, seconds, checkpoint=None):
         if (saved.get("kind") != "function-preserving-atg" or saved.get("source_sha256") != APPEARANCE_SOURCE_SHA
                 or saved.get("seed") != seed or steps == 0):
             raise ValueError("Resume requires a function-preserving checkpoint from this source and seed")
-        model.load_state_dict(saved["model"], strict=True)
+        restore_unified(model, saved["model"])
         completed = int(saved["steps"])
     destination.mkdir(parents=True)
 
-    def save(name, updates):
-        temp = destination / (name + ".tmp")
-        try:
-            torch.save(dict(kind="function-preserving-atg", native_width=model.native_width, classes=model.classes,
-                            width=model.width, model=model.state_dict(), seed=seed, steps=updates,
-                            source_sha256=APPEARANCE_SOURCE_SHA, region_pooling="connected"), temp)
-            temp.replace(destination / name)
-        finally:
-            temp.unlink(missing_ok=True)
-
     if steps == 0:
-        save("initial.pt", 0)
+        save_unified(model, destination / "initial.pt", seed, 0)
         return
     host = p.FrozenHost()
     enrollment, _, fit = normal_fit_groups(p.normal_populations()[0])
@@ -1206,6 +1307,7 @@ def fit_unified(destination, seed, steps, seconds, checkpoint=None):
     if not torch.all(widths > 0):
         raise ValueError("Invalid source distance widths")
     # Only the active three scans and their current crop are retained. The host is frozen.
+    model.shortlist.verifier.compatibility.requires_grad_(False)
     parameters = {k: v for k, v in model.named_parameters() if v.requires_grad}
     optimizer = torch.optim.SGD(parameters.values(), lr=1.e-3)
     initial = {k: v.detach().cpu().clone() for k, v in parameters.items()}
@@ -1323,7 +1425,7 @@ def fit_unified(destination, seed, steps, seconds, checkpoint=None):
     for name, value in parameters.items():
         group = name.split(".")[0]
         updates[group] = updates.get(group, 0.) + (value.detach().cpu()-initial[name]).double().square().sum().item()
-    save("model.pt", step+1)
+    save_unified(model, destination / "model.pt", seed, step+1)
     p.write_json(destination / "fit.json", dict(seed=seed, steps=step+1, starting_step=completed,
                  source_sha256=APPEARANCE_SOURCE_SHA, tasks=counts, enrollment=[i for i, _ in enrollment],
                  optimizer_frames=sorted(seen), source_distance_rms_budget_iqr=.1,
@@ -1334,6 +1436,297 @@ def fit_unified(destination, seed, steps, seconds, checkpoint=None):
                  crop_returns=2048, inner_returns=1024, primary_queries=128,
                  optimizer="SGD", learning_rate=.001, gradient_clip=5., optimizer_seconds=optimizer_seconds,
                  seconds=time.perf_counter()-started))
+
+
+@torch.no_grad()
+def full_compatibility_inputs(model, full, *, context):
+    """Measure the complete source scan before gathering any crop slots.
+
+    The independent native features give an ordered-retrieval oracle when the A/G and joint
+    retrieval expansions are zero. Normal fit can update the post-retrieval verifier and shared
+    representation, while these frozen expansions keep the enrolled reference coordinates fixed.
+    """
+    rows = np.arange(len(full.ids))
+    inputs = native_measurements(full, rows)
+    sample, encoded = NativeR3.encode_measurements(model, full, inputs)
+    features = model.joint_features(encoded["appearance"], encoded["geometry"])
+    surrounding = None
+    if context:
+        surrounding = torch.as_tensor(neighbor_design(sample, encoded, rows),
+                                      dtype=full.logits.dtype, device=full.logits.device)
+    return inputs, surrounding, features
+
+
+def complete_observation_support(obs, full, full_support, tree, rows):
+    """Require identical measured source cells and eight full-scan neighbor identities for each query."""
+    if not len(rows):
+        return np.zeros(0, dtype=bool)
+    crop_rows = np.searchsorted(full.ids, obs.ids)
+    if not np.array_equal(full.ids[crop_rows], obs.ids):
+        raise ValueError("Crop and full-scan slots differ")
+    source = measured_support(obs.xyz)
+    # Compare all eight values; equal counts at both scales imply the full occupied cells
+    # are present. Also verify the actual continuous values used by the verifier.
+    complete = (source == full_support[crop_rows]).all(1)
+    near = other_neighbors(obs.xyz, 32)[0][rows, :8]
+    query_rows = crop_rows[rows]
+    distances, indices = tree.query(full.xyz[query_rows], k=33, eps=0, workers=1)
+    distances[indices == query_rows[:, None]] = np.inf
+    order = np.argsort(distances, axis=1, kind="stable")[:, :8]
+    nearest = np.take_along_axis(indices, order, axis=1)
+    same_set = (np.sort(crop_rows[near], axis=1) == np.sort(nearest, axis=1)).all(1)
+    return complete[rows] & complete[near].all(1) & same_set
+
+
+@torch.no_grad()
+def enroll_support(model, host, records, seed):
+    """Enroll physical support in four selected templates, independently of supervised surfaces."""
+    bank = model.shortlist.verifier.compatibility
+    total = torch.zeros_like(bank.profiles, dtype=torch.float64, device="cpu")
+    freq = torch.zeros(len(total), dtype=torch.float64)
+    first, second = torch.zeros_like(total[0]), torch.zeros_like(total[0])
+    count, eligible = 0, 0
+    for frame, record in records:
+        raw = p.read_normal_record(record)
+        full = p.adapted_observations(host, raw["xyzi"], raw["slots"])
+        rng = np.random.default_rng([seed, frame, 31])
+        center = full.xyz[rng.choice(p.normal_queries(frame, raw))]
+        obs, _, inside = unified_crop(raw, full, center @ raw["pose"][:3, :3].T + raw["pose"][:3, 3])
+        _, _, features = full_compatibility_inputs(model, full, context=False)
+        support = measured_support(full.xyz)
+        rows = np.flatnonzero(inside)
+        eligible += len(rows)
+        rows = rows[complete_observation_support(obs, full, support, cKDTree(full.xyz), rows)]
+        source = np.searchsorted(full.ids, obs.ids[rows])
+        if not len(source):
+            continue
+        ids = model.joint_memory(features[source])[1].cpu().flatten()
+        y = torch.from_numpy(support[source]).double()
+        total.index_add_(0, ids, y.repeat_interleave(4, dim=0))
+        freq += torch.bincount(ids, minlength=len(freq))
+        first += y.sum(0)
+        second += (y*y).sum(0)
+        count += len(y)
+    mean = first / count
+    scale = (second / count - mean.square()).sqrt()
+    if not (torch.isfinite(scale) & (scale > 0)).all():
+        raise ValueError("Enrollment requires nonconstant measured support at both scales")
+    # Eight pseudo-observations with the global mean shrink rare profiles and
+    # make the zero-enrollment fallback exactly the unconditional mean.
+    bank.profiles.copy_((total + 8*mean) / (freq[:, None] + 8))
+    bank.scale.copy_(scale)
+    return dict(returns=count, eligible=eligible, template_counts=freq.long().tolist(), pseudo_observations=8,
+                measurement_scale=scale.tolist(), measurement_mean=mean.tolist())
+
+
+@torch.no_grad()
+def compatibility_crops(model, host, optimizer, seed):
+    """Preselect optimizer and disjoint validation windows; only the source uses frozen host features."""
+    from witness import witness_triples
+
+    samples = [[], []]
+    coverage = [dict(registered=0, complete=0), dict(registered=0, complete=0)]
+    for split, frame in witness_triples(optimizer):
+        frames = (frame, frame+1, frame+2)
+        records = []
+        for j in frames:
+            raw = p.read_normal_record(optimizer[j])
+            if j == frame:
+                full = p.adapted_observations(host, raw["xyzi"], raw["slots"])
+            else:
+                empty = torch.empty((len(raw["slots"]), 0))
+                full = p.PointObservations(raw["xyzi"][:, :3], raw["slots"], empty, empty, (), raw["xyzi"][:, 3])
+            records.append((raw, full))
+        future = measured_support(records[1][1].xyz)
+        rng = np.random.default_rng([seed, frame, 1849])
+        raw, full = records[0]
+        support, tree = measured_support(full.xyz), cKDTree(full.xyz)
+        inputs, context, features = full_compatibility_inputs(model, full, context=True)
+        centers = full.xyz[rng.choice(p.normal_queries(frame, raw), 2, replace=False)]
+        proposed, used = set(), set()
+        for center in centers @ raw["pose"][:3, :3].T + raw["pose"][:3, 3]:
+            crops = [unified_crop(r, f, center) for r, f in records]
+            left, right = unified_correspondences(frames, crops, records)
+            obs = crops[0][0]
+            keep = np.array([int(slot) not in used for slot in obs.ids[left]], dtype=bool)
+            left, right = left[keep], right[keep]
+            if not len(left):
+                continue
+            proposed.update(obs.ids[left].tolist())
+            same = complete_observation_support(obs, full, support, tree, left)
+            left, right = left[same], right[same]
+            coverage[split]["complete"] += len(left)
+            if not len(left):
+                continue
+            used.update(obs.ids[left].tolist())
+            target_slots = crops[1][0].ids[right]
+            indices = np.searchsorted(records[1][1].ids, target_slots)
+            if not np.array_equal(records[1][1].ids[indices], target_slots):
+                raise ValueError("Registered target slots no longer match the second scan")
+            source = np.searchsorted(full.ids, obs.ids)
+            if not np.array_equal(full.ids[source], obs.ids):
+                raise ValueError("Source inputs and observed crop slots differ")
+            gathered = tuple(t[source] for t in inputs)
+            ordered = model.joint_memory(features[source[left]])[1]
+            samples[split].append((frame, obs, left, target_slots, torch.as_tensor(future[indices],
+                device=obs.features.device), gathered, context[source], ordered))
+        coverage[split]["registered"] += len(proposed)
+    if any(not group for group in samples):
+        raise ValueError("Missing training or validation correspondences")
+    return samples, coverage
+
+
+def matched_compatibility(model, sample, *, diagnostics=False, anchored=False):
+    """Score the real deployed verifier and compare its four logits to a separate registered scan."""
+    frame, obs, rows, target_slots, future, inputs, context, ordered = sample
+    state = {}
+    parts = {} if diagnostics else None
+    model.predict_measurements(obs, inputs, reference_context=context, evidence=state, decomposition=parts)
+    ids = state["reference_ids"][rows]
+    if not torch.equal(ids, ordered):
+        raise ValueError("Crop candidate identities differ from full-scan native retrieval")
+    if not torch.equal(state["reference_context"][rows], context[rows]):
+        raise ValueError("Verifier context differs from the complete source observation")
+    if not torch.equal(state["physical"][rows], inputs[0][rows, -8:]):
+        raise ValueError("Physical moments differ from the complete source observation")
+    bank = model.shortlist.verifier.compatibility
+    target = bank.agreement(future, ids)
+    pair = state["compatibility"]
+    logits = pair["anchored_logits" if anchored else "logits"][rows]
+    if not diagnostics:
+        return logits, target
+    data = {k: v[rows].detach().cpu().numpy() for k, v in pair.items()}
+    return dict(**data, frame=np.full(len(rows), frame, np.int32), slot=obs.ids[rows], second_slot=target_slots,
+                ids=ids.cpu().numpy(),
+                calibrated=parts["local_terms"][rows, 2].cpu().numpy(), target=target.cpu().numpy(),
+                future=future.cpu().numpy(), context=state["reference_context"][rows].cpu().numpy())
+
+
+@torch.no_grad()
+def compatibility_summary(model, groups, archive=None, identity=None, *, anchored=False):
+    all_rows, metrics = [], []
+    snapshots = []
+    for split, group in enumerate(groups):
+        examples = [matched_compatibility(model, row, diagnostics=True) for row in group]
+        data = {k: np.concatenate([x[k] for x in examples]) for k in examples[0]}
+        ids = np.stack((data["frame"], data["slot"]), 1)
+        if len(np.unique(ids, axis=0)) != len(ids):
+            raise ValueError("Repeated evaluation center")
+        fixed = tuple(data[k] for k in ("frame", "slot", "second_slot", "ids", "future", "target"))
+        if identity is not None and any(not np.array_equal(a, b) for a, b in zip(fixed, identity[split])):
+            raise ValueError("Initial and trained registered identities, candidate ordering or physical targets changed")
+        snapshots.append(fixed)
+        target = torch.from_numpy(data["target"]).double()
+        logits = torch.from_numpy(data["anchored_logits" if anchored else "logits"]).double()
+        comparisons = {}
+        for name in ("logits", "anchored_logits", "physical_prior"):
+            values = torch.from_numpy(data[name]).double()
+            if name == "physical_prior":
+                values = torch.logit(values, eps=1.e-12)
+            comparisons[name] = dict(bce=float(F.binary_cross_entropy_with_logits(values, target)),
+                                     brier=float((values.sigmoid() - target).square().mean()))
+        q = logits.sigmoid()
+        verifier = data["calibrated"]
+        loss = F.binary_cross_entropy_with_logits(logits, target, reduction="none").mean(1).numpy()
+        metrics.append(dict(centers=len(q), crops=len(group), frames=np.unique(data["frame"]).tolist(),
+                            bce=float(loss.mean()), brier=float((q-target).square().mean()),
+                            predictions=comparisons, mean_abs_correction=float(np.abs(data["correction"]).mean()),
+                            mean_q=float(q.mean()), std_q=float(q.std(correction=0)),
+                            mean_within_set_std_q=float(q.std(1, correction=0).mean()),
+                            target_mean=float(target.mean()), target_std=float(target.std(correction=0)),
+                            target_within_set_std=float(target.std(1, correction=0).mean()),
+                            unique_template_ids=int(np.unique(data["ids"]).size),
+                            positive_calibrated_verifier_fraction=float((verifier > 0).mean()),
+                            saturated_calibrated_verifier_fraction=float((verifier >= 1).mean()),
+                            frame_bce={int(f): float(loss[data["frame"] == f].mean()) for f in np.unique(data["frame"])}))
+        if archive is not None:
+            all_rows.append(dict(**data, split=np.full(len(ids), split, np.int8)))
+    if archive is not None:
+        with archive.open("xb") as stream:
+            np.savez_compressed(stream, **{k: np.concatenate([d[k] for d in all_rows]) for k in all_rows[0]})
+    return dict(fit=metrics[0], validation=metrics[1]), snapshots
+
+
+def fit_compatibility(destination, seed, steps, seconds, checkpoint, *, export_pairs=False, anchored=False):
+    """Train the existing verifier's deployed per-template logits against measured future surface support."""
+    if steps == 0:
+        return fit_unified(destination, seed, steps, seconds, checkpoint)
+    if destination.exists() or steps < 1 or not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("Use a fresh destination and positive step and time budgets")
+    if checkpoint is None:
+        reference = _load_reference()
+        model = FunctionPreservingATG.from_reference(reference, seed=seed).eval()
+        starting_steps, starting_digest = 0, APPEARANCE_SOURCE_SHA
+        del reference
+    else:
+        saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        if (saved.get("source_sha256") != APPEARANCE_SOURCE_SHA or saved.get("seed") != seed
+                or saved.get("steps") != 0):
+            raise ValueError("Compatibility fit requires a zero-update checkpoint from the declared source and seed")
+        model = load_model(checkpoint, init_seed=seed).eval()
+        starting_steps, starting_digest = int(saved["steps"]), p.digest(checkpoint)
+        del saved
+    if any(torch.count_nonzero(v) for v in model.expansion.parameters()):
+        raise ValueError("Independent retrieval expansions must retain their zero-update coordinates")
+    destination.mkdir(parents=True)
+    started = time.perf_counter()
+    host = p.FrozenHost()
+    enroll, _, fit = normal_fit_groups(p.normal_populations()[0])
+    enrollment = enroll_support(model, host, enroll, seed)
+    groups, coverage = compatibility_crops(model, host, dict(fit), seed)
+    before, identity = compatibility_summary(model, groups, destination / "pairs.npz" if export_pairs else None,
+                                             anchored=anchored)
+    # Preserve retrieval geometry, marginal distances, regional calibration and
+    # original verifier readout. The encoder and actual post-retrieval query and keys
+    # can learn through the same live response used by that readout at deployment.
+    prefixes = ("hierarchy.", "interaction.", "edge_attention.", "role", "template_identity", "template_pool", "bank_projection.",
+                "blind_", "query_delta.", "key_delta.", "shortlist.verifier.match.", "shortlist.verifier.compatibility.")
+    params = {k: v for k, v in model.named_parameters() if k.startswith(prefixes)}
+    for name, v in model.named_parameters():
+        v.requires_grad_(name in params)
+    physical = model.shortlist.verifier.compatibility.coefficients
+    remaining = [v for v in params.values() if v is not physical]
+    opt = torch.optim.Adam([dict(params=[physical], lr=.002), dict(params=remaining, lr=.0001)])
+    initial = {k: v.detach().clone() for k,v in params.items()}
+    rng = np.random.default_rng([seed, 1850])
+    steps_done = 0
+    observations = 0
+    losses, gradient = [], {}
+    train_start = time.perf_counter()
+    while steps_done < steps and time.perf_counter()-train_start < seconds:
+        for i in rng.permutation(len(groups[0])):
+            logits, target = matched_compatibility(model, groups[0][i], anchored=anchored)
+            loss = F.binary_cross_entropy_with_logits(logits, target)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(params.values(), 5., error_if_nonfinite=True)
+            for name, v in params.items():
+                if v.grad is not None:
+                    group = name.rsplit(".", 1)[0] if name.startswith("shortlist.") else name.split(".")[0]
+                    gradient[group] = max(gradient.get(group, 0.), float(v.grad.norm()))
+            opt.step()
+            losses.append(float(loss.detach()))
+            steps_done += 1
+            observations += len(target)
+            if steps_done >= steps or time.perf_counter()-train_start >= seconds:
+                break
+    elapsed = time.perf_counter()-train_start
+    updates = {}
+    for name, v in params.items():
+        group = name.rsplit(".", 1)[0] if name.startswith("shortlist.") else name.split(".")[0]
+        updates[group] = updates.get(group, 0.) + float((v.detach() - initial[name]).double().square().sum())
+    after, _ = compatibility_summary(model, groups, identity=identity, anchored=anchored)
+    objective_name = "anchored-compatibility" if anchored else "normal-compatibility"
+    save_unified(model, destination / "model.pt", seed, starting_steps + steps_done, objective=objective_name)
+    p.write_json(destination / "fit.json", dict(objective=objective_name, seed=seed, steps=steps_done,
+        starting_sha256=starting_digest,
+        optimizer_seconds=elapsed, elapsed_seconds=time.perf_counter()-started, observations=observations,
+        enrollment_frames=[f for f, _ in enroll], enrollment=enrollment, full_cell_coverage=dict(fit=coverage[0], validation=coverage[1]),
+        identical_centers_ordered_templates_and_targets=True, full_scan_native_retrieval_and_context_verified=True,
+        before=before, after=after,
+        train_bce=losses, group_update_l2={k: math.sqrt(v) for k,v in updates.items()}, max_clipped_gradient=gradient,
+        parameter_count=sum(v.numel() for v in params.values()), physical_coefficients=physical.detach().cpu().tolist(),
+        optimizer="Adam", coefficient_learning_rate=.002, backbone_learning_rate=.0001, gradient_clip=5.))
 
 
 @torch.inference_mode()
@@ -1717,6 +2110,77 @@ def _fit_witness_models(dataset_path, result_path, seeds, steps, batch, template
     return result
 
 
+class ProfileControl(nn.Module):
+    """Predict each production target with or without the retrieved key, at equal capacity."""
+    def __init__(self, inputs, key_size):
+        super().__init__()
+        self.observed = nn.Linear(inputs, key_size)
+        self.response = nn.Sequential(nn.SiLU(), nn.Linear(key_size, 32), nn.SiLU(), nn.Linear(32, 1))
+
+    def forward(self, obs, keys, keyed):
+        h = self.observed(obs)
+        return self.response(h + keys if keyed else h).squeeze(-1)
+
+
+def fit_profile_control(obs, keys, target, batches, seed, *, keyed):
+    torch.manual_seed(seed)
+    model = ProfileControl(obs.shape[-1], keys.shape[-1])
+    nn.init.zeros_(model.response[-1].weight)
+    nn.init.zeros_(model.response[-1].bias)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=.001)
+    for rows in batches:
+        pred = model(obs[rows], keys[rows], keyed)
+        loss = F.binary_cross_entropy_with_logits(pred, target[rows])
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+    return model.eval()
+
+
+class WitnessVerifier(nn.Module):
+    """Read the same four metric distances, aggregate learned response vectors, predict actual target data."""
+    def __init__(self, input_size, key_size, classes, keyed, physical):
+        super().__init__()
+        self.keyed, self.physical = keyed, physical
+        self.query = nn.Linear(input_size, key_size)
+        self.metric = nn.Linear(1, key_size)
+        self.response = nn.Sequential(nn.SiLU(), nn.Linear(key_size, 32), nn.SiLU())
+        self.attention = nn.Linear(32, 1)
+        self.read = nn.Sequential(nn.Linear(key_size + 64, 32), nn.SiLU())
+        self.out = nn.Linear(32, 12 + classes)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, obs, distance, keys, moments, base, semantic):
+        q = self.query(obs)
+        pair = q[:, None] + self.metric(distance.unsqueeze(-1))
+        u = self.response(pair + keys if self.keyed else pair)
+        weights = self.attention(u).softmax(1)
+        h = self.read(torch.cat((q, u.mean(1), (weights*u).sum(1)), 1))
+        out = self.out(h)
+        # The generic model can read the same two physical moments in obs; its basis is learned.
+        basis = moments if self.physical else h[:, :8].reshape(-1, 4, 2)
+        sector = base + out[:, :4] + (out[:, 4:12].reshape(-1, 4, 2) * basis).sum(-1)
+        return sector, semantic + out[:, 12:]
+
+
+def fit_witness_verifier(data, batches, seed, *, keyed, physical):
+    """Fit a common response network to measured geometry and mapped normal categories."""
+    torch.manual_seed(seed)
+    model = WitnessVerifier(data[0].shape[1], data[2].shape[-1], data[5].shape[1], keyed, physical)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=.001)
+    for rows in batches:
+        sector, semantic = model(*(v[rows] for v in data[:6]))
+        y, mask, label = (v[rows] for v in data[6:])
+        loss = F.binary_cross_entropy_with_logits(sector[mask], y[mask])
+        if (label >= 0).any():
+            loss = loss + F.cross_entropy(semantic, label, ignore_index=-1)
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+    return model.eval()
+
+
 class SectorPredictor(nn.Module):
     """Cumulative first-scan features with an unrestricted distribution on all sixteen sector patterns."""
     def __init__(self, stage, center_dim, edge_dim, width):
@@ -1984,6 +2448,9 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
+    train.add_argument("--objective", choices=("compatibility", "anchored-compatibility", "inherited"),
+                       help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
+    train.add_argument("--export-pairs", action="store_true", help="Export aligned verifier inputs for fitted controls")
     score = commands.add_parser("evaluate", help="Evaluate on fixed Dev-192 with sampled normal calibration")
     score.add_argument("destination", nargs="?", type=Path, default=p.ROOT / "assets/runs/evaluation")
     score.add_argument("--parent", type=Path, help="Completed parent evaluation for paired comparisons")
@@ -2023,7 +2490,17 @@ if __name__ == "__main__":
                 json.dump(counts, stream, indent=2, allow_nan=False)
                 stream.write("\n")
     elif args.command == "train":
-        fit_unified(args.destination, args.seed, args.steps, args.seconds, args.checkpoint)
+        objective = args.objective
+        if objective is None and args.checkpoint is not None:
+            saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+            if saved.get("steps", 0) > 0 and saved.get("objective") not in ("normal-compatibility", "anchored-compatibility"):
+                objective = "inherited"
+            del saved
+        if objective in (None, "compatibility", "anchored-compatibility"):
+            fit_compatibility(args.destination, args.seed, args.steps, args.seconds, args.checkpoint,
+                              export_pairs=args.export_pairs, anchored=objective == "anchored-compatibility")
+        else:
+            fit_unified(args.destination, args.seed, args.steps, args.seconds, args.checkpoint)
     elif args.command == "evaluate":
         p.evaluate(load_model(args.checkpoint), args.checkpoint, args.destination, args.parent)
     else:

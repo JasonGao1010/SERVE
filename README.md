@@ -8,13 +8,15 @@ The frozen STU-adapted LitePT host provides point-aligned features and logits. T
 
 Three banks contain 512 normal references each. The appearance branch combines a two-view fourth-neighbor radius with semantic ambiguity, then applies range correction, ordered neighborhood pooling and scan normalization. The geometry branch combines the nearest-reference distance with a learned physical-support estimate. Its inherited coordinate uses both native host features and measured returns.
 
-The joint branch retrieves four ordered reference identities. A surrounding-cell query and a range prior provide context for those identities. A second pass of the shared attention and a pair verifier combine the observed distances, context prediction error and reference compatibility. Edge attention pools neighboring verifier scores. The model adds appearance, geometry and neighborhood evidence, then refines each point score using statistics from its connected same-semantic-class surface.
+The joint branch retrieves four ordered reference identities. A surrounding-cell query and a range prior provide context for those identities. A shared spatial attention pools eight neighbors' measured counts, horizontal and vertical extent, and perpendicular spread about the fitted surface. A per-reference verifier compares the center and pooled measurements with that reference's enrolled physical profile. Its contextual query, absolute distance and key condition the comparison. Both the weighted and ordinary mean of the four responses enter the inherited readout. Spatial attention then pools neighboring verifier scores. The model adds appearance, geometry and neighborhood evidence and refines each point score using statistics from its connected same-semantic-class surface. [Model, supervision and paired results](docs/template-compatibility.md)
 
 ## Available checkpoint and evidence
 
 Prediction and evaluation default to `assets/runs/unified-init/initial.pt`. This checkpoint includes the fitted connected-surface Native R3 weights and zero-initialized output projections for the new paths. It represents **zero unified optimizer updates**.
 
 At source revision `589188a`, the seed-206 checkpoint reproduced **48.0015% pooled AP**, **98.7898% AUROC** and **5.8106% FPR95** on fixed Dev-192. All 22,825,494 observed point scores and all 91,301,976 ordered joint identities matched the historical implementation. Alarm and cutoff-tie identities matched at all three fixed false-positive budgets. The local evaluation is in `assets/runs/unified-init-dev/result.json`, with the direct comparison in `parity.json` in the same directory. The formal selection parent is recorded separately. [Experiment ledger](results.tsv)
+
+Two seed-206 checkpoints subsequently trained the per-template compatibility path on real normal revisits. Direct supervision reached **48.03099%** AP with 127 scan-instances hit at 1,889 false alarms, compared with 133 for the reference. The physical-anchor fit reached **47.98068%** and hit the same instances as the reference at all three measured ceilings. Both paired AP intervals include zero. To use these research checkpoints, pass `--checkpoint assets/runs/compatibility/model.pt` or `--checkpoint assets/runs/compatibility-anchored/model.pt`. The recorded deployment reference remains the default. [Measurements and training objectives](docs/template-compatibility.md)
 
 ## Predict a scan
 
@@ -31,16 +33,18 @@ python train.py predict SCAN.bin OUTPUT.scores --native-output OUTPUT.npz
 
 The frozen host is `assets/host.pt`. Fresh initialization and normal-only fitting use the fitted connected-surface source in `assets/appearance-source.pt`. Its coordinates, reference banks and calibration parameters are part of the initialization. The STU data root defaults to `~/Data/STU` and can be set with `STU_ROOT`. The fixed manifests live in `data/`.
 
-Use fresh run directories. The first command exports the zero-update state. The second trains the model with normal observations. The final command evaluates the fitted checkpoint against the recorded V1 selection parent.
+Use fresh run directories. The first command exports the zero-update state. The second trains the model with normal observations. The final command compares the fitted model with the 48.00149% AP deployment reference.
 
 ```bash
 run=assets/runs/unified-reproduction
 python train.py train "${run}-init" --steps 0 --seed 206
-python train.py train "${run}" --checkpoint "${run}-init/initial.pt" --seed 206 --seconds 1800
-python train.py evaluate "${run}-dev" --checkpoint "${run}/model.pt" --parent assets/runs/v1-dev
+python train.py train "${run}" --checkpoint "${run}-init/initial.pt" --seed 206 --steps 80 --seconds 600
+python train.py evaluate "${run}-dev" --checkpoint "${run}/model.pt" --parent assets/runs/unified-init-dev
 ```
 
-Training estimates the range-conditioned reference prior on the enrollment split of sequence 206. On the optimizer split it alternates four objectives. These predict the source model's retrieved identities from surrounding cells, match geometry distances to measured return-patch differences, contrast mapped normal classes in appearance space, and predict a registered partner's source score on repeated surfaces. Crop-local neighborhoods, normalization and connected regions use full-scan host features. The fit records the source-distance drift on each sampled crop and the actual update count in `fit.json`. The time budget applies to optimizer time.
+The earlier `--objective inherited` training recipe estimates the range-conditioned reference prior on the enrollment split of sequence 206. On the optimizer split it alternates four objectives. These predict the source model's retrieved identities from surrounding cells, match geometry distances to measured return-patch differences, contrast mapped normal classes in appearance space, and predict a registered partner's source score on repeated surfaces. Crop-local neighborhoods, normalization and connected regions use full-scan host features. The fit records the source-distance drift on each sampled crop and the actual update count in `fit.json`. The time budget applies to optimizer time.
+
+The default `--objective compatibility` recipe trains the deployed per-template responses against measurements of independently observed, registered normal surfaces. It starts at zero updates, enrolls physical profiles on separate normal frames, and checks the training centers and their eight neighbors against the complete scan. Reproduction commands and transfer limits are in the [compatibility report](docs/template-compatibility.md#reproduction).
 
 The official evaluator calibrates on 32 sampled scans from sequence 201 and measures pooled performance on the fixed 192 development scans. The recorded evaluation includes 18,904,679 eligible returns and 8,450 anomaly labels. The remaining validation scans and hidden test are reserved. [Evaluation and selection protocol](program.md)
 
