@@ -2135,6 +2135,77 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
 
 
 @torch.no_grad()
+def normal_appearance_samples(host, frames, *, stride=1):
+    """Sample real inliers with the frozen public feature and the deployed raw detail input."""
+    examples = []
+    for frame, record in frames:
+        raw = p.read_normal_record(record)
+        rows = p.normal_queries(frame, raw)[::stride]
+        obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
+        points = torch.as_tensor(raw["xyzi"][rows], device=obs.features.device)
+        detail = native_detail(points, raw["xyzi"][rows, :3])
+        x = torch.cat((obs.features[rows], detail), dim=1)
+        allowed = raw["allowed"][rows]
+        labels = np.where(allowed.any(1), allowed.argmax(1), -1)
+        examples.append((x, torch.as_tensor(labels, device=x.device)))
+    return tuple(torch.stack(column) for column in zip(*examples))
+
+
+def sampled_appearance(model, x):
+    features = x[:, :model.native_width]
+    detail = model.detail(x[:, model.native_width:])
+    base = model.embedding(torch.cat((features,detail),dim=1))
+    return F.normalize(base + model.appearance_adapter(base),dim=1)
+
+
+def appearance_draw(data, seed, step):
+    x, labels = data
+    rng = np.random.default_rng([seed,step,4801])
+    frames = rng.choice(len(x),4,replace=False)
+    rows = np.stack([np.sort(rng.choice(x.shape[1],64,replace=False)) for _ in frames])
+    return x[frames[:,None],rows].flatten(0,1), labels[frames[:,None],rows].flatten()
+
+
+@torch.enable_grad()
+def fit_appearance_kernel(model, data, seed, mode="kernel"):
+    """Fit the deployed marginal coordinate on measured similarities between real normal returns."""
+    if mode not in ("local","class","kernel"):
+        raise ValueError("Unknown appearance comparison")
+    parts = (model.detail, model.embedding, model.appearance_adapter)
+    params = [v for part in parts for v in part.parameters()]
+    initial = [v.detach().clone() for v in params]
+    opt = torch.optim.Adam(params,lr=.001)
+    groups = torch.arange(4,device=data[0].device).repeat_interleave(64)
+    history = []
+    started = time.perf_counter()
+    for step in range(512):
+        x, labels = appearance_draw(data,seed,step)
+        coord = sampled_appearance(model,x)
+        if mode == "local":
+            peers = torch.arange(len(x),device=x.device).reshape(4,64).roll(1,1).flatten()
+            valid = (labels>=0) & (labels[peers]>=0)
+            similarity = (coord * coord[peers]).sum(1)
+            target = (labels==labels[peers]).to(coord)
+        else:
+            valid = (groups[:,None]!=groups) & (labels[:,None]>=0) & (labels>=0)
+            similarity = coord @ coord.T
+            target = (labels[:,None]==labels).to(coord)
+            if mode == "kernel":
+                native = F.normalize(x[:,:model.native_width],dim=1)
+                target = target * (native @ native.T)
+        if not valid.any():
+            raise ValueError("No mapped normal pair in appearance draw")
+        loss = F.mse_loss(similarity[valid],target[valid])
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        norm = torch.nn.utils.clip_grad_norm_(params,1.,error_if_nonfinite=True)
+        opt.step()
+        history.append([float(loss.detach()),int(valid.sum()),float(norm)])
+    return dict(history=history,seconds=time.perf_counter()-started,source_centers=512*256,
+                update_norms=[float((v.detach()-start).norm()) for v,start in zip(params,initial)])
+
+
+@torch.no_grad()
 def initialize_normal_field(seed):
     """Enroll real, aligned marginal and joint references and estimate scales on disjoint frames."""
     p.seed_all(seed)
