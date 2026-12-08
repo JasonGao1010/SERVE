@@ -29,7 +29,7 @@ def measure(q,bank,basis,precision,tau2, *, fourth=False):
         evidence = math.log(len(bank)) - logsumexp(-np.maximum(d2,0)/(2*tau2),axis=1)
         columns = [2*tau2*evidence, evidence+.5*bank.shape[1]*math.log(2*math.pi*tau2)]
         if fourth:
-            columns.append(np.maximum(np.partition(d2,3,axis=1)[:,3],0))
+            columns.extend((np.maximum(np.partition(d2,3,axis=1)[:,3],0), np.maximum(d2.min(1),0)))
         results.append(np.column_stack(columns))
     return np.concatenate(results).T
 
@@ -64,12 +64,18 @@ def main(output):
                   frames={k:[f for f,_ in v] for k,v in groups.items()},template_counts=counts.tolist(),methods={})
     affine = model.view_affine.cpu().numpy()
     for name in ("fourth","isotropic","shared","local"):
-        scores,ranked,nll = {},{},{}
+        scores,ranked,nll,diagnostics = {},{},{},{}
         for panel,values in data.items():
             if name=="fourth":
                 radius2,nll[panel] = values["radius"]**2,None
             else:
-                square,nll[panel],fourth = measure(values["q"],bank,basis,**shapes[name],fourth=True)
+                square,nll[panel],fourth,nearest = measure(values["q"],bank,basis,**shapes[name],fourth=True)
+                # Equal-weight mixture cost equals the nearest cost plus a penalty
+                # for a small number of components close to that nearest one.
+                effective = len(bank)*np.exp((nearest-square)/(2*shapes[name]["tau2"]))
+                if effective.min()<1-1.e-8 or effective.max()>len(bank)+1.e-8:
+                    raise ValueError("Gaussian component multiplicity outside its analytical limits")
+                diagnostics[panel] = dict(nearest_squared=nearest, effective_components=effective)
                 rank2 = fourth + values["delta2"]
                 if name=="isotropic":
                     np.testing.assert_allclose(rank2,values["radius"]**2,rtol=1.e-11,atol=1.e-11)
@@ -82,6 +88,19 @@ def main(output):
             threshold = float(np.quantile(values["scale"],.99,method="higher"))
             result["methods"][label]=dict(q99=threshold,panels={
                 k:assess(data[k],values[k],nlls.get(k),threshold) for k in ("probe","later")})
+        if ranked:
+            exchanges = {}
+            for panel in ("probe","later"):
+                rank_alarm = ranked[panel] > result["methods"][name+"_fourth"]["q99"]
+                mix_alarm = scores[panel] > result["methods"][name]["q99"]
+                unmapped = data[panel]["label"]<0
+                exchanges[panel] = {}
+                for key,mask in (("both",rank_alarm & mix_alarm), ("mixture_only",~rank_alarm & mix_alarm),
+                                 ("fourth_only",rank_alarm & ~mix_alarm)):
+                    group = mask & unmapped
+                    exchanges[panel][key] = dict(count=int(group.sum()), **{
+                        k:float(np.median(v[group])) if group.any() else None for k,v in diagnostics[panel].items()})
+            result["methods"][name]["unmapped_exchange"] = exchanges
     result["wall_seconds"] = time.perf_counter()-started
     p.write_json(output,result)
 
