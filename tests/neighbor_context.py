@@ -1,5 +1,6 @@
 """Test whether real surrounding cells predict independent appearance and geometry."""
 import argparse
+import json
 from pathlib import Path
 import sys
 
@@ -82,9 +83,68 @@ def run(checkpoint, output):
     p.write_json(output,result)
 
 
+@torch.inference_mode()
+def verify(parent, candidate, output):
+    if output.exists():
+        raise FileExistsError(output)
+    source = train.load_model(parent)
+    control = train.load_model(parent)
+    fitted = train.load_model(candidate)
+    report = json.loads((candidate.parent/"neighbor-fit.json").read_text())
+    control.evidence_location[4].fill_(report["original_q95"])
+    control.evidence_width[4].fill_(report["original_iqr"])
+    models = (source,control,fitted)
+    fit_records, probe_records, _ = p.normal_populations()
+    scale = [dict(fit_records)[f] for f in report["scale_frames"]]
+    groups = dict(scale=list(zip(report["scale_frames"],scale)),
+                  probe=[(f,r) for f,r in probe_records if f in (219,249,279,309)],
+                  later=[(f,r) for f,r in probe_records if f in (319,329,339,349)])
+    host = p.FrozenHost()
+    result = dict(parent=p.digest(parent),candidate=p.digest(candidate),order=["original","scale_only","conditional"],
+                  panels={},observed=0, changed_scores=[0,0])
+    for panel, frames in groups.items():
+        cohort, wrong, unmapped = [],[],[]
+        for frame,record in frames:
+            raw = p.read_normal_record(record)
+            obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
+            rows = p.normal_queries(frame,raw)
+            allowed = raw["allowed"][rows]
+            wrong.append(allowed.any(1) & ~allowed[np.arange(len(rows)),obs.logits[rows].argmax(1).cpu().numpy()])
+            unmapped.append(~allowed.any(1))
+            inputs = train.native_measurements(obs,np.arange(len(obs.ids)))
+            scores = []
+            for i,model in enumerate(models):
+                state = {}
+                out = model.predict_measurements(obs,inputs,evidence=state)
+                assert torch.equal(out["logits"],obs.logits) and np.array_equal(out["slots"],obs.ids)
+                if i==0:
+                    ids = state["reference_ids"]
+                    original_score = out["score"]
+                else:
+                    assert torch.equal(ids,state["reference_ids"])
+                    result["changed_scores"][i-1] += int((out["score"]!=original_score).sum())
+                scores.append(out["score"][rows].cpu().numpy())
+            cohort.append(np.stack(scores,axis=1))
+            result["observed"] += len(obs.ids)
+        values = np.concatenate(cohort)
+        if panel=="scale":
+            threshold = np.quantile(values,.99,axis=0,method="higher")
+            result["q99"] = threshold.tolist()
+        else:
+            alarms = values>threshold
+            masks = dict(all=np.ones(len(values),bool),wrong=np.concatenate(wrong),unmapped=np.concatenate(unmapped))
+            result["panels"][panel] = {name:dict(count=int(mask.sum()),alarms=alarms[mask].sum(0).tolist())
+                                       for name,mask in masks.items()}
+    p.write_json(output,result)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint",type=Path)
     parser.add_argument("output",type=Path)
+    parser.add_argument("--candidate",type=Path,help="Compare the deployed fit to recalibration of the initial predictor")
     args = parser.parse_args()
-    run(args.checkpoint,args.output)
+    if args.candidate:
+        verify(args.checkpoint,args.candidate,args.output)
+    else:
+        run(args.checkpoint,args.output)
