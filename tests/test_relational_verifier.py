@@ -79,3 +79,64 @@ class ReferenceProjectionTests(unittest.TestCase):
         torch.testing.assert_close(profiles[1], torch.tensor([7.5, 1.5]) / 9)
         self.assertGreater(profiles[0, 0], profiles[1, 0])
         torch.testing.assert_close(profiles.sum(1), torch.ones(2))
+
+    def test_missing_source_and_peer_enrollment_mask_separate_targets(self):
+        # Includes an unregistered class (1), an unlabelled peer (-1) and an
+        # unverified correspondence. Physical prediction and routing have
+        # independent gradients even when neither class can be supervised.
+        source = torch.tensor([1, 0, 1, 0, 0])
+        peer = torch.tensor([0, 1, -1, 0, 1])
+        verified = torch.tensor([True, True, True, True, False])
+        masks = train.supervision_masks(source, peer, verified, torch.tensor([True, False]))
+        absolute, category, joint = [torch.ones(5, requires_grad=True) for _ in range(3)]
+        shifts = torch.zeros(5, 2, requires_grad=True)
+        routes = torch.zeros(5, 2, requires_grad=True)
+        measured = torch.tensor([0.2, 0.9]).expand_as(shifts)
+        physical_bce = torch.nn.functional.binary_cross_entropy_with_logits(
+            -shifts, measured, reduction="none").mean(1)
+        physical_nll = -(routes.softmax(1) * measured).sum(1).log()
+        train.relation_loss(absolute, category, joint, physical_bce + physical_nll, masks).backward()
+        self.assertEqual(absolute.grad.ne(0).tolist(), [False, True, False, True, True])
+        self.assertTrue(torch.equal(absolute.grad, category.grad))
+        self.assertEqual(joint.grad.ne(0).tolist(), [True, False, False, True, False])
+        for v in (shifts, routes):
+            self.assertEqual(v.grad.ne(0).any(1).tolist(), [True, True, True, False, False])
+
+    def test_response_spaces_and_both_routing_distributions(self):
+        from copy import deepcopy
+
+        self.verifier.enable_joint_projection(2)
+        self.verifier.relation.classes[:4] = torch.tensor([[0.9, 0.1], [0.2, 0.8], [0.4, 0.6], [0.6, 0.4]])
+        def state(v):
+            record = []
+            v(self.x, self.ids, measured=self.b, neighborhood=self.h, host_prob=self.appearance, record=record)
+            r = record[0]
+            return r["surprise"], r["attention"], r["relation_mass"] / r["relation_mass"].sum(1, keepdim=True)
+
+        original = state(self.verifier)
+        for mode in train.RESPONSE_MODES[1:]:
+            with self.subTest(mode=mode), torch.no_grad():
+                v = deepcopy(self.verifier)
+                v.constrain_response(mode)
+                for actual, initial in zip(state(v), original):
+                    torch.testing.assert_close(actual, initial, rtol=0, atol=0)
+                v.relation.modulation[0, :] = 0.4
+                v.relation.confidence.fill_(0.5)
+                v.output.learned.weight.mul_(1.5)
+                scores, alpha, mass = state(v)
+                delta = scores - original[0]
+                centered = delta - delta.mean(1, keepdim=True)
+                if mode == "common":
+                    self.assertLess(centered.abs().max().item(), 1e-6)
+                elif mode == "routing":
+                    self.assertTrue(torch.equal(scores, original[0]))
+                else:
+                    self.assertLess(delta.mean(1).abs().max().item(), 1e-6)
+                for route, old in zip((alpha, mass), original[1:]):
+                    self.assertEqual(torch.equal(route, old), mode in ("common", "contrast"))
+                # Even with learned confidence, a pure response shift cannot
+                # change either weight distribution.
+                v.output.learned.bias[0] += 2
+                _, other_alpha, other_mass = state(v)
+                self.assertTrue(torch.equal(alpha, other_alpha))
+                self.assertTrue(torch.equal(mass, other_mass))

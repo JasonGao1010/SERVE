@@ -6,6 +6,7 @@ source as a teacher. Deployment loads the unified weights directly.
 """
 
 import argparse
+import hashlib
 import json
 import math
 import time
@@ -387,6 +388,16 @@ class ReferenceProjection(nn.Module):
         contributions = torch.stack([((condition @ w) * physical).sum(2) for w in self.measured], dim=2)
         return learned + contributions, contributions, learned
 
+    def anchor(self, hidden, physical, condition):
+        # Only the 232 original output coefficients need a frozen copy. Both
+        # projections use the same queried keys, pair units and measurements.
+        learned = F.linear(hidden, self.anchor_weight, self.anchor_bias)
+        return learned + torch.stack([((condition @ w) * physical).sum(2)
+                                      for w in self.anchor_measured], dim=2)
+
+
+RESPONSE_MODES = ("full", "common", "contrast", "routing", "contrast-routing")
+
 
 class TemplateVerifier(nn.Module):
     def __init__(self, context, width=64):
@@ -411,6 +422,16 @@ class TemplateVerifier(nn.Module):
         self.match = self.match[:2]
         self.compatibility = PhysicalProfile()
         self.relation = TemplateMeasure(classes, self.output.learned.in_features)
+        self.response_mode = "full"
+
+    def constrain_response(self, mode):
+        if self.response_mode != "full" or mode not in RESPONSE_MODES[1:]:
+            raise ValueError("A response constraint needs an unconstrained physical starting point")
+        self.response_mode = mode
+        self.register_buffer("response_mode_id", torch.tensor(RESPONSE_MODES.index(mode)))
+        self.output.register_buffer("anchor_weight", self.output.learned.weight.detach().clone())
+        self.output.register_buffer("anchor_bias", self.output.learned.bias.detach().clone())
+        self.output.register_buffer("anchor_measured", self.output.measured.detach().clone())
 
     def template_keys(self):
         return self.initial_keys + self.project(self.tokens)
@@ -439,6 +460,7 @@ class TemplateVerifier(nn.Module):
         query = q[:, None, :].expand_as(keys)
         interactions = torch.cat((query * keys, keys - query, distance), dim=-1)
         hidden = self.match[1](self.match[0](interactions))
+        initial_hidden = hidden
         log_mass = None
         if host_prob is not None:
             features = self.relation.features(ids, host_prob, x[:, :-13], z[:, -4:],
@@ -459,9 +481,31 @@ class TemplateVerifier(nn.Module):
             pair = self.match[2](hidden)
         surprise, relative = pair.unbind(2)
         if log_mass is not None:
+            mode = self.response_mode
+            if mode == "full":
+                route_response = surprise
+            else:
+                # Project the *change* from the frozen physical responses. A
+                # common change can depend on all four template observations.
+                base_response, base_route = self.output.anchor(initial_hidden, physical, condition).unbind(2)
+                change = surprise - base_response
+                mean_change = change.mean(1, keepdim=True)
+                if mode == "common":
+                    surprise = base_response + mean_change
+                elif mode == "routing":
+                    surprise = base_response
+                else:
+                    surprise = base_response + (change - mean_change)
+                route_response = base_response
+            if mode in ("common", "contrast"):
+                relative = base_route
+                log_mass = torch.zeros_like(relative)
+            else:
+                # In constrained modes an updated response cannot leak back
+                # into either normalized set of weights through log q.
+                log_mass = log_mass + self.relation.confidence.tanh() * F.logsigmoid(self.relation.logits(route_response))
+                relative = relative + log_mass
             absolute = self.relation.logits(surprise)
-            log_mass = log_mass + self.relation.confidence.tanh() * F.logsigmoid(absolute)
-            relative = relative + log_mass
         attention = self.pooling_weights(z, keys, relative)
         if log_mass is None:
             average = surprise.mean(1, keepdim=True)
@@ -1143,6 +1187,9 @@ def restore_unified(model, state):
     """Migrate previous projections exactly; partially missing recent checkpoints remain invalid."""
     prefix = "shortlist.verifier."
     state = dict(state)
+    mode_id = state.get(prefix + "response_mode_id")
+    if mode_id is not None:
+        model.shortlist.verifier.constrain_response(RESPONSE_MODES[int(mode_id)])
     defaults = model.state_dict()
     if prefix + "match.2.weight" in state:
         for key in ("weight", "bias"):
@@ -1388,7 +1435,8 @@ def save_unified(model, path, seed, steps, **details):
         temp.unlink(missing_ok=True)
 
 
-def fit_relation(destination, checkpoint, cohort, steps, seed, sampling=None, seconds=1800):
+def fit_relation(destination, checkpoint, cohort, steps, seed, sampling=None, seconds=1800,
+                 mode=None, draw_seed=None):
     """Export the migrated parent, or fit its template relation on independent normal annotations."""
     if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Use a fresh relation output, nonnegative steps and a positive time budget")
@@ -1398,6 +1446,17 @@ def fit_relation(destination, checkpoint, cohort, steps, seed, sampling=None, se
     p.seed_all(seed)
     model = FunctionPreservingATG(saved["native_width"], saved["classes"], saved["width"]).eval()
     restore_unified(model, saved["model"])
+    verifier = model.shortlist.verifier
+    mode = mode or verifier.response_mode
+    if mode != verifier.response_mode:
+        if saved.get("objective") not in ("anchored-compatibility", "relation-initial"):
+            raise ValueError("Constrained relations must start at the untrained physical anchor")
+        if verifier.relation.modulation.any() or verifier.relation.confidence.any():
+            raise ValueError("The constraint requires zero initial semantic modulation")
+        verifier.constrain_response(mode)
+    draw_seed = saved.get("draw_seed", seed) if draw_seed is None else draw_seed
+    if saved.get("objective") == "normal-relation" and draw_seed != saved.get("draw_seed", seed):
+        raise ValueError("A continuation must retain its optimizer sampling stream")
     destination.mkdir(parents=True)
     if steps == 0:
         objective = saved.get("objective")
@@ -1420,13 +1479,29 @@ def fit_relation(destination, checkpoint, cohort, steps, seed, sampling=None, se
             }
         else:
             details = dict(objective="relation-initial", starting_checkpoint=p.digest(checkpoint))
+        if draw_seed != seed:
+            details["draw_seed"] = draw_seed
         save_unified(model, destination / "initial.pt", seed, int(saved["steps"]), **details)
         return
     sampling = sampling or saved.get("sampling", "mixed")
-    train_normal_relations(model, saved, destination, checkpoint, cohort, steps, seed, sampling, seconds)
+    train_normal_relations(model, saved, destination, checkpoint, cohort, steps, seed, sampling, seconds, draw_seed)
 
 
-def train_normal_relations(model, saved, destination, checkpoint, cohort, steps, seed, sampling, seconds):
+def supervision_masks(source, peer, verified, enrolled):
+    """Eligibility of independently measured source class, joint peer, and fallback physical evidence."""
+    source_supported = (source >= 0) & enrolled[source.clamp_min(0)]
+    peer_supported = (peer >= 0) & enrolled[peer.clamp_min(0)]
+    return source_supported, verified & peer_supported, verified & ~(source_supported & peer_supported)
+
+
+def relation_loss(absolute, category, joint, physical, masks):
+    source, peer, physical_only = masks
+    semantic = ((absolute + category) * source).sum() / source.sum().clamp_min(1)
+    peer_loss = joint * peer + physical * physical_only
+    return semantic + peer_loss.sum() / (peer | physical_only).sum().clamp_min(1)
+
+
+def train_normal_relations(model, saved, destination, checkpoint, cohort, steps, seed, sampling, seconds, draw_seed):
     """Fit the pair projection and its measure. Frozen inputs come from the full deployment scans."""
     import tail
 
@@ -1458,6 +1533,7 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
     if not np.array_equal(counts.sum(0), 4 * population):
         raise ValueError("Enrollment votes must use all four actual reference identities")
     relation.classes.copy_(enrolled_class_profiles(counts, population))
+    available = torch.from_numpy(population > 0)
     arrays = {k: torch.from_numpy(v) for k, v in data.items()}
     ids = arrays["ids"]
     labels = arrays["label"].long()
@@ -1480,9 +1556,10 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
         x, query, keys, candidates, measured, neighborhood, appearance = (
             arrays[k][rows] for k in ("x", "query", "keys", "ids", "measured", "neighborhood", "host_prob")
         )
+        diagnostics = [] if details else None
         surprise, attention, average = verifier.pair_state(
-            x, candidates, query, keys, measured=measured, neighborhood=neighborhood, host_prob=appearance
-        )
+            x, candidates, query, keys, measured=measured, neighborhood=neighborhood, host_prob=appearance,
+            record=diagnostics)
         logits = relation.logits(surprise)
         profiles = relation.classes[candidates]
         # Rows without a mapping enter the coverage report only. Use a valid
@@ -1490,12 +1567,14 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
         source_label = labels[rows].clamp_min(0)
         expected = profiles.gather(2, source_label[:, None, None].expand(-1, 4, 1)).squeeze(2)
         predicted = (attention[:, :, None] * profiles).sum(1)
+        peer_label = arrays["peer_label"][rows].long()
+        masks = supervision_masks(labels[rows], peer_label, arrays["peer_valid"][rows], available)
+        source_available, peer_observed, physical_only = masks
         absolute_loss = F.binary_cross_entropy_with_logits(logits, expected, reduction="none").mean(1)
         class_loss = -predicted.gather(1, source_label[:, None]).squeeze(1).log()
         # On verified revisits, a random enrolled class draw must agree with the
         # independently labeled partner and its measured surface must match as well.
-        peer_observed = arrays["peer_valid"][rows] & (arrays["peer_label"][rows] >= 0)
-        peer_classes = arrays["peer_label"][rows].long().clamp_min(0)
+        peer_classes = peer_label.clamp_min(0)
         peer_agreement = profiles.gather(2, peer_classes[:, None, None].expand(-1, 4, 1)).squeeze(2)
         observed = verifier.compatibility.agreement(arrays["peer_measured"][rows], candidates)
         joint_target = peer_agreement * observed
@@ -1506,9 +1585,17 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
         )
         log_complement = (-torch.expm1(log_joint)).clamp_min(1.0e-30).log()
         joint_loss = -(joint_target * log_joint + (1 - joint_target) * log_complement).mean(1)
+        # A verified surface still supplies a physical observation if its class
+        # lacks enrollment. Its repeat agreement supervises both a measured
+        # per-template prediction and the likelihood of the observed patch
+        # under the selected templates (all use the same physical scale).
+        prior = arrays["physical_prior"][rows].double()
+        shift = (surprise - arrays["surprise"][rows]).double() / relation.scale
+        physical_loss = F.binary_cross_entropy_with_logits(
+            torch.logit(prior, eps=1e-12) - shift, observed.double(), reduction="none").mean(1)
+        physical_nll = -(attention.double() * observed.double()).sum(1).clamp_min(1e-30).log()
         if not details:
-            denominator = peer_observed.sum().clamp_min(1)
-            return absolute_loss.mean() + class_loss.mean() + (joint_loss * peer_observed).sum() / denominator
+            return relation_loss(absolute_loss, class_loss, joint_loss, physical_loss + physical_nll, masks)
         combined = torch.cat((query, (attention * surprise).sum(1, keepdim=True), average), 1)
         raw = verifier.readout(combined).flatten()
         terms = []
@@ -1520,11 +1607,15 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
             category=class_loss,
             joint=joint_loss,
             peer=peer_observed,
+            supported=source_available,
+            physical_only=physical_only,
+            physical_error=physical_loss,
             within=(centered_prediction - centered_target).square().mean(1),
             correct=predicted.argmax(1) == labels[rows],
             term=terms[0][:, 2],
             surprise=surprise,
             attention=attention,
+            set_weights=F.normalize(diagnostics[0]["relation_mass"], p=1, dim=1),
         )
 
     fit = (split == 1) & (data["label"] >= 0)
@@ -1546,7 +1637,9 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
         for k in ("ordinary", *hard_flags, "sparse", "rough", "ambiguous", "rare", "wrong"):
             keep = data[k][held]
             mapped = keep & (data["label"][held] >= 0)
+            supported = keep & predictions["supported"]
             paired = keep & predictions["peer"]
+            physical_only = keep & predictions["physical_only"]
             mass = data["ordinary_weight"][held] if k == "ordinary" else 1 / inclusion[held]
 
             def mean(v, mask):
@@ -1556,38 +1649,42 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
                 centers=int(keep.sum()),
                 mapped=int(mapped.sum()),
                 witnessed=int(paired.sum()),
-                bce=mean(predictions["absolute"], mapped),
-                class_nll=mean(predictions["category"], mapped),
-                class_accuracy=mean(predictions["correct"], mapped),
+                supported=int(supported.sum()),
+                physical_only=int(physical_only.sum()),
+                physical_bce=mean(predictions["physical_error"], physical_only),
+                bce=mean(predictions["absolute"], supported),
+                class_nll=mean(predictions["category"], supported),
+                class_accuracy=mean(predictions["correct"], supported),
                 joint_bce=mean(predictions["joint"], paired),
-                within_set_mse=mean(predictions["within"], mapped),
+                within_set_mse=mean(predictions["within"], supported),
                 active=mean(predictions["term"] > 0, keep),
                 mean_term=mean(predictions["term"], keep),
             )
         errors = {
             k: float(np.max(np.abs(predictions[k] - data[k][held]))) for k in ("surprise", "attention", "term")
         }
-        return summaries, errors
+        return summaries, errors, {k: predictions[k] for k in ("surprise", "attention", "set_weights")}
 
     model.requires_grad_(False)
     parameters = {k: v for k, v in verifier.named_parameters() if k.startswith(("relation.", "output."))}
     for v in parameters.values():
         v.requires_grad_(True)
     initial = {k: v.detach().clone() for k, v in parameters.items()}
-    before, errors = validate()
+    before, errors, initial_outputs = validate()
     # CPU vs full-scan GPU can differ at single-precision rounding scale.
     if not continuing and (
         errors["surprise"] > 0.001 or errors["attention"] > 0.0001 or errors["term"] > 0.0001
     ):
         raise ValueError(f"Cached full-scan verifier could not be replayed: {errors}")
     optimizer = torch.optim.Adam(parameters.values(), lr=0.001)
-    ordinary_rng, comparison_rng = [np.random.default_rng([seed, 8021, i]) for i in (0, 1)]
+    ordinary_rng, comparison_rng = [np.random.default_rng([draw_seed, 8021, i]) for i in (0, 1)]
     if continuing:
         optimizer.load_state_dict(saved["optimizer_state"])
         ordinary_rng.bit_generator.state = saved["ordinary_rng"]
         comparison_rng.bit_generator.state = saved["comparison_rng"]
     selected = []
     grad = {}
+    gradient_active = {k: torch.zeros_like(v, dtype=torch.bool) for k, v in parameters.items()}
     history = []
     optimizer_start = time.perf_counter()
     for step in range(steps):
@@ -1606,12 +1703,20 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
         for k, v in parameters.items():
             if v.grad is not None:
                 grad[k] = max(grad.get(k, 0.0), float(v.grad.norm()))
+                gradient_active[k] |= v.grad != 0
         optimizer.step()
         history.append(float(loss.detach()))
         if time.perf_counter() - optimizer_start >= seconds:
             break
     optimization = time.perf_counter() - optimizer_start
-    after, movement = validate()
+    after, movement, final_outputs = validate()
+    difference = {k: out.astype(np.float64) - initial_outputs[k] for k, out in final_outputs.items()}
+    delta = difference["surprise"]
+    common_delta = delta.mean(1, keepdims=True)
+    changes = dict(common=common_delta, contrast=delta-common_delta, context_route=difference["attention"],
+                   set_route=difference["set_weights"])
+    invariant = {k: dict(max_abs=float(np.abs(value).max()), rms=float(np.sqrt(np.mean(value**2))))
+                 for k, value in changes.items()}
     rows = np.concatenate(selected)
     updates = {k: float((v.detach() - initial[k]).norm()) for k, v in parameters.items()}
     physical_change = (verifier.output.measured.detach() - initial["output.measured"]).flatten(1).norm(dim=1)
@@ -1623,7 +1728,7 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
         with torch.no_grad():
             for k in original:
                 parameters[k].copy_(initial[k])
-            diagnostic["reset_" + group[:-1]], _ = validate()
+            diagnostic["reset_" + group[:-1]], _, _ = validate()
             for k, v in original.items():
                 parameters[k].copy_(v)
     save_unified(
@@ -1633,6 +1738,7 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
         int(saved["steps"]) + len(history),
         objective="normal-relation",
         sampling=sampling,
+        draw_seed=draw_seed,
         starting_checkpoint=parent_digest,
         cohort_source=source_digest,
         cohort_sha256=cohort_digest,
@@ -1648,6 +1754,13 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
             time_limit=seconds,
             sampling=sampling,
             seed=seed,
+            mode=verifier.response_mode,
+            draw_seed=draw_seed,
+            draw_sha256=hashlib.sha256(rows.astype("<i8", copy=False).tobytes()).hexdigest(),
+            source_without_enrollment=int((population[data["label"][rows]] == 0).sum()),
+            physical_only_draws=int((data["peer_valid"][rows] & (
+                (population[data["label"][rows]] == 0) | (data["peer_label"][rows] < 0) |
+                (population[data["peer_label"][rows].clip(0)] == 0))).sum()),
             batch=256,
             enrollment_class_mean=float(level),
             response_loc=float(relation.location),
@@ -1663,6 +1776,7 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
             trained_parameters=sum(v.numel() for v in parameters.values()),
             update_l2=updates,
             max_clipped_gradient=grad,
+            nonzero_gradient_coordinates={k: int(mask.sum()) for k, mask in gradient_active.items()},
             physical_row_update_l2=physical_change.tolist(),
             before=before,
             after=after,
@@ -1670,6 +1784,7 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
             initial_replay_errors=None if continuing else errors,
             start_vs_anchor=errors,
             max_change=movement,
+            held_response_changes=invariant,
             training_loss=history,
             optimizer_seconds=optimization,
             elapsed_seconds=time.perf_counter() - started,
@@ -2897,6 +3012,9 @@ if __name__ == "__main__":
                        help="Full-scan normal relation observations for the relation objective")
     train.add_argument("--sampling", choices=("ordinary","mixed"),
                        help="Pure probability sample or half probability/half difficult normal queries for relation training")
+    train.add_argument("--relation-mode", choices=RESPONSE_MODES,
+                       help="Constrain common response, centered contrast or both template routing distributions")
+    train.add_argument("--draw-seed", type=int, help="Relation minibatch stream, independent of the checkpoint seed")
     score = commands.add_parser("evaluate", help="Evaluate on fixed Dev-192 with sampled normal calibration")
     score.add_argument("destination", nargs="?", type=Path, default=p.ROOT / "assets/runs/evaluation")
     score.add_argument("--parent", type=Path, help="Completed parent evaluation for paired comparisons")
@@ -2937,6 +3055,10 @@ if __name__ == "__main__":
                 stream.write("\n")
     elif args.command == "train":
         objective = args.objective
+        if args.relation_mode is not None or args.draw_seed is not None:
+            if objective not in (None, "relation"):
+                parser.error("--relation-mode and --draw-seed apply to --objective relation")
+            objective = "relation"
         if objective is None and args.checkpoint is not None:
             saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
             if saved.get("objective") in ("normal-relation", "relation-initial"):
@@ -2948,7 +3070,8 @@ if __name__ == "__main__":
             args.steps = 80 if objective == "relation" else 65536
         if objective == "relation":
             checkpoint = args.checkpoint or p.ROOT/"assets/runs/compatibility-anchored/model.pt"
-            fit_relation(args.destination, checkpoint, args.cohort, args.steps, args.seed, args.sampling, args.seconds)
+            fit_relation(args.destination, checkpoint, args.cohort, args.steps, args.seed, args.sampling,
+                         args.seconds, args.relation_mode, args.draw_seed)
         elif objective in (None, "compatibility", "anchored-compatibility"):
             fit_compatibility(args.destination, args.seed, args.steps, args.seconds, args.checkpoint,
                               export_pairs=args.export_pairs, anchored=objective == "anchored-compatibility")
