@@ -17,6 +17,7 @@ from native_parity import SCORES_SHA
 
 
 NAMES = ("without_marginal_g", "without_verifier_term", "center_local", "uniform_neighbors", "without_region")
+CHECKPOINT = p.ROOT / "assets/runs/unified-init/initial.pt"
 PARENT = p.ROOT / "assets/runs/unified-init-dev"
 
 
@@ -91,7 +92,7 @@ def main():
     if (args.output is None) != args.benchmark:
         parser.error("Supply one of --benchmark or --output")
     p.configure_runtime()
-    model, host = train.load_model(), p.FrozenHost()
+    model, host = train.load_model(CHECKPOINT), p.FrozenHost()
     if args.benchmark:
         for index, record in p.normal_populations()[1][:2]:
             raw = p.read_normal_record(record)
@@ -110,7 +111,7 @@ def main():
     scans = p.Scans()
     signatures = json.loads((PARENT/"point-signatures.json").read_text())
     if (baseline["score_sha256"] != SCORES_SHA or p.digest(PARENT/"scores.npy") != SCORES_SHA
-            or p.digest(train.DEFAULT_CHECKPOINT) != baseline["checkpoint"] or baseline["host"] != p.HOST_SHA
+            or p.digest(CHECKPOINT) != baseline["checkpoint"] or baseline["host"] != p.HOST_SHA
             or baseline["population"] != scans.manifest["sha256"] or len(signatures) != len(scans)):
         raise ValueError("Paired parent checkpoint, scores or population changed")
     prior = np.load(PARENT/"scores.npy", mmap_mode="r")

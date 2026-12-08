@@ -78,14 +78,17 @@ class PhysicalCompatibilityTests(unittest.TestCase):
         self.assertGreater(verifier.output.measured.grad.norm().item(), 0)
 
 
-@unittest.skipUnless(train.DEFAULT_CHECKPOINT.is_file(), "requires the initialized unified model")
+ZERO_UPDATE = train.p.ROOT / "assets/runs/unified-init/initial.pt"
+
+
+@unittest.skipUnless(ZERO_UPDATE.is_file(), "requires the initialized unified model")
 class FullSceneInputsTests(unittest.TestCase):
     @torch.no_grad()
     def test_gathered_inputs_follow_the_same_deployment_graph(self):
         threads = torch.get_num_threads()
         torch.set_num_threads(2)
         self.addCleanup(torch.set_num_threads, threads)
-        saved = torch.load(train.DEFAULT_CHECKPOINT, map_location="cpu", weights_only=True)
+        saved = torch.load(ZERO_UPDATE, map_location="cpu", weights_only=True)
         model = train.FunctionPreservingATG(saved["native_width"], saved["classes"], saved["width"]).eval()
         train.restore_unified(model, saved["model"])
         rng = np.random.default_rng(907)

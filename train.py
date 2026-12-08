@@ -21,7 +21,7 @@ from scipy.spatial.distance import cdist
 import prepare as p
 from prepare import GRID_SIZE, SEED
 
-DEFAULT_CHECKPOINT = p.ROOT / "assets/runs/unified-init/initial.pt"
+DEFAULT_CHECKPOINT = p.ROOT / "assets/runs/metric-field/model.pt"
 APPEARANCE_SOURCE = p.ROOT / "assets/appearance-source.pt"
 APPEARANCE_SOURCE_SHA = "d7e523eca37570d3ed4e103fe74e72d10e69badaf0480aec725e25b0e8cc9c33"
 
