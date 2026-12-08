@@ -2434,7 +2434,7 @@ def reference_boundary(parent, evidence, rows):
     return ids, gap, ((selected[:, 4:] - selected[:, :4]) / gap).sigmoid()
 
 
-FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "normal-field", "registered-joint")
+FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "normal-field", "registered-joint", "patch-joint")
 
 
 def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, field_optimizer=None):
@@ -2443,8 +2443,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
         raise ValueError("Use a fresh output, nonnegative steps and positive finite seconds")
     independent = objective == "normal-field"
     pooled = objective != "joint"
-    registered = objective == "registered-joint"
-    explain = objective in ("explain", "metric","registered-joint")
+    registered = objective in ("registered-joint", "patch-joint")
+    explain = registered or objective in ("explain", "metric")
     metric = objective == "metric"
     saved = torch.load(checkpoint,map_location="cpu",weights_only=True) if checkpoint else {}
     if independent and saved and not saved.get("normal_initialization"):
@@ -2544,7 +2544,26 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
             if metric:
                 teacher_ids,gap,probability = reference_boundary(parent,fixed,rows)
             peer = parent.predict(crops[1][0])["score"][right] if parent is not None and len(right) and not explain else None
-            if len(right) and registered:
+            if objective == "patch-joint":
+                # Match the number of supervised peers per draw, changing their selection rule only.
+                # Patch eligibility is computed in the complete scans before subsampling.
+                if len(left):
+                    import tail
+                    interior = np.flatnonzero(inside)
+                    slots = obs.ids[interior]
+                    source_rows = np.searchsorted(raw["slots"],slots)
+                    if not np.array_equal(raw["slots"][source_rows],slots):
+                        raise ValueError("Patch source slots differ from the original returns")
+                    patch = tail.patch_witness(*(r for r,_ in records),source_rows)
+                    pool = np.flatnonzero(patch["peer_valid"])
+                    if len(pool) < len(left):
+                        raise ValueError("Insufficient patch matches for the paired exposure control")
+                    draw = np.random.default_rng([seed,step,9813]).choice(pool,len(left),replace=False)
+                    draw.sort()
+                    left = interior[draw]
+                    physical_peer = torch.as_tensor(patch["peer_measured"][draw],device=obs.features.device)
+                    peer_label = torch.as_tensor(patch["peer_label"][draw],device=obs.features.device,dtype=torch.long)
+            elif len(right) and registered:
                 raw_peer,observed_peer = records[1]
                 slots = crops[1][0].ids[right]
                 peer_rows = np.searchsorted(observed_peer.ids,slots)
@@ -3816,7 +3835,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("registered", "registered-joint", "metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("registered", "registered-joint", "patch-joint", "metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--unconditional-joint-support",action="store_true",
                        help="Use the whole normal bank for absolute support with registered explanation selection")
@@ -3891,7 +3910,7 @@ if __name__ == "__main__":
             objective = "normal-field"
         if args.unconditional_joint_support and objective!="registered":
             parser.error("--unconditional-joint-support requires a registered selector")
-        if args.field_optimizer is not None and objective not in ("normal-field","registered-joint"):
+        if args.field_optimizer is not None and objective not in ("normal-field","registered-joint","patch-joint"):
             parser.error("--field-optimizer requires independent or registered joint fitting")
         if args.steps is None:
             args.steps = 512 if objective=="registered" else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
