@@ -2160,13 +2160,68 @@ def fit_appearance_shapes(bank, observations):
     return basis,counts,shapes
 
 
+def marginal_fit_frames():
+    _, scale, optimizer = normal_fit_groups(p.normal_populations()[0])
+    return ([(f,r) for f,r in optimizer if f<210 and f%10 in (3,6)],
+            [scale[i] for i in np.linspace(0,len(scale)-1,8,dtype=int)])
+
+
+def solve_neighbor_coordinates(x, y):
+    """Least-squares conditional mean in the model's normalized appearance/geometry product space."""
+    x, y = x.astype(np.float64, copy=False), y.astype(np.float64, copy=False)
+    center, mean = x.mean(0), y.mean(0)
+    weight, _, rank, _ = np.linalg.lstsq(x-center, y-mean, rcond=None)
+    return weight, mean-center @ weight, mean, int(rank)
+
+
+@torch.no_grad()
+def fit_neighbor_context(model):
+    """Fit the existing context regressor on optimizer scans and its residual scale on disjoint scans."""
+    started = time.perf_counter()
+    host = p.FrozenHost()
+    fit, scale = marginal_fit_frames()
+
+    def coordinates(frames):
+        xs, ys = [], []
+        for frame, record in frames:
+            raw = p.read_normal_record(record)
+            obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
+            rows = p.normal_queries(frame,raw)
+            sample, enc = model.encode_measurements(obs,native_measurements(obs,np.arange(len(obs.ids))))
+            xs.append(neighbor_design(sample,enc,rows).astype(np.float32))
+            ys.append(torch.cat([F.normalize(enc[k][rows],dim=1) for k in ("appearance","geometry")],1).cpu().numpy())
+        return np.concatenate(xs), np.concatenate(ys)
+
+    x,y = coordinates(fit)
+    weight,bias,_,rank = solve_neighbor_coordinates(x,y)
+    fit_count = len(x)
+    x,y = coordinates(scale)
+    device = model.neighbor_weight.device
+    target = torch.from_numpy(y).to(device)
+    original = model.neighbor_residual(x,target).double()
+    old_lo, old_hi, old_q95 = torch.quantile(original,original.new_tensor([.25,.75,.95]))
+    model.neighbor_weight.copy_(torch.from_numpy(weight))
+    model.neighbor_bias.copy_(torch.from_numpy(bias))
+    actual = model.neighbor_residual(x,target).double()
+    reference = ((y-(x@weight+bias))**2).sum(1)
+    torch.testing.assert_close(actual.cpu(),torch.from_numpy(reference),rtol=1.e-4,atol=1.e-5)
+    lo,hi,q95 = torch.quantile(actual,actual.new_tensor([.25,.75,.95]))
+    if not hi>lo:
+        raise ValueError("Degenerate scale-role neighbor residual")
+    model.evidence_location[4].copy_(q95)
+    model.evidence_width[4].copy_(hi-lo)
+    return dict(rank=rank, fit_frames=[f for f,_ in fit], scale_frames=[f for f,_ in scale],
+                fit_count=fit_count, scale_count=len(x), q95=float(q95), iqr=float(hi-lo),
+                original_q95=float(old_q95), original_iqr=float(old_hi-old_lo),
+                max_residual_error=float(np.max(np.abs(actual.cpu().numpy()-reference))),
+                seconds=time.perf_counter()-started)
+
+
 @torch.no_grad()
 def fit_appearance_distribution(model):
     """Fit the appearance density on optimizer scans and convert its units on disjoint scale scans."""
     started = time.perf_counter()
-    _,scale,optimizer = normal_fit_groups(p.normal_populations()[0])
-    fit = [(f,r) for f,r in optimizer if f<210 and f%10 in (3,6)]
-    scale = [scale[i] for i in np.linspace(0,len(scale)-1,8,dtype=int)]
+    fit, scale = marginal_fit_frames()
     host = p.FrozenHost()
     memory = model.appearance_memory
     bank = memory.bank.detach().cpu()
@@ -2355,7 +2410,7 @@ def reference_boundary(parent, evidence, rows):
 FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "normal-field")
 
 
-def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, fit_distribution=False, field_optimizer=None):
+def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, fit_distribution=False, field_optimizer=None, fit_context=False):
     """Fit the deployed graph on measured normal surfaces with optional migration supervision."""
     if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Use a fresh output, nonnegative steps and positive finite seconds")
@@ -2426,9 +2481,11 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
             raise ValueError("The checkpoint already has a fitted appearance distribution")
         report = fit_appearance_distribution(model)
         p.write_json(destination/"appearance-support.json",report)
-        if not steps:
-            save_unified(model,destination/"model.pt",seed,saved_steps,field_draws=completed,**details)
+    if fit_context:
+        p.write_json(destination/"neighbor-fit.json",fit_neighbor_context(model))
     if not steps:
+        if fit_context or fit_distribution:
+            save_unified(model,destination/"model.pt",seed,saved_steps,field_draws=completed,**details)
         return
     if field_optimizer == "adam":
         optimizer = torch.optim.Adam(model.parameters(), lr=1.e-4)
@@ -2474,7 +2531,7 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
                 labels = torch.as_tensor(labels[rows],device=obs.features.device)
         e = {}
         score = model.predict(obs,evidence=e)["score"]
-        if target is not None and not continuing and not fit_distribution and not history and not torch.allclose(score,target,rtol=0,atol=2.e-5 if pooled else 0):
+        if target is not None and not continuing and not (fit_distribution or fit_context) and not history and not torch.allclose(score,target,rtol=0,atol=2.e-5 if pooled else 0):
             raise ValueError("Migrated scale changes first normal crop")
         loss = F.smooth_l1_loss(score[rows],target[rows]) if target is not None else score.new_zeros(())
         if metric:
@@ -3730,6 +3787,8 @@ if __name__ == "__main__":
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--fit-appearance-support", action="store_true",
                        help="Fit a normal template distribution in the deployed appearance coordinate")
+    train.add_argument("--fit-neighbor-context", action="store_true",
+                       help="Estimate the existing neighbor prediction and residual scale from measured normal returns")
     train.add_argument("--field-optimizer", choices=("sgd", "adam"),
                        help="Optimizer for independent joint fitting; resume the stored optimizer by default")
     train.add_argument("--appearance-kernel", action="store_true",
@@ -3795,6 +3854,8 @@ if __name__ == "__main__":
             elif saved.get("steps", 0) > 0 and saved.get("objective") not in ("normal-compatibility", "anchored-compatibility"):
                 objective = "inherited"
             del saved
+        if args.fit_neighbor_context and objective not in FIELD_OBJECTIVES:
+            parser.error("--fit-neighbor-context requires a field objective")
         if args.fit_appearance_support and objective not in FIELD_OBJECTIVES:
             parser.error("--fit-appearance-support requires a field objective")
         if args.appearance_kernel:
@@ -3808,7 +3869,7 @@ if __name__ == "__main__":
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
-                      fit_distribution=args.fit_appearance_support,field_optimizer=args.field_optimizer)
+                      fit_distribution=args.fit_appearance_support,field_optimizer=args.field_optimizer,fit_context=args.fit_neighbor_context)
         elif objective == "relation":
             checkpoint = args.checkpoint or p.ROOT/"assets/runs/compatibility-anchored/model.pt"
             fit_relation(args.destination, checkpoint, args.cohort, args.steps, args.seed, args.sampling,

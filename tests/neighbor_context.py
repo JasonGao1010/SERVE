@@ -69,9 +69,7 @@ def run(checkpoint, output):
                   later=[(f,r) for f,r in probe if f in (319,329,339,349)])
     samples = collect(model, host, groups["fit"])
     x, y = [np.concatenate([s[i] for s in samples]).astype(np.float64) for i in (1,2)]
-    center, mean = x.mean(0), y.mean(0)
-    weight, _, rank, _ = np.linalg.lstsq(x-center, y-mean, rcond=None)
-    bias = mean-center @ weight
+    weight,bias,mean,rank = train.solve_neighbor_coordinates(x,y)
     del x,y,samples
     result = dict(checkpoint=p.digest(checkpoint), rank=int(rank), groups={}, frames={k:[f for f,_ in v] for k,v in groups.items()},
                   order=["original","intercept","context","shuffled","within_host_class_shuffled"])
