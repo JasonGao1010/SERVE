@@ -2,6 +2,8 @@
 
 SERVE assigns an anomaly score to each observed LiDAR return and preserves the frozen semantic host's logits, class prediction and original slot. The active model in `train.py` is `FunctionPreservingATG`. Training, evaluation and prediction use the same appearance, template and geometry model.
 
+The architecture-review candidate at `assets/runs/metric-field/model.pt` reached **48.31049% AP** and preserved all 134 / 160 / 219 scan-instance identities of the intrinsic reference. The jointly trained field receives native host observations through the same interface. It uses one learned relation representation to condition the marginal, verifier and regional readout. Its normal-only enrollment, migration recipe, measured module contributions and operating-point comparisons are in the [joint training report](docs/joint-training.md).
+
 ## Model
 
 The frozen STU-adapted LitePT host provides point-aligned features and logits. Two learned hierarchies summarize appearance and raw-return geometry at the point and in 0.35 m and 1.4 m cells. Each hierarchy updates its own marginal coordinates. Shared attention combines the two streams with pooled appearance, geometry and joint template tokens to update the joint retrieval coordinate.
