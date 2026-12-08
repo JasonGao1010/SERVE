@@ -2294,9 +2294,7 @@ def registered_panel(folder, split, records):
 
 
 @torch.inference_mode()
-def registered_queries(model, host, data, records):
-    queries = np.empty((len(data["frame"]),model.joint_memory.bank.shape[1]))
-    selected = np.empty((len(queries),4),dtype=np.int64)
+def registered_encodings(model, host, data, records):
     for frame in np.unique(data["frame"]):
         mask = data["frame"]==frame
         raw = p.read_normal_record(records[frame])
@@ -2310,6 +2308,14 @@ def registered_queries(model, host, data, records):
         if not np.array_equal(obs.ids[rows],data["slot"][mask]):
             raise ValueError("Source joint coordinates lost their original slots")
         _,enc = model.encode_measurements(obs,native_measurements(obs,np.arange(len(obs.ids))))
+        yield mask,enc,rows
+
+
+@torch.inference_mode()
+def registered_queries(model, host, data, records):
+    queries = np.empty((len(data["frame"]),model.joint_memory.bank.shape[1]))
+    selected = np.empty((len(queries),4),dtype=np.int64)
+    for mask,enc,rows in registered_encodings(model,host,data,records):
         queries[mask] = reference_query(model,enc,rows).numpy()
         sub = {k:v[rows] for k,v in enc.items() if k in (
             "semantic","appearance","alternate_appearance","geometry","view_variance","joint_residual")}
