@@ -23,6 +23,7 @@ def run(out,candidate=None,profile_controls=False):
     enrol=train.normal_fit_groups(fit)[0]
     host=p.FrozenHost()
     rows=[]
+    marginals=[]
     for index in np.linspace(0,len(enrol)-1,8,dtype=int):
         f,r=enrol[index]
         raw=p.read_normal_record(r)
@@ -31,6 +32,8 @@ def run(out,candidate=None,profile_controls=False):
         x,patch,_=train.native_measurements(obs,ix)
         a,_,g,_,_=train.native_components(model,x,patch)
         j=model.joint_memory.coordinates(model.joint_features(a,g)).cpu().numpy()
+        if candidate or profile_controls:
+            marginals.append(tuple(torch.nn.functional.normalize(z).cpu().numpy() for z in (a,g)))
         rows.append((j,train.measured_support(obs.xyz)[ix].astype(float),raw["allowed"][ix].astype(float)))
     x,physical,allowed=[np.concatenate(col) for col in zip(*rows)]
     old=np.arange(0,len(x),64)
@@ -53,6 +56,14 @@ def run(out,candidate=None,profile_controls=False):
                 single=(hist+1/hist.shape[1])/(hist.sum(1,keepdims=True)+1)
                 specs[name+"_count_matched"]=(x[chosen],mu,single)
     np.testing.assert_allclose(specs["original_single"][2],v.relation.classes.cpu().numpy(),atol=1.e-7)
+    if candidate or profile_controls:
+        checked_path=candidate or root/"medoid-enrollment/initial.pt"
+        enrolled=train.load_model(checked_path,device="cpu")
+        for bank,parts in zip((enrolled.appearance_memory,enrolled.geometry_memory),zip(*marginals)):
+            np.testing.assert_allclose(bank.bank.cpu().numpy(),np.concatenate(parts)[new],atol=2.e-5,rtol=0)
+            truth=allowed[new]
+            np.testing.assert_array_equal(bank.classes.cpu().numpy(),np.where(truth.any(1),truth.argmax(1),-1))
+        del enrolled
     deployed = train.load_model(candidate) if candidate else None
     if deployed is not None:
         verifier=deployed.shortlist.verifier
