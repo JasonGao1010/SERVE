@@ -173,8 +173,8 @@ class RegionStatistics(torch.autograd.Function):
         return derivative.to(score), None, None
 
 
-def region_measurements(xyz, semantic, score):
-    """Describe connected native-semantic surfaces and their pointwise support.
+def region_structure(xyz, semantic):
+    """Identify fixed native-semantic surface components and measure their extents.
 
     A voxel belongs to one native class. Touching occupied voxels of that class
     form a component. Positions are in meters and all actual returns contribute
@@ -212,8 +212,14 @@ def region_measurements(xyz, semantic, score):
     extent = np.maximum.reduceat(xyz[order],start,axis=0) - np.minimum.reduceat(xyz[order],start,axis=0)
     shape_features = np.column_stack((np.log1p(counts), np.log1p(np.linalg.norm(extent[:, :2], axis=1)),
                                       np.log1p(extent[:, 2]))).astype(np.float32)
+    return torch.from_numpy(shape_features), group, counts
+
+
+def region_features(structure, score):
+    """Recompute score-dependent statistics on the fixed same-class surface components."""
+    shape_features, group, counts = structure
     statistics = RegionStatistics.apply(torch.as_tensor(score).cpu(), group, counts)
-    features = torch.cat((torch.from_numpy(shape_features), statistics), dim=1)[group]
+    features = torch.cat((shape_features, statistics), dim=1)[group]
     return features.to(score.device) if torch.is_tensor(score) else features.numpy()
 
 
@@ -432,17 +438,19 @@ class JointVerifier(nn.Module):
     def forward(self, x, ids, evidence):
         return self.integrate(self.verifier(x, ids), evidence)
 
-    def integrate(self, surprise, evidence, readout=None):
+    def integrate(self, surprise, evidence, readout=None, *, term_blocks=None):
         c = (surprise - self.offset) / self.width
         # R1's fourth (shape) branch is absent, including its learned shift.
         z = torch.cat((evidence, c[:, None], torch.zeros_like(c[:, None])), 1)
         shifts = self.readout.output(self.readout.features(z)).diagonal(dim1=1, dim2=2)
         values = z[:, 2:5] + shifts[:, :3]
         terms = values.clamp(0, 1) if readout is None else readout.calibrate(values, slice(0, 3))
+        if term_blocks is not None:
+            term_blocks.append(terms)
         return terms.sum(1)
 
 
-def shortlist_local(model, enc, context, ranges, ids, joint, error, physical):
+def shortlist_local(model, enc, context, ranges, ids, joint, error, physical, *, term_blocks=None):
     """Verify the four current joint templates with separate appearance and physical queries."""
     memory = model.joint_memory
     features = model.joint_features(enc["appearance"], enc["geometry"], enc.get("joint_residual")).double().cpu()
@@ -467,10 +475,11 @@ def shortlist_local(model, enc, context, ranges, ids, joint, error, physical):
             dq, dk, state = model.post_interaction(enc["atg"][block], ordered, context[block],
                                                    physical[block], ranges[block])
             response = model.shortlist.verifier(inputs, ordered, dq, dk)
-            scores.append(model.shortlist.integrate(response, evidence, model.extension_readout))
             states.append(state)
         else:
-            scores.append(model.shortlist(inputs, ordered, evidence))
+            response = model.shortlist.verifier(inputs, ordered)
+        scores.append(model.shortlist.integrate(response, evidence, getattr(model, "extension_readout", None),
+                                               term_blocks=term_blocks))
     return torch.cat(scores).double(), torch.cat(states) if states else None
 
 
@@ -565,9 +574,11 @@ class NativeR3(nn.Module):
             surrounding.amax(-1), points[rows, :3].norm(dim=1)[:, None].expand_as(overlap) / 50,
         ), -1)
 
-    def spatial_prediction(self, edges, scores, delta=None):
+    def spatial_prediction(self, edges, scores, delta=None, *, weight_blocks=None):
         logits = self.edge_attention(edges).squeeze(-1)
         weights = (logits if delta is None else logits + delta).softmax(-1)
+        if weight_blocks is not None:
+            weight_blocks.append(weights)
         return (weights * scores).sum(-1)
 
     def other_view(self, a, logits, physical, variance_delta=None):
@@ -580,9 +591,9 @@ class NativeR3(nn.Module):
             variance = variance + variance_delta.reshape_as(variance)
         return F.normalize(unit + correction[:, :48], dim=1), variance.clamp_min(0)
 
-    def predict(self, observations, *, evidence=None):
+    def predict(self, observations, *, evidence=None, decomposition=None):
         inputs = native_measurements(observations, np.arange(len(observations.ids)))
-        return self.predict_measurements(observations, inputs, evidence=evidence)
+        return self.predict_measurements(observations, inputs, evidence=evidence, decomposition=decomposition)
 
     def encode_measurements(self, obs, inputs, extensions=None):
         if obs.features.shape[1] != self.native_width or obs.logits.shape[1] != self.classes:
@@ -607,9 +618,9 @@ class NativeR3(nn.Module):
         sample = dict(xyzi=points)
         return sample, enc
 
-    def predict_measurements(self, obs, inputs, *, evidence=None):
+    def predict_measurements(self, obs, inputs, *, evidence=None, decomposition=None):
         sample, enc = self.encode_measurements(obs, inputs)
-        pred = self.score_encoded(sample, enc, evidence=evidence)
+        pred = self.score_encoded(sample, enc, evidence=evidence, decomposition=decomposition)
         pred["slots"] = obs.ids
         return pred
 
@@ -683,7 +694,7 @@ class NativeR3(nn.Module):
         expected = inputs @ self.neighbor_weight + self.neighbor_bias
         return (target - expected).square().sum(1)
 
-    def score_encoded(self, sample, enc, *, evidence=None):
+    def score_encoded(self, sample, enc, *, evidence=None, decomposition=None):
         """Pool marginal appearance, geometry support and four-template compatibility per return."""
         xyz = sample["xyzi"][:, :3].detach().cpu().numpy()
         energy = enc["semantic"]
@@ -715,8 +726,10 @@ class NativeR3(nn.Module):
         context = torch.as_tensor(design, device=device, dtype=energy.dtype)
         target = torch.cat([F.normalize(enc[k], dim=1) for k in ("appearance", "geometry")], 1)
         ranges = torch.linalg.vector_norm(sample["xyzi"][:, :3], dim=1)
+        term_blocks = [] if decomposition is not None else None
         local_score, relation = shortlist_local(
-            self, enc, context, ranges, ids, joint, self.neighbor_residual(context, target), enc["physical"]
+            self, enc, context, ranges, ids, joint, self.neighbor_residual(context, target), enc["physical"],
+            term_blocks=term_blocks
         )
         a = appearance * self.support_gain[0] + self.support_offset[0]
         g = geom * self.support_gain[1] + self.support_offset[1]
@@ -725,11 +738,12 @@ class NativeR3(nn.Module):
         probs = (-energy).softmax(1)
         edge_state = readout.edge_embed(relation) if relation is not None else None
         blocks = []
+        weight_blocks = [] if decomposition is not None else None
         for rows in torch.arange(len(xyz), device=device).split(8192):
             ids_near = neighbors[rows]
             edges = self.edge_features(sample["xyzi"], probs, rows, ids_near)
             delta = readout.edge_delta(edge_state, rows, ids_near) if relation is not None else None
-            blocks.append(self.spatial_prediction(edges, local_score[ids_near], delta))
+            blocks.append(self.spatial_prediction(edges, local_score[ids_near], delta, weight_blocks=weight_blocks))
         local = torch.cat(blocks)
         if evidence is not None:
             evidence.update({k: enc[k] for k in ("appearance", "alternate_appearance", "geometry",
@@ -742,11 +756,15 @@ class NativeR3(nn.Module):
             )
         score = (a + g + local).float()
         point = torch.stack((score, a.float(), g.float(), local.float()), 1)
-        region = region_measurements(xyz, semantic.detach().cpu().numpy(), score)
+        structure = region_structure(xyz, semantic.detach().cpu().numpy())
+        region = region_features(structure, score)
         delta = readout.region_gate(relation) if relation is not None else None
         score = self.region_readout(point, region, delta)
         if evidence is not None:
             evidence.update(point_before_region=point, region=region)
+        if decomposition is not None:
+            decomposition.update(region_structure=structure, region_delta=delta, local_terms=torch.cat(term_blocks),
+                                 edge_weights=torch.cat(weight_blocks))
         return dict(score=score, semantic=semantic, logits=-energy)
 
 
@@ -1699,6 +1717,261 @@ def _fit_witness_models(dataset_path, result_path, seeds, steps, batch, template
     return result
 
 
+class SectorPredictor(nn.Module):
+    """Cumulative first-scan features with an unrestricted distribution on all sixteen sector patterns."""
+    def __init__(self, stage, center_dim, edge_dim, width):
+        super().__init__()
+        self.stage = stage
+        self.register_buffer("patterns", ((torch.arange(16)[:, None] >> torch.arange(4)) & 1).float())
+        self.center = _witness_mlp(center_dim, width, width)
+        readout_dim = center_dim + width
+        if stage >= 2:
+            self.edge = _witness_mlp(edge_dim, width, 2 * width)
+            readout_dim += width
+        if stage >= 4:
+            self.templates = nn.Parameter(torch.randn(4, width) / math.sqrt(width))
+            self.gate = nn.Linear(width, 4)
+            readout_dim += width
+        self.readout = _witness_mlp(readout_dim, width, 16)
+        nn.init.zeros_(self.readout[-1].weight)
+        nn.init.zeros_(self.readout[-1].bias)
+
+    def forward(self, center, edges, valid, base, *, swap=False):
+        # Raw count indicators and, from M1 onward, ordered continuous measurements
+        # have a direct route to the readout at every stage.
+        h = self.center(center)
+        state = torch.cat((center, h), 1)
+        if self.stage < 2:
+            return (self.readout(state) + base @ self.patterns.T).log_softmax(-1)
+        key, value = self.edge(edges).chunk(2, dim=-1)
+        query = h[:, None]
+        if self.stage >= 4:
+            gate = self.gate(h).log_softmax(1)
+            template = self.templates.expand(len(h), -1, -1)
+            query = query + template
+            if self.stage == 4:
+                query = (gate.exp()[:, :, None] * query).sum(1, keepdim=True)
+        weights = WitnessPool.weights(query, key, valid)
+        if self.stage >= 4:
+            weights = weights.expand(-1, 4, -1)
+            if swap:
+                weights = weights.roll(1, 1)
+            features = torch.cat((state[:, None].expand(-1, 4, -1), weights @ value, template), -1)
+            modes = (self.readout(features) + (base @ self.patterns.T)[:, None]).log_softmax(-1)
+            return (gate[:, :, None] + modes).logsumexp(1)
+        features = torch.cat((state, (weights @ value).squeeze(1)), -1)
+        return (self.readout(features) + base @ self.patterns.T).log_softmax(-1)
+
+
+def _sector_inputs(arrays):
+    import witness
+
+    normalized, fit, test, frames = witness.model_inputs(arrays)
+    a, g, edges, valid, y, mask = normalized
+    raw = witness.sector_features(arrays)
+    n, k = raw["n"], raw["k"]
+    fit_mask = np.zeros(len(n), bool)
+    fit_mask[fit] = True
+    cells = n * (n + 1) // 2 + k
+    count, unseen, frequency, fallback = witness.count_probabilities(n, k, y.numpy().astype(bool), mask.numpy(), fit_mask)
+    state, boundary = witness._witness_neighbor_state(n, k)
+    coarse, _ = witness._witness_event_rates(fit_mask, y.numpy().astype(bool), mask.numpy(), state, 3)
+
+    counts = torch.cat((F.one_hot(torch.from_numpy(cells), 15).flatten(1).float(),
+                        torch.from_numpy(np.column_stack((n, k))).float() / 4), 1)
+    rank = np.arange(4) < n[:, :, None]
+    distance = raw["distance"]
+    d_fit = distance[fit][rank[fit]]
+    scale = d_fit.std(dtype=np.float64) if len(d_fit) else 0.
+    mean = d_fit.mean(dtype=np.float64) if len(d_fit) else 0.
+    measured = np.where(rank, (distance - mean) / (scale if scale > 1.e-6 else 1.), 0.).astype(np.float32)
+    continuous = torch.cat((counts, torch.from_numpy(measured).flatten(1), torch.from_numpy(rank).flatten(1),
+                            torch.from_numpy(raw["source_sufficient"])), 1)
+    geometry = torch.cat((continuous, g), 1)
+    joint = torch.cat((geometry, a), 1)
+    sector = torch.eye(4).repeat_interleave(4, dim=0).expand(len(n), -1, -1)
+    physical_edge = torch.cat((edges[:, :, a.shape[1]:], sector), -1)
+    joint_edge = torch.cat((physical_edge, edges[:, :, :a.shape[1]]), -1)
+    designs = [(counts, None), (continuous, None), (geometry, physical_edge)] + [(joint, joint_edge)] * 3
+    base = torch.from_numpy((np.log(count) - np.log1p(-count)).astype(np.float32))
+    info = dict(count_probability=frequency.tolist(), unseen_fallback=fallback.tolist(),
+                held_unseen_sectors=int((unseen[test] & mask[test].numpy()).sum()))
+    return designs, valid, y, mask, base, fit, test, frames, cells, boundary, count, coarse, info, n, k
+
+
+def _sector_model_sizes(designs, template_width):
+    def parameters(stage, width):
+        center, edge = designs[stage]
+        model = SectorPredictor(stage, center.shape[1], edge.shape[-1] if edge is not None else 0, width)
+        return sum(p.numel() for p in model.parameters())
+    target = parameters(5, template_width)
+    specs = []
+    for stage in range(6):
+        lo, hi = 1, template_width
+        while parameters(stage, hi) < target:
+            hi *= 2
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if parameters(stage, mid) < target:
+                lo = mid
+            else:
+                hi = mid
+        width = min((lo, hi), key=lambda w: abs(parameters(stage, w) - target))
+        specs.append(dict(width=width, parameters=parameters(stage, width)))
+    return specs
+
+
+def _sector_nll(log_prob, consistent):
+    return -log_prob.masked_fill(~consistent, -torch.inf).logsumexp(1)
+
+
+def _sector_summary(prob, nll, y, mask, cell, frame_group, boundary):
+    """Marginal Brier = within-cell centered Brier + squared error of cell means, weighted by measured sectors."""
+    boundary = boundary & mask
+    sq_error = (prob - y) ** 2
+    values = np.column_stack((np.ones(len(y)), mask.sum(1), nll * mask.any(1),
+                              (sq_error * mask).sum(1), boundary.sum(1), (sq_error * boundary).sum(1)))
+    by_frame = np.zeros((frame_group.max() + 1, 6))
+    np.add.at(by_frame, frame_group, values)
+    selected = cell[mask]
+    frequency = np.bincount(selected, minlength=60)
+    prob_sum = np.bincount(selected, weights=prob[mask], minlength=60)
+    positive = np.bincount(selected, weights=y[mask], minlength=60)
+    brier_sum = np.bincount(selected, weights=sq_error[mask], minlength=60)
+    calibration = (prob_sum - positive) ** 2 / frequency.clip(min=1)
+    within = brier_sum - calibration
+    _, sectors, nll_sum, bs, nb, boundary_sum = by_frame.sum(0)
+    return dict(nll=nll_sum / sectors, brier=bs / sectors, boundary_brier=boundary_sum / nb if nb else None,
+                within_brier=within.sum() / sectors, cell_mean_bias_squared=calibration.sum() / sectors,
+                frame_totals=by_frame.tolist(),
+                cell_totals=np.column_stack((frequency, positive, prob_sum, brier_sum, within, calibration)).tolist())
+
+
+def fit_witness_ladder(arrays, destination, *, seeds=(206, 207, 208), exposures=(240, 960), batch=128,
+                       num_threads=2, template_width=24):
+    """Fit M0–M5 on one paired sequence of updates. The first exposure is the primary comparison."""
+    destination = Path(destination)
+    if destination.exists():
+        raise FileExistsError(destination)
+    if len(exposures) != 2 or not 0 < exposures[0] < exposures[1] or min(batch, num_threads, template_width) < 1:
+        raise ValueError("The witness ladder needs increasing exposures and positive training budgets")
+    start = time.perf_counter()
+    threads = torch.get_num_threads()
+    torch.set_num_threads(num_threads)
+    try:
+        with torch.random.fork_rng(devices=[]):
+            results = _fit_sector_models(arrays, seeds, exposures, batch, template_width)
+    finally:
+        torch.set_num_threads(threads)
+    results["seconds"] = time.perf_counter() - start
+    results["num_threads"] = num_threads
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(results, allow_nan=False, separators=(",", ":")) + "\n"
+    with destination.open("x", encoding="utf-8") as handle:
+        handle.write(serialized)
+    return results
+
+
+def _fit_sector_models(arrays, seeds, exposures, batch, template_width):
+    import witness
+
+    designs, valid, y, mask, base, fit, test, frames, states, boundary, count, coarse, info, n, k = _sector_inputs(arrays)
+    frame_ids, frame_group = np.unique(arrays.get("second_frame", frames)[test], return_inverse=True)
+    cells = 4 * states[test] + np.arange(4)
+    held_y, held_mask = y[test].double().numpy(), mask[test].numpy()
+    query, donor = witness.matched_sector_donors(arrays, test, n, k)
+    if (not np.array_equal(np.sort(query), np.sort(donor)) or len(np.unique(query)) != len(query)
+            or not np.array_equal(states[test[query]], states[test[donor]])):
+        raise ValueError("Donors must permute matched held centers within their four count cells")
+    patterns = ((torch.arange(16)[:, None] >> torch.arange(4)) & 1).float()
+    consistent = ((patterns == y[:, None]) | ~mask[:, None]).all(2)
+    specs = _sector_model_sizes(designs, template_width)
+    def summarize(prob, nll):
+        return _sector_summary(prob, nll, held_y, held_mask, cells, frame_group, boundary[test])
+    def independent(prob):
+        held = prob[test]
+        expected_nll = (-np.where(held_y, np.log(held), np.log1p(-held)) * held_mask).sum(1)
+        return summarize(held, expected_nll), expected_nll
+    physical, baseline_nll = independent(count)
+    methods = ["M0", "M1", "M2", "M3", "M4", "M5"]
+    result = dict(specs=dict(zip(methods, specs)), primary=exposures[0], sensitivity=exposures[1],
+                  batch=batch, seeds=list(seeds), optimizer="AdamW", lr=.002, weight_decay=.0001,
+                  train_queries=len(fit), held_queries=len(test), held_sectors=int(held_mask.sum()),
+                  boundary_sectors=int((held_mask & boundary[test]).sum()), frames=frame_ids.tolist(),
+                  frame_columns=["queries", "sectors", "joint_nll_sum", "brier_sum", "boundary_sectors", "boundary_brier_sum"],
+                  cell_index="4 * (n * (n + 1) / 2 + k) + quadrant (0..3)",
+                  cell_columns=["sectors", "positives", "prob_sum", "brier_sum", "within_sum", "squared_mean_bias_sum"],
+                  fit_count_table=info, count_control=physical, coarse_control=independent(coarse)[0], runs=[],
+                  source_frames=np.unique(frames[test]).tolist(),
+                  donor_match=dict(rows=len(query), total_rows=len(test), sectors=int(held_mask[query].sum()),
+                                   total_sectors=int(held_mask.sum()), exposure=exposures[0]),
+                  difference_frame_columns=["joint_nll_sum", "brier_sum", "boundary_brier_sum"],
+                  difference_cell_columns=["brier_sum", "within_sum", "squared_mean_bias_sum"])
+    for seed in seeds:
+        generator = np.random.default_rng(seed)
+        exposure = exposures[-1] * batch
+        order = np.concatenate([generator.permutation(fit) for _ in range(math.ceil(exposure / len(fit)))])[:exposure]
+        run = dict(seed=seed, distinct_fit_queries=len(np.unique(order)), training_sectors=int(mask[order].sum()), models={})
+        for stage, name in enumerate(methods):
+            center, edges = designs[stage]
+            torch.random.default_generator.manual_seed(seed)
+            model = SectorPredictor(stage, center.shape[1], edges.shape[-1] if edges is not None else 0, specs[stage]["width"])
+            def forward(ix, swap=False):
+                return model(center[ix], edges[ix] if edges is not None else None, valid[ix], base[ix], swap=swap)
+            @torch.inference_mode()
+            def held_prediction(swap=False, input_rows=test, target_rows=test):
+                pred, nll = [], []
+                for i in range(0, len(input_rows), 512):
+                    ix = input_rows[i:i + 512]
+                    logp = forward(ix, swap)
+                    pred.append((logp.exp() @ patterns).double().numpy())
+                    nll.append(_sector_nll(logp, consistent[target_rows[i:i + 512]]).double().numpy())
+                return np.concatenate(pred), np.concatenate(nll)
+            initial_prob, initial_nll = held_prediction()
+            error = dict(prob=float(np.max(np.abs(initial_prob - count[test]))),
+                         nll=float(np.max(np.abs(initial_nll - baseline_nll))))
+            if error["prob"] > 2.e-6 or error["nll"] > 2.e-5:
+                raise ValueError(f"{name} initial predictive distribution differs from physical reference: {error}")
+            record = run["models"][name] = {"initial_max_error": error}
+            optim = torch.optim.AdamW(model.parameters(), lr=.002, weight_decay=.0001)
+            for step, ix in enumerate(order.reshape(-1, batch), 1):
+                optim.zero_grad(set_to_none=True)
+                loss = _sector_nll(forward(ix), consistent[ix]).sum() / mask[ix].sum()
+                loss.backward()
+                optim.step()
+                if step in exposures:
+                    prob, nll = held_prediction()
+                    record[str(step)] = summarize(prob, nll)
+                    if step == exposures[0] and stage in (1, 5) and len(query):
+                        # Targets and their missingness stay at the recipient. Donors
+                        # replace all features beyond the identical source-count vector.
+                        dq, dn = held_prediction(input_rows=test[donor], target_rows=test[query])
+                        observed = held_mask[query]
+                        measured = observed.any(1)
+                        matched = dict(original_nll=nll[query][measured].sum() / observed.sum(), donor_nll=dn[measured].sum() / observed.sum(),
+                                       original_brier=np.square(prob[query] - held_y[query])[observed].mean(),
+                                       donor_brier=np.square(dq - held_y[query])[observed].mean())
+                        matched["donor_minus_original_nll"] = matched["donor_nll"] - matched["original_nll"]
+                        matched["donor_minus_original_brier"] = matched["donor_brier"] - matched["original_brier"]
+                        record[str(step)]["conditional_donor"] = matched
+                    if stage == 5:
+                        run["models"].setdefault("M5_swap", {})[str(step)] = summarize(*held_prediction(swap=True))
+        run["differences"] = {}
+        for step in map(str, exposures):
+            prev = physical
+            differences = run["differences"][step] = {}
+            for name in (*methods, "M5_swap"):
+                curr = run["models"][name][step]
+                f = np.subtract(curr["frame_totals"], prev["frame_totals"])
+                c = np.subtract(curr["cell_totals"], prev["cell_totals"])
+                differences[name] = dict(nll=curr["nll"] - prev["nll"], brier=curr["brier"] - prev["brier"],
+                                         frame_sums=f[:, [2, 3, 5]].tolist(), cell_sums=c[:, 3:].tolist())
+                prev = curr
+        result["runs"].append(run)
+    result["physical_margin_control"] = witness.distance_margin_control(arrays)
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1723,7 +1996,9 @@ if __name__ == "__main__":
     study = commands.add_parser("witness", help="Compare normal surface predictors on held-out revisits")
     study.add_argument("destination", type=Path, help="Fresh directory for observations and predictive results")
     study.add_argument("--observations", type=Path, help="Reuse an explicitly supplied witness observation archive")
-    study.add_argument("--residual-from", type=Path, help="Fit corrections to measured geometry using the original study's fit rows")
+    comparison = study.add_mutually_exclusive_group()
+    comparison.add_argument("--ladder-from", type=Path, help="Compare cumulative sector models on confirmation frames using the original fit rows")
+    comparison.add_argument("--residual-from", type=Path, help="Fit corrections to measured geometry using the original study's fit rows")
     args = parser.parse_args()
     p.configure_runtime()
     if args.command == "witness":
@@ -1733,9 +2008,12 @@ if __name__ == "__main__":
         observations = args.observations
         if observations is None:
             observations = args.destination / "observations.npz"
-            witness.collect_witness_observations(observations, fresh_holdout=args.residual_from is not None)
+            witness.collect_witness_observations(observations, fresh_holdout=args.residual_from is not None,
+                                                 confirmation=args.ladder_from is not None)
         output = args.destination / "result.json"
-        if args.residual_from is None:
+        if args.ladder_from is not None:
+            fit_witness_ladder(witness.confirmation_inputs(args.ladder_from, observations), output)
+        elif args.residual_from is None:
             run_witness_models(observations, output)
         else:
             inputs = witness.residual_inputs(args.residual_from, observations)

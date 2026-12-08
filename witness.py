@@ -9,6 +9,9 @@ import prepare as p
 from train import normal_fit_groups, surface_planes, surface_repeats, unified_crop
 
 
+CONFIRMATION_TARGETS = (9, 19, 79, 89, 149, 159, 219, 229, 289, 299)
+
+
 def witness_triples(optimizer, *, fresh_holdout=False):
     """Disjoint triples of fit-role frames, separated by a gap between train and holdout."""
     starts = [i for i in sorted(optimizer) if i % 10 in (0, 3, 6) and i + 1 in optimizer and i + 2 in optimizer]
@@ -70,7 +73,11 @@ def witness_annulus(raw, tree, rows, normals, rotation, *, select_neighbors):
     return counts, departures, neighbors
 
 
-def witness_triplet(raws, first_obs, frame, centers):
+def witness_triplet(raws, first_obs, frame, centers, *, closure_before=False):
+    # Roles are source, target, closure. The confirmation source sits between
+    # the earlier closure scan and the future read-only probe target.
+    frames = (frame, frame+1, frame-1 if closure_before else frame+2)
+    chronological = np.argsort(frames)
     full = [first_obs]
     for raw in raws[1:]:
         # No temporal host inference. Empty channels serve only the crop row mapper.
@@ -89,18 +96,21 @@ def witness_triplet(raws, first_obs, frame, centers):
             normal, valid = witness_planes(xyz[i], trees[i], rows)
             rot, position = raw["pose"][:3, :3], raw["pose"][:3, 3]
             blocks.append(dict(world=obs.xyz @ rot.T + position, normal_world=normal @ rot.T,
-                               surface_valid=valid & inside, frame=np.full(len(rows), frame+i)))
+                               surface_valid=valid & inside, frame=np.full(len(rows), frames[i])))
         data = {k: np.concatenate([b[k] for b in blocks]) for k in blocks[0]}
         matches = surface_repeats(data, np.concatenate([c[1] for c in crops]))
-        n0, n1 = len(source_rows[0]), len(source_rows[1])
-        pairs = matches[(matches[:, 0] < n0) & (matches[:, 1] >= n0) & (matches[:, 1] < n0+n1)]
+        offsets = np.r_[0, np.cumsum([len(rows) for rows in source_rows])]
+        first, mid, last = chronological
+        pairs = matches[(matches[:, 0] >= offsets[first]) & (matches[:, 0] < offsets[first+1])]
         if len(pairs):
-            tail = matches[(matches[:, 0] >= n0) & (matches[:, 0] < n0+n1)]
+            tail = matches[(matches[:, 0] >= offsets[mid]) & (matches[:, 0] < offsets[mid+1])]
             position = np.searchsorted(tail[:, 0], pairs[:, 1])
             if not np.array_equal(tail[position, 0], pairs[:, 1]):
                 raise ValueError("Incomplete registered triangle")
-            parts.append(np.column_stack((source_rows[0][pairs[:, 0]], source_rows[1][pairs[:, 1]-n0],
-                                          source_rows[2][tail[position, 1]-n0-n1])))
+            slots = [None] * 3
+            for i, indices in zip(chronological, (pairs[:, 0], pairs[:, 1], tail[position, 1])):
+                slots[i] = source_rows[i][indices-offsets[i]]
+            parts.append(np.column_stack(slots))
     if not parts:
         return None
     pairs = np.unique(np.concatenate(parts), axis=0)
@@ -152,26 +162,44 @@ def witness_triplet(raws, first_obs, frame, centers):
 
 
 @torch.inference_mode()
-def collect_witness_observations(destination, seed=p.SEED, crops_per_triple=6, *, fresh_holdout=False):
-    """Collect normal repeats for the initial study or just the ten subsequent holdout triples."""
+def collect_witness_observations(destination, seed=p.SEED, crops_per_triple=6, *,
+                                 fresh_holdout=False, confirmation=False):
+    """Collect the original study, follow-up optimizer holdout, or read-only probe confirmation."""
     destination = Path(destination)
     if destination.exists():
         raise FileExistsError(destination)
     p.configure_runtime()
     p.seed_all(seed)
-    optimizer = dict(normal_fit_groups(p.normal_populations()[0])[2])
+    fit, probe, _ = p.normal_populations()
+    optimizer = dict(normal_fit_groups(fit)[2])
+    if confirmation:
+        if fresh_holdout:
+            raise ValueError("Choose a single holdout cohort")
+        # Each full ten-frame block is untouched by the original and follow-up
+        # witness studies. Enrollment/scale records are used only as observations.
+        records = dict(fit + probe)
+        if not set(CONFIRMATION_TARGETS).issubset(dict(probe)):
+            raise ValueError("Missing fixed read-only target frames")
+        windows = [(1, (t-1, t, t-2)) for t in CONFIRMATION_TARGETS]
+    else:
+        records = optimizer
+        windows = [(s, (t, t+1, t+2)) for s, t in witness_triples(optimizer, fresh_holdout=fresh_holdout)]
     host = p.FrozenHost()
     samples = []
-    for split, frame in witness_triples(optimizer, fresh_holdout=fresh_holdout):
-        raws = [p.read_normal_record(optimizer[i]) for i in (frame, frame+1, frame+2)]
+    for split, frames in windows:
+        frame = frames[0]
+        raws = [p.read_normal_record(records[i]) for i in frames]
         raw = raws[0]
         full = p.adapted_observations(host, raw["xyzi"], raw["slots"])
         rng = np.random.default_rng([seed, frame, 1741])
         rows = rng.choice(p.normal_queries(frame, raw), size=crops_per_triple, replace=False)
         centers = raw["xyzi"][rows, :3] @ raw["pose"][:3, :3].T + raw["pose"][:3, 3]
-        record = witness_triplet(raws, full, frame, centers)
+        record = witness_triplet(raws, full, frame, centers, closure_before=confirmation)
         if record is not None and len(record["y"]):
             record["split"] = np.full(len(record["y"]), split, dtype=np.int8)
+            if confirmation:
+                record["second_frame"] = np.full_like(record["frame"], frames[1])
+                record["third_frame"] = np.full_like(record["frame"], frames[2])
             samples.append(record)
         print(f"frame={frame} split={split} registered_slots={len(record['y']) if record else 0}", flush=True)
     if not samples:
@@ -188,19 +216,68 @@ def collect_witness_observations(destination, seed=p.SEED, crops_per_triple=6, *
         temp.unlink(missing_ok=True)
 
 
-def _witness_neighbor_counts(data):
+def confirmation_inputs(original, confirmation):
+    """Combine only original fit rows with the disjoint, forward probe confirmation."""
+    with np.load(original, allow_pickle=False) as old, np.load(confirmation, allow_pickle=False) as held:
+        fit = old["split"] == 0
+        source, target, closure = (held[key] for key in ("frame", "second_frame", "third_frame"))
+        optimizer = dict(normal_fit_groups(p.normal_populations()[0])[2])
+        original_windows = witness_triples(optimizer)
+        expected_fit = {f for s, f in original_windows if s == 0}
+        previous = {f+i for _, f in original_windows+witness_triples(optimizer, fresh_holdout=True)
+                    for i in (0, 1, 2)}
+        if (set(np.unique(old["frame"][fit])) != expected_fit
+                or not (held["split"] == 1).all()
+                or set(np.unique(target)) != set(CONFIRMATION_TARGETS)
+                or not (np.array_equal(source+1, target) and np.array_equal(source-1, closure))
+                or not previous.isdisjoint(frame for t in CONFIRMATION_TARGETS for frame in range(t-9, t+1))):
+            raise ValueError("Unexpected confirmation frame roles or overlapping prior exposure")
+        data = {key: np.concatenate((old[key][fit], held[key])) for key in old.files}
+        data["second_frame"] = np.concatenate((old["frame"][fit]+1, target))
+        data["third_frame"] = np.concatenate((old["frame"][fit]+2, closure))
+        return data
+
+
+def _witness_squared_offsets(data):
     # The four consecutive neighbors allocated to each quadrant are ordered by radius.
     # n n^T gives squared unsigned distance to the center plane for each displacement.
     delta = data["neighbors"][..., -3:].astype(np.float64)
     xx, yy, zz, xy, xz, yz = data["g"][:, 2:8].astype(np.float64).T[:, :, None]
     x, y, z = delta.transpose(2, 0, 1)
     squared = xx*x*x + yy*y*y + zz*z*z + 2*(xy*x*y + xz*x*z + yz*y*z)
+    return squared.reshape(-1, 4, 4)
+
+
+def _witness_neighbor_counts(data):
     valid = data["valid"].reshape(-1, 4, 4)
     counts = valid.sum(2)
-    departures = ((squared.reshape(-1, 4, 4) > .15**2) & valid).sum(2)
+    departures = ((_witness_squared_offsets(data) > .15**2) & valid).sum(2)
     if np.any((counts > 0) & ~data["g"][:, 8:9].astype(bool)):
         raise ValueError("Invalid center plane in registered observations")
     return counts, departures
+
+
+def sector_features(data):
+    """Source-only sector evidence before fitting any normalization.
+
+    Sorted distances omit invalid returns at the end (zero-filled after sorting).
+    The order of positions and neighbor features stays aligned with the original
+    radial sample. Missing input sectors and missing target sectors are distinct.
+    """
+    a, g = data["a"], data["g"]
+    edges = data["neighbors"].reshape(len(a), 4, 4, -1)
+    valid = data["valid"].reshape(len(a), 4, 4)
+    if edges.shape[-1] != a.shape[1]+g.shape[1]+3:
+        raise ValueError("Expected appearance, local geometry and relative XYZ per neighbor")
+    squared = _witness_squared_offsets(data)
+    n = valid.sum(2)
+    k = ((squared > .15**2) & valid).sum(2)
+    dist = np.sqrt(np.maximum(squared, 0))
+    ranked = np.sort(np.where(valid, dist, np.inf), axis=2)
+    ranked[~np.isfinite(ranked)] = 0.
+    return dict(n=n, k=k, distance=ranked.astype(np.float32), position=edges[..., -3:],
+                local=edges[..., a.shape[1]:-3], center_g=g, appearance=edges[..., :a.shape[1]],
+                center_a=a, valid=valid, source_sufficient=n >= 3)
 
 
 def _witness_neighbor_state(counts, departures):
@@ -370,6 +447,18 @@ def residual_inputs(original_path, new_holdout_path):
     return (*model_inputs(arrays), torch.from_numpy(logits), torch.from_numpy(near_boundary))
 
 
+def count_probabilities(n, k, y, mask, fit):
+    """Fit the fifteen source-count states per sector; unseen cells use fit-only sector prevalence."""
+    state = n*(n+1)//2 + k
+    cell = 4*state + np.arange(4)
+    fit_mask = fit[:, None] & mask
+    fit_n = np.bincount(cell[fit_mask], minlength=60).reshape(15, 4)
+    fit_positive = np.bincount(cell[fit_mask & y], minlength=60).reshape(15, 4)
+    fallback = ((fit_mask & y).sum(0) + .5) / (fit_mask.sum(0) + 1)
+    probabilities = np.where(fit_n > 0, (fit_positive + .5)/(fit_n + 1), fallback)
+    return probabilities[state, np.arange(4)], fit_n[state, np.arange(4)] == 0, probabilities, fallback
+
+
 def count_persistence(original, holdout=None):
     """Post-hoc sector calibration using only count and departures in the 16 first-scan inputs."""
     sources = []
@@ -394,12 +483,7 @@ def count_persistence(original, holdout=None):
     def frequencies(use):
         return np.bincount(cell[use], minlength=60).reshape(15, 4)
 
-    fit_mask = fit[:, None] & mask
-    fit_n, fit_positive = frequencies(fit_mask), frequencies(fit_mask & y)
-    fallback = ((fit_mask & y).sum(0) + .5) / (fit_mask.sum(0) + 1)
-    probabilities = np.where(fit_n > 0, (fit_positive + .5)/(fit_n + 1), fallback)
-    count_prob = probabilities[state, np.arange(4)]
-    unseen = fit_n[state, np.arange(4)] == 0
+    count_prob, unseen, probabilities, fallback = count_probabilities(n, d, y, mask, fit)
     coarse_state, boundary = _witness_neighbor_state(n, d)
     coarse_prob, _ = _witness_event_rates(fit, y, mask, coarse_state, 3)
 
@@ -434,6 +518,91 @@ def count_persistence(original, holdout=None):
 def marginal_entropy(prob):
     p = np.clip(prob.astype(np.float64), 1.e-12, 1. - 1.e-12)
     return -(p * np.log(p) + (1. - p) * np.log1p(-p))
+
+
+def distance_margin_control(data):
+    """Fit two continuous corrections within quadrant/count cells on normal training observations."""
+    from scipy.optimize import minimize
+    from scipy.special import expit, logit
+
+    valid = data["valid"].reshape(-1, 4, 4)
+    squared = _witness_squared_offsets(data)
+    distance = np.sqrt(squared.clip(min=0))
+    n, k = _witness_neighbor_counts(data)
+    # The first variable measures near misses just below the decision threshold.
+    # The second measures the strength of departures above it (saturated at 0.20 m).
+    above = squared > .15**2
+    near = ((distance - .10) / .05).clip(0, 1) * ~above
+    far = ((distance - .15) / .05).clip(0, 1) * above
+    x = np.stack(((near * valid).sum(2), (far * valid).sum(2)), axis=-1) / np.maximum(n[..., None], 1)
+    fit = data["split"] == 0
+    mask, y = data["mask"].astype(bool), data["y"].astype(bool)
+    use = mask & fit[:, None]
+    count, _, _, _ = count_probabilities(n, k, y, mask, fit)
+    coarse_state, boundary = _witness_neighbor_state(n, k)
+    coarse, _ = _witness_event_rates(fit, y, mask, coarse_state, 3)
+    cells = (n*(n+1)//2 + k)*4 + np.arange(4)
+    sizes = np.bincount(cells[use], minlength=60)
+    for j in range(2):
+        totals = np.bincount(cells[use], weights=x[..., j][use], minlength=60)
+        x[..., j] -= (totals / sizes.clip(min=1))[cells]
+    # Unseen cells revert to the count reference.
+    x[sizes[cells] == 0] = 0
+    x_fit, y_fit, initial = x[use], y[use], logit(count[use])
+
+    def objective(beta):
+        logits = initial + x_fit @ beta
+        loss = np.logaddexp(0., logits) - y_fit * logits
+        return loss.sum() + .5 * (beta @ beta), (expit(logits) - y_fit) @ x_fit + beta
+
+    opt = minimize(objective, np.zeros(2), jac=True, method="L-BFGS-B")
+    if not opt.success or not np.isfinite(opt.fun):
+        raise ValueError(f"Continuous correction fit failed: {opt.message}")
+    continuous = expit(logit(count) + x @ opt.x)
+
+    def losses(selected):
+        out = {"sectors": int(selected.sum()), "positives": int(y[selected].sum())}
+        for name, pred in (("coarse", coarse), ("count", count), ("continuous", continuous)):
+            q, observed = pred[selected], y[selected]
+            out[name] = dict(log_loss_sum=float(-np.where(observed, np.log(q), np.log1p(-q)).sum()),
+                             brier_sum=float(np.square(q - observed).sum()))
+        return out
+
+    held = (data["split"] == 1)[:, None] & mask
+    frames = data["frame"]
+    return dict(coefficients=opt.x.tolist(), fit_sectors=int(use.sum()), overall=losses(held),
+                boundary=losses(held & boundary), by_frame={int(f): losses(held & (frames[:, None] == f))
+                                                           for f in np.unique(frames[~fit])})
+
+
+def matched_sector_donors(arrays, test, n, k):
+    """Pair held centers from different temporal islands without consulting their outcomes."""
+    import heapq
+
+    strata = np.column_stack((n[test], k[test], np.floor(arrays["g"][test, 0] / 10).astype(int)))
+    island = arrays["frame"][test] // 70
+    _, groups = np.unique(strata, axis=0, return_inverse=True)
+    rng = np.random.default_rng(206)
+    pool = {}
+    for row in rng.permutation(len(test)):
+        pool.setdefault(groups[row], {}).setdefault(island[row], []).append(row)
+    pairs = []
+    for group in sorted(pool):
+        rows = pool[group]
+        # Pair the two largest remaining islands, retaining both directions. Each
+        # real center is used at most once as a donor, even in unbalanced strata.
+        heap = [(-len(ids), i) for i, ids in rows.items()]
+        heapq.heapify(heap)
+        while len(heap) >= 2:
+            _, left = heapq.heappop(heap)
+            _, right = heapq.heappop(heap)
+            a, b = rows[left].pop(), rows[right].pop()
+            pairs.extend(((a, b), (b, a)))
+            for i in (left, right):
+                if rows[i]:
+                    heapq.heappush(heap, (-len(rows[i]), i))
+    paired = np.asarray(pairs, dtype=np.intp).reshape(-1, 2)
+    return paired[:, 0], paired[:, 1]
 
 
 @torch.inference_mode()

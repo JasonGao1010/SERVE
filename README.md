@@ -58,3 +58,5 @@ The historical reports describe the earlier models and their scientific comparis
 ## Template prediction study
 
 The `witness` command compares what center measurements, ordinary spatial pooling and template-specific neighbor selection can predict about a later normal LiDAR scan. The study includes a direct geometric persistence control, a fresh temporal holdout and instructions for reproducing both comparisons. [Method, results and limitations](docs/template-witness.md)
+
+The subsequent study tests what continuous distances, geometry and appearance add at fixed counts on a new normal cohort. It also measures the contributions of five fixed-weight interventions on the deployed detector's Dev-192 anomaly ranking. [Conditional evidence and detector ablations](docs/conditional-evidence.md)

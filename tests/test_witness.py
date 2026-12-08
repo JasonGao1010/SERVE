@@ -3,10 +3,33 @@ import unittest
 
 import torch
 
-from train import WitnessPredictor
+from train import SectorPredictor, WitnessPredictor
 
 
 class PredictiveLikelihoodTests(unittest.TestCase):
+    @torch.inference_mode()
+    def test_cumulative_sector_distributions_and_fixed_weight_routing(self):
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(206)
+            x, edges = torch.randn(5, 8), torch.randn(5, 16, 7)
+            valid = torch.ones(5, 16, dtype=torch.bool)
+            valid[0] = False
+            base = torch.randn(5, 4)
+            for stage in range(6):
+                with self.subTest(stage=stage):
+                    model = SectorPredictor(stage, 8, 7, 6)
+                    lp = model(x, edges, valid, base)
+                    torch.testing.assert_close(lp, (base @ model.patterns.T).log_softmax(1))
+                    model.readout[-1].weight.normal_()
+                    lp = model(x, edges, valid, base)
+                    torch.testing.assert_close(lp.logsumexp(1), torch.zeros(5), atol=1.e-6, rtol=0.)
+                    swapped = model(x, edges, valid, base, swap=True)
+                    torch.testing.assert_close(swapped[0], lp[0], atol=0., rtol=0.)
+                    if stage == 5:
+                        self.assertGreater((swapped - lp).abs().max().item(), 1.e-6)
+                    else:
+                        torch.testing.assert_close(swapped, lp, atol=0., rtol=0.)
+
     @torch.inference_mode()
     def test_masked_joint_and_template_routing(self):
         with torch.random.fork_rng(devices=[]):
