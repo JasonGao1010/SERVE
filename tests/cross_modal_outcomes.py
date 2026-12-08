@@ -41,6 +41,13 @@ def inputs(data,mode):
         x[:,48:]=0.
     elif mode=="geometry":
         x[:,:48]=0.
+    if mode.startswith("anchored_"):
+        raw = data["measured"].astype(float)
+        if mode=="anchored_raw":
+            x.fill(0.)
+        if mode=="anchored_ag":
+            raw.fill(0.)
+        return np.column_stack((x,raw))
     return x
 
 
@@ -49,7 +56,10 @@ def evaluate(head,data,scale,mode):
     mu,logvar,_,logits=head(torch.as_tensor(inputs(data,mode),dtype=torch.float32))
     v=data["peer_measured"]/scale
     label=data["peer_label"]
-    error=np.square(v-mu.numpy()).mean(1)
+    prediction = mu.numpy()
+    if mode.startswith("anchored_"):
+        prediction = prediction+data["measured"]/scale
+    error=np.square(v-prediction).mean(1)
     physical=.5*(error*np.exp(-logvar.numpy())+logvar.numpy()+np.log(2*np.pi))
     nll=-logits.log_softmax(1).numpy()[np.arange(len(label)),label.clip(0)]
     incorrect=logits.argmax(1).numpy()!=label
@@ -88,9 +98,25 @@ def run(checkpoint,output):
         w[sel]/=w[sel].sum()
     w/=w.sum()
     result=dict(checkpoint=p.digest(checkpoint),fit_pairs=len(w),runs={})
+    # Persistence is directly measurable before learning. One common optimizer
+    # variance gives its absolute Gaussian log score on the disjoint frames.
+    v=((data["peer_measured"]-data["measured"])/scale)**2
+    variance=float(np.average(v.mean(1),weights=w))
+    result["persistence"]=dict(variance=variance,panels={})
+    for name,h in held.items():
+        error=(((h["peer_measured"]-h["measured"])/scale)**2).mean(1)
+        frames={}
+        for f in np.unique(h["frame"]):
+            sel=h["frame"]==f
+            mse=float(np.average(error[sel],weights=h["ordinary_weight"][sel]))
+            frames[int(f)]=dict(mse=mse,physical=.5*(mse/variance+np.log(2*np.pi*variance)))
+        result["persistence"]["panels"][name]=frames
     for seed in (206,207):
-        for mode in ("appearance","geometry","both"):
-            head,history,_,report=train.fit_outcomes(inputs(data,mode),data["peer_measured"]/scale,
+        for mode in ("appearance","geometry","both","anchored_raw","anchored_ag","anchored_full"):
+            target = data["peer_measured"]/scale
+            if mode.startswith("anchored_"):
+                target = target-data["measured"]/scale
+            head,history,_,report=train.fit_outcomes(inputs(data,mode),target,
                                                 data["peer_label"],w,model.classes,seed)
             result["runs"][f"{seed}_{mode}"]=dict(seconds=report["seconds"],history=history,
                 panels={k:evaluate(head,h,scale,mode) for k,h in held.items()})
