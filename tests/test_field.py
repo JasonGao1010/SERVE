@@ -48,3 +48,19 @@ class FieldTests(unittest.TestCase):
         torch.testing.assert_close(actual,expected)
         actual[:,0].sum().backward()
         self.assertGreater(model.input.weight.grad[:model.hidden_width,1:].abs().sum().item(),0)
+
+    def test_template_distribution_matches_direct_quadratics_and_propagates_gradients(self):
+        query = torch.tensor([[.2,.7],[-.4,.1]],dtype=torch.float64,requires_grad=True)
+        bank = torch.tensor([[.8,.5],[-.4,.05],[.1,-.4]],dtype=torch.float64,requires_grad=True)
+        basis = torch.tensor([[0.,-1.],[1.,0.]],dtype=torch.float64)
+        axes = torch.tensor([[2.,.5],[.25,4.],[1.,1.]],dtype=torch.float64)
+        module = train.TemplateDistribution(basis,axes,.3)
+        delta = (query[:,None]-bank) @ basis
+        cost = (delta.square()*axes).sum(2)
+        expected = -.6*torch.log(torch.exp(-cost/.6).mean(1))
+        actual = module(query,bank)
+        torch.testing.assert_close(actual,expected,rtol=1.e-12,atol=1.e-12)
+        actual.sum().backward()
+        for value in (bank,query,module.log_precision,module.log_variance):
+            self.assertTrue(value.grad.isfinite().all())
+            self.assertGreater(float(value.grad.norm()),0.)

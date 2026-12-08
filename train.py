@@ -354,6 +354,29 @@ def reference_indices(query, bank, count, threads):
         return torch.from_numpy(np.concatenate(list(pool.map(select,range(0,len(x),512)))))
 
 
+class TemplateDistribution(nn.Module):
+    """Equal-volume normal components in the shared basis of measured appearance residuals."""
+
+    def __init__(self, basis, precision, variance):
+        super().__init__()
+        self.register_buffer("basis", torch.as_tensor(basis,dtype=torch.float64))
+        self.log_precision = nn.Parameter(torch.as_tensor(precision,dtype=torch.float64).log())
+        self.log_variance = nn.Parameter(torch.as_tensor(variance,dtype=torch.float64).log())
+
+    def forward(self, query, bank):
+        # Query and bank already use the same deployed transformed coordinates.
+        # Matrix products evaluate all component quadratics without a points x templates x width tensor.
+        basis = self.basis.to(query)
+        x, centers = query @ basis, bank @ basis
+        log_shape = self.log_precision.to(query)
+        precision = (log_shape - log_shape.mean(1,keepdim=True)).exp()
+        weighted = centers * precision
+        distance = (x.square() @ precision.T - 2*(x @ weighted.T) + (weighted*centers).sum(1)).clamp_min(0)
+        variance = self.log_variance.to(query).exp()
+        evidence = math.log(len(bank)) - torch.logsumexp(-distance/(2*variance),dim=1)
+        return 2*variance*evidence.clamp_min(0)
+
+
 class NormalMemory(nn.Module):
     def __init__(self, dimensions, retrieval):
         super().__init__()
@@ -957,15 +980,18 @@ class NativeR3(nn.Module):
         return z.clamp(0, 1) if readout is None else readout.calibrate(z, 3)
 
     @staticmethod
+    def appearance_coordinates(first, alternate, memory):
+        a, b = (F.normalize(v.double().cpu(),dim=1) for v in (first, alternate))
+        metric = memory.metric.cpu()
+        return ((a+b)*.5) @ metric, ((a-b)*.5) @ metric
+
+    @staticmethod
     def marginal(query, memory, alternate=None):
         # Bank ordering breaks exact ties. Only selected distances carry gradients.
-        query = F.normalize(query.double().cpu(), dim=1)
-        metric = memory.metric.cpu()
         if alternate is not None:
-            other = F.normalize(alternate.double().cpu(), dim=1)
-            displacement = ((query - other) * 0.5) @ metric
-            query = (query + other) * 0.5
-        query = query @ metric
+            query, displacement = NativeR3.appearance_coordinates(query, alternate, memory)
+        else:
+            query = F.normalize(query.double().cpu(),dim=1) @ memory.metric.cpu()
         bank = memory.bank.cpu()
         count = 1 if memory.retrieval == "nearest" else 4
         ids = reference_indices(query,bank,count,memory.search_threads)
@@ -981,8 +1007,14 @@ class NativeR3(nn.Module):
         for a, g, alt in zip(
             *(enc[k].split(8192) for k in ("appearance", "geometry", "alternate_appearance"))
         ):
-            radius, _ = self.marginal(a, self.appearance_memory, alt)
-            radius = (radius.square() + enc["view_variance"][start : start + len(a)].double().cpu()).sqrt()
+            mem = self.appearance_memory
+            if hasattr(mem, "distribution"):
+                q, delta = self.appearance_coordinates(a, alt, mem)
+                square = mem.distribution(q, mem.bank.cpu()) + delta.square().sum(1)
+            else:
+                radius, _ = self.marginal(a, mem, alt)
+                square = radius.square()
+            radius = (square + enc["view_variance"][start : start + len(a)].double().cpu()).sqrt()
             geo, _ = self.marginal(g, self.geometry_memory)
             delta = enc["joint_residual"][start:start + len(a)] if "joint_residual" in enc else None
             metric = hasattr(self, "bank_coordinates")
@@ -1403,6 +1435,10 @@ def restore_unified(model, state):
     """Migrate previous projections exactly; partially missing recent checkpoints remain invalid."""
     prefix = "shortlist.verifier."
     state = dict(state)
+    mixture = "appearance_memory.distribution."
+    if mixture+"basis" in state:
+        model.appearance_memory.distribution = TemplateDistribution(state[mixture+"basis"],
+                state[mixture+"log_precision"].exp(), state[mixture+"log_variance"].exp())
     if "bank_coordinates" in state:
         model.register_buffer("bank_coordinates", state["bank_coordinates"].clone())
     if "evidence_location" in state:
@@ -2080,6 +2116,89 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
     )
 
 
+@torch.inference_mode()
+def collect_appearance_coordinates(model, host, frames):
+    values = []
+    memory = model.appearance_memory
+    for frame,record in frames:
+        raw = p.read_normal_record(record)
+        obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
+        inp = train.native_measurements(obs,np.arange(len(obs.ids)))
+        _,enc = model.encode_measurements(obs,inp)
+        rows = p.normal_queries(frame,raw)
+        a,b = (enc[k][rows] for k in ("appearance","alternate_appearance"))
+        radius,ids = model.marginal(a,memory,b)
+        q, delta = model.appearance_coordinates(a,b,memory)
+        delta2 = delta.square().sum(1)
+        picked = torch.linalg.vector_norm(q-memory.bank.cpu()[ids[:,-1]],dim=1)
+        torch.testing.assert_close(radius.square(),picked.square()+delta2,rtol=1.e-12,atol=1.e-12)
+        y = raw["allowed"][rows]
+        values.append(dict(q=q.numpy(), nearest=ids[:,0].numpy(), radius=radius.numpy(), delta2=delta2.numpy(),
+                           extra=enc["view_variance"][rows].double().cpu().numpy(), frame=np.full(len(q),frame),
+                           slot=obs.ids[rows], label=np.where(y.any(1),y.argmax(1),-1),
+                           semantic=obs.logits[rows].argmax(1).cpu().numpy()))
+    return {k:np.concatenate([v[k] for v in values]) for k in values[0]}
+
+
+def fit_appearance_shapes(bank, observations):
+    q,ids = observations["q"],observations["nearest"]
+    residual = q-bank[ids]
+    n,d = q.shape
+    eigen,basis = np.linalg.eigh(residual.T @ residual/n)
+    if eigen.min() <= 0:
+        raise ValueError("Full-rank pooled residual covariance required")
+    coordinates = residual @ basis
+    counts = np.bincount(ids,minlength=len(bank))
+    squares = np.zeros_like(bank)
+    np.add.at(squares,ids,coordinates**2)
+    local = (squares + d*eigen)/(counts[:,None]+d)
+    shapes = {}
+    for name,v in (("isotropic",np.ones((1,d))),("shared",eigen[None]),("local",local)):
+        precision = np.exp(np.log(v).mean(1,keepdims=True))/v
+        tau2 = float(np.mean(coordinates**2 * (precision if len(precision)==1 else precision[ids])))
+        shapes[name] = dict(precision=precision,tau2=tau2)
+    return basis,counts,shapes
+
+
+@torch.no_grad()
+def fit_appearance_distribution(model):
+    """Fit the appearance density on optimizer scans and convert its units on disjoint scale scans."""
+    started = time.perf_counter()
+    _,scale,optimizer = normal_fit_groups(p.normal_populations()[0])
+    fit = [(f,r) for f,r in optimizer if f<210 and f%10 in (3,6)]
+    scale = [scale[i] for i in np.linspace(0,len(scale)-1,8,dtype=int)]
+    host = p.FrozenHost()
+    memory = model.appearance_memory
+    bank = memory.bank.detach().cpu()
+    observations = collect_appearance_coordinates(model,host,fit)
+    basis, counts, shapes = fit_appearance_shapes(bank.numpy(),observations)
+    observed = len(observations["q"])
+    del observations
+    calibration = collect_appearance_coordinates(model,host,scale)
+    shape = shapes["local"]
+    memory.distribution = TemplateDistribution(basis,shape["precision"],shape["tau2"]).to(memory.bank.device)
+    q = torch.from_numpy(calibration["q"])
+    new_square = torch.cat([memory.distribution(x,bank) for x in q.split(512)])
+    old_square = torch.from_numpy(calibration["radius"]**2)
+    new_square = new_square + torch.from_numpy(calibration["delta2"])
+    extra = torch.from_numpy(calibration["extra"])
+    affine = model.view_affine.cpu()
+    def location_width(square):
+        radius = (square+extra).sqrt()*affine[0]+affine[1]
+        lo, mid, hi = torch.quantile(radius,radius.new_tensor([.25,.5,.75]))
+        if not hi > lo:
+            raise ValueError("Degenerate scale-role appearance distribution")
+        return mid, hi-lo
+    old, width = location_width(old_square)
+    new, new_width = location_width(new_square)
+    ratio = new_width/width
+    model.evidence_location[1].copy_(new - (old-model.evidence_location[1].cpu())*ratio)
+    model.evidence_width[1].mul_(float(ratio))
+    return dict(fit_frames=[f for f,_ in fit], scale_frames=[f for f,_ in scale], fit_returns=observed,
+                counts=counts.tolist(), variance=shape["tau2"], old_median=float(old),old_iqr=float(width),
+                new_median=float(new),new_iqr=float(new_width),seconds=time.perf_counter()-started)
+
+
 @torch.no_grad()
 def normal_appearance_samples(host, frames, *, stride=1):
     """Sample real inliers with the frozen public feature and the deployed raw detail input."""
@@ -2236,7 +2355,7 @@ def reference_boundary(parent, evidence, rows):
 FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "normal-field")
 
 
-def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False):
+def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, fit_distribution=False):
     """Fit the deployed graph on measured normal surfaces with optional migration supervision."""
     if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Use a fresh output, nonnegative steps and positive finite seconds")
@@ -2295,6 +2414,13 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
         p.write_json(destination/"appearance-fit.json", appearance_report)
     saved_steps = saved.get("steps",0)
     save_unified(model,destination/"initial.pt",seed,saved_steps,field_draws=completed,**details)
+    if fit_distribution:
+        if hasattr(model.appearance_memory, "distribution"):
+            raise ValueError("The checkpoint already has a fitted appearance distribution")
+        report = fit_appearance_distribution(model)
+        p.write_json(destination/"appearance-support.json",report)
+        if not steps:
+            save_unified(model,destination/"model.pt",seed,saved_steps,field_draws=completed,**details)
     if not steps:
         return
     optimizer = torch.optim.SGD(model.parameters(), lr=1.e-4)
@@ -2336,7 +2462,7 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
                 labels = torch.as_tensor(labels[rows],device=obs.features.device)
         e = {}
         score = model.predict(obs,evidence=e)["score"]
-        if target is not None and not continuing and not history and not torch.allclose(score,target,rtol=0,atol=2.e-5 if pooled else 0):
+        if target is not None and not continuing and not fit_distribution and not history and not torch.allclose(score,target,rtol=0,atol=2.e-5 if pooled else 0):
             raise ValueError("Migrated scale changes first normal crop")
         loss = F.smooth_l1_loss(score[rows],target[rows]) if target is not None else score.new_zeros(())
         if metric:
@@ -3588,6 +3714,8 @@ if __name__ == "__main__":
     train.add_argument("--seed", type=int, default=SEED)
     train.add_argument("--objective", choices=("metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
+    train.add_argument("--fit-appearance-support", action="store_true",
+                       help="Fit a normal template distribution in the deployed appearance coordinate")
     train.add_argument("--appearance-kernel", action="store_true",
                        help="Learn the appearance coordinate from normal cross-frame pairs before enrollment")
     train.add_argument("--export-pairs", action="store_true", help="Export aligned verifier inputs for fitted controls")
@@ -3651,6 +3779,8 @@ if __name__ == "__main__":
             elif saved.get("steps", 0) > 0 and saved.get("objective") not in ("normal-compatibility", "anchored-compatibility"):
                 objective = "inherited"
             del saved
+        if args.fit_appearance_support and objective not in FIELD_OBJECTIVES:
+            parser.error("--fit-appearance-support requires a field objective")
         if args.appearance_kernel:
             if args.checkpoint is not None or objective not in (None,"normal-field"):
                 parser.error("--appearance-kernel requires fresh normal-field enrollment")
@@ -3659,7 +3789,8 @@ if __name__ == "__main__":
             args.steps = 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
-            fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel)
+            fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
+                      fit_distribution=args.fit_appearance_support)
         elif objective == "relation":
             checkpoint = args.checkpoint or p.ROOT/"assets/runs/compatibility-anchored/model.pt"
             fit_relation(args.destination, checkpoint, args.cohort, args.steps, args.seed, args.sampling,
