@@ -50,12 +50,28 @@ def compare(checkpoints, output):
                 raise ValueError("Native output alignment changed")
             score = prediction["score"]
             ids = evidence["reference_ids"][rows]
-            retrieved = cost.gather(1, ids).min(1).values
+            actual_cost = cost.gather(1, ids)
+            retrieved = actual_cost.min(1).values
+            inputs = evidence["compatibility"]
+            current_profile = model.shortlist.verifier.compatibility
+            design = current_profile.design(inputs["measured"][rows], inputs["neighborhood"][rows], ids)
+            forecast_error = .5 * design[:, :, 1:1+profile.scale.numel()].mean(2) - actual_cost
+            level_error = forecast_error.mean(1)
+            eligible = raw["normal"]
+            eligible_ids = evidence["reference_ids"][eligible]
+            eligible_response = inputs["surprise"][eligible]
             if not entries:
                 fixed = retrieved.clamp_max(-np.log(1.e-6))
+                initial_ids, initial_score, initial_response = eligible_ids, score[eligible], eligible_response
             error = score[rows] - fixed
             bins = torch.bincount(evidence["reference_ids"][raw["normal"]].flatten(), minlength=512)
-            entries.append(dict(mae=float(error.abs().mean()), bias=float(error.mean()),
+            entries.append(dict(physical_level_mse=float(level_error.square().mean()),
+                                physical_contrast_mse=float((forecast_error-level_error[:,None]).square().mean()),
+                                changed_ordered=int((eligible_ids!=initial_ids).any(1).sum()),
+                                changed_scores=int((score[eligible]!=initial_score).sum()),
+                                max_score_change=float((score[eligible]-initial_score).abs().max()),
+                                changed_responses=int((eligible_response!=initial_response).any(1).sum()),
+                                mae=float(error.abs().mean()), bias=float(error.mean()),
                                 physical_regret=float((retrieved-best).mean()), best_in_four=float((retrieved==best).float().mean()),
                                 template_counts=bins.tolist(), score_quantiles=torch.quantile(
                                     score[raw["normal"]],score.new_tensor([0.,.5,.95,.99,1.])).tolist()))

@@ -6,7 +6,7 @@ import numpy as np
 import torch
 from scipy.spatial import cKDTree
 import prepare as p
-from train import normal_fit_groups, surface_planes, surface_repeats, unified_crop
+from train import raw_observations, normal_fit_groups, surface_planes, surface_repeats, unified_crop
 
 
 CONFIRMATION_TARGETS = (9, 19, 79, 89, 149, 159, 219, 229, 289, 299)
@@ -81,8 +81,7 @@ def witness_triplet(raws, first_obs, frame, centers, *, closure_before=False):
     full = [first_obs]
     for raw in raws[1:]:
         # No temporal host inference. Empty channels serve only the crop row mapper.
-        empty = torch.empty((len(raw["slots"]), 0))
-        full.append(p.PointObservations(raw["xyzi"][:, :3], raw["slots"], empty, empty, (), raw["xyzi"][:, 3]))
+        full.append(raw_observations(raw))
     xyz = [raw["xyzi"][:, :3] for raw in raws]
     trees = [cKDTree(points) for points in xyz]
     parts = []

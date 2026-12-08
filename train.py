@@ -1650,6 +1650,12 @@ def unified_prior(model, reference, host, enrollment, seed):
 
 
 @torch.no_grad()
+def raw_observations(raw):
+    """Aligned returns for geometry-only frame roles, without running the frozen semantic host."""
+    empty = torch.empty((len(raw["slots"]), 0))
+    return p.PointObservations(raw["xyzi"][:, :3], raw["slots"], empty, empty, (), raw["xyzi"][:, 3])
+
+
 def unified_crop(raw, full, world_center):
     """Use the same physical location across frames. Retain scan-order IDs and full-host features."""
     rotation, translation = raw["pose"][:3, :3], raw["pose"][:3, 3]
@@ -2304,7 +2310,10 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, repea
             records = []
             for f in frames:
                 raw = p.read_normal_record(fit[f])
-                records.append((raw, p.adapted_observations(host, raw["xyzi"], raw["slots"])))
+                # Only migrated cross-scan score regression needs native features on the peer.
+                needs_host = f == frame or (f == frame+1 and parent is not None and not explain)
+                obs = p.adapted_observations(host, raw["xyzi"], raw["slots"]) if needs_host else raw_observations(raw)
+                records.append((raw, obs))
             raw, full = records[0]
             center = full.xyz[rng.choice(p.normal_queries(frame,raw))] @ raw["pose"][:3,:3].T + raw["pose"][:3,3]
             crops = [unified_crop(r,o,center) for r,o in records]
@@ -2629,8 +2638,7 @@ def compatibility_crops(model, host, optimizer, seed):
             if j == frame:
                 full = p.adapted_observations(host, raw["xyzi"], raw["slots"])
             else:
-                empty = torch.empty((len(raw["slots"]), 0))
-                full = p.PointObservations(raw["xyzi"][:, :3], raw["slots"], empty, empty, (), raw["xyzi"][:, 3])
+                full = raw_observations(raw)
             records.append((raw, full))
         future = measured_support(records[1][1].xyz)
         rng = np.random.default_rng([seed, frame, 1849])
