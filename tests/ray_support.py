@@ -112,7 +112,7 @@ def evaluate(head,values,mixture):
             for rows in torch.arange(len(values[0])).split(4096)))]
 
 
-def run(folder):
+def run(folder,steps,reference=None):
     if folder.exists():
         raise FileExistsError(folder)
     root=p.ROOT/"assets/runs"
@@ -122,7 +122,7 @@ def run(folder):
     held={name:panel(root/name,2,records) for name in ("normal-tail","normal-tail-later")}
     x,r,_=fit
     cutoff=float(torch.quantile(r.max(1).values-r.min(1).values,.8))
-    result=dict(fit=len(x),frames=np.unique(meta["frame"]).tolist(),spread_cutoff=cutoff,
+    result=dict(fit=len(x),steps=steps,frames=np.unique(meta["frame"]).tolist(),spread_cutoff=cutoff,
                 preparation_seconds=time.perf_counter()-start,seeds={})
     folder.mkdir()
     for seed in (206,207):
@@ -132,14 +132,23 @@ def run(folder):
             head=RayDensity(x.mean((0,1)),x.std((0,1)).clamp_min(1.e-6))
             opt=torch.optim.Adam(head.parameters(),lr=.001)
             rng=np.random.default_rng(seed)
-            for _ in range(768):
+            name="mixture" if mixture else "single"
+            if reference:
+                expected=torch.load(reference/f"{name}-{seed}.pt",map_location="cpu",weights_only=True)
+            losses=[]
+            for step in range(steps):
                 rows=rng.integers(len(x),size=256)
                 nll,_=head(*(v[rows] for v in fit),mixture)
                 loss=nll.mean()
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
-            name="mixture" if mixture else "single"
+                losses.append(float(loss.detach()))
+                if reference and step+1==768:
+                    for k,v in head.state_dict().items():
+                        torch.testing.assert_close(v,expected[k],atol=0,rtol=0)
+            result.setdefault("training_nll",{}).setdefault(seed,{})[name]=[
+                float(np.mean(losses[i:i+256])) for i in range(0,len(losses),256)]
             torch.save(head.state_dict(),folder/f"{name}-{seed}.pt")
             reports={}
             for key,(values,peers,d) in held.items():
@@ -177,4 +186,7 @@ def run(folder):
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder",type=Path)
-    run(parser.parse_args().folder)
+    parser.add_argument("--steps",type=int,default=768)
+    parser.add_argument("--reference",type=Path)
+    args=parser.parse_args()
+    run(args.folder,args.steps,args.reference)
