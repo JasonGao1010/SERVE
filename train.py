@@ -2101,7 +2101,7 @@ def initialize_normal_field(seed):
             if role == 0:
                 observations.append((a,g,joint,measured,torch.as_tensor(label,device=a.device)))
             else:
-                enc = dict(appearance=a,alternate_appearance=b,geometry=g,view_variance=var)
+                enc = dict(appearance=a,alternate_appearance=b,geometry=g,view_variance=var,semantic=-obs.logits[rows])
                 radius,geom,distance,_ = model.retrieve(enc)
                 diagnostics.append(torch.stack((p.semantic_ambiguity(-obs.logits[rows]),radius,geom,distance),1))
         if role == 0:
