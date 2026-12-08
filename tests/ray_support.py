@@ -88,7 +88,7 @@ class RayDensity(torch.nn.Module):
         self.register_buffer("scale",scale)
         self.edge=train.network(5,24,3)
 
-    def forward(self,x,log_range,target,mixture):
+    def parameters_for(self,x,log_range,mixture):
         weight,offset,width=self.edge((x-self.center)/self.scale).unbind(2)
         log_w=weight.log_softmax(1)
         w=log_w.exp()
@@ -100,6 +100,10 @@ class RayDensity(torch.nn.Module):
             b=(b.square()+.5*(w*(mu-mean).square()).sum(1,keepdim=True)).sqrt()
             mu=mean
             log_w=torch.zeros_like(mean)
+        return log_w,mu,b
+
+    def forward(self,x,log_range,target,mixture):
+        log_w,mu,b=self.parameters_for(x,log_range,mixture)
         z=(target[:,None]-mu)/b
         nll=-torch.logsumexp(log_w-z.abs()-(2*b).log(),1)
         cdf=.5+.5*z.sign()*(-torch.expm1(-z.abs()))
