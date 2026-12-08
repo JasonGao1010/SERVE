@@ -1100,8 +1100,8 @@ class NativeR3(nn.Module):
         weight_blocks = [] if decomposition is not None else None
         for rows in row_blocks:
             ids_near = neighbors[rows]
-            delta = readout.edge_delta(edge_state, rows, ids_near) if relation is not None else None
-            blocks.append(self.spatial_prediction(logits[rows], local_score[ids_near], delta, weight_blocks=weight_blocks))
+            edge_delta = readout.edge_delta(edge_state, rows, ids_near) if relation is not None else None
+            blocks.append(self.spatial_prediction(logits[rows], local_score[ids_near], edge_delta, weight_blocks=weight_blocks))
         local = torch.cat(blocks)
         if hasattr(self, "rank_attention"):
             local = local * gain[:,2]
