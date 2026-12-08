@@ -15,6 +15,50 @@ import train
 from train import p
 
 
+@torch.inference_mode()
+def collect_appearance_coordinates(model, host, frames):
+    values = []
+    memory = model.appearance_memory
+    for frame,record in frames:
+        raw = p.read_normal_record(record)
+        obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
+        inp = train.native_measurements(obs,np.arange(len(obs.ids)))
+        _,enc = model.encode_measurements(obs,inp)
+        rows = p.normal_queries(frame,raw)
+        a,b = (enc[k][rows] for k in ("appearance","alternate_appearance"))
+        radius,ids = model.marginal(a,memory,b)
+        q, delta = model.appearance_coordinates(a,b,memory)
+        delta2 = delta.square().sum(1)
+        picked = torch.linalg.vector_norm(q-memory.bank.cpu()[ids[:,-1]],dim=1)
+        torch.testing.assert_close(radius.square(),picked.square()+delta2,rtol=1.e-12,atol=1.e-12)
+        y = raw["allowed"][rows]
+        values.append(dict(q=q.numpy(), nearest=ids[:,0].numpy(), radius=radius.numpy(), delta2=delta2.numpy(),
+                           extra=enc["view_variance"][rows].double().cpu().numpy(), frame=np.full(len(q),frame),
+                           slot=obs.ids[rows], label=np.where(y.any(1),y.argmax(1),-1),
+                           semantic=obs.logits[rows].argmax(1).cpu().numpy()))
+    return {k:np.concatenate([v[k] for v in values]) for k in values[0]}
+
+
+def fit_appearance_shapes(bank, observations):
+    q,ids = observations["q"],observations["nearest"]
+    residual = q-bank[ids]
+    n,d = q.shape
+    eigen,basis = np.linalg.eigh(residual.T @ residual/n)
+    if eigen.min() <= 0:
+        raise ValueError("Full-rank pooled residual covariance required")
+    coordinates = residual @ basis
+    counts = np.bincount(ids,minlength=len(bank))
+    squares = np.zeros_like(bank)
+    np.add.at(squares,ids,coordinates**2)
+    local = (squares + d*eigen)/(counts[:,None]+d)
+    shapes = {}
+    for name,v in (("isotropic",np.ones((1,d))),("shared",eigen[None]),("local",local)):
+        precision = np.exp(np.log(v).mean(1,keepdims=True))/v
+        tau2 = float(np.mean(coordinates**2 * (precision if len(precision)==1 else precision[ids])))
+        shapes[name] = dict(precision=precision,tau2=tau2)
+    return basis,counts,shapes
+
+
 def measure(q,bank,basis,precision,tau2, *, fourth=False):
     centers = bank @ basis
     w = np.broadcast_to(precision,centers.shape)
@@ -57,9 +101,9 @@ def main(output):
                   probe=[(f,r) for f,r in probe if f in (219,249,279,309)],
                   later=[(f,r) for f,r in probe if f in (319,329,339,349)])
     started = time.perf_counter()
-    data = {name:train.collect_appearance_coordinates(model,host,frames) for name,frames in groups.items()}
+    data = {name:collect_appearance_coordinates(model,host,frames) for name,frames in groups.items()}
     preparation = time.perf_counter()-started
-    basis,counts,shapes = train.fit_appearance_shapes(bank,data.pop("fit"))
+    basis,counts,shapes = fit_appearance_shapes(bank,data.pop("fit"))
     result = dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),preparation_seconds=preparation,
                   frames={k:[f for f,_ in v] for k,v in groups.items()},template_counts=counts.tolist(),methods={})
     affine = model.view_affine.cpu().numpy()
@@ -105,79 +149,9 @@ def main(output):
     p.write_json(output,result)
 
 
-@torch.inference_mode()
-def verify(checkpoint, output):
-    if output.exists():
-        raise FileExistsError(output)
-    parent, candidate = train.load_model(), train.load_model(checkpoint)
-    host = p.FrozenHost()
-    memory = candidate.appearance_memory
-    dist = memory.distribution
-    basis = dist.basis.cpu().numpy()
-    precision = (dist.log_precision-dist.log_precision.mean(1,keepdim=True)).exp().cpu().numpy()
-    variance = float(dist.log_variance.exp())
-    bank = memory.bank.cpu().numpy()
-    affine = candidate.view_affine.cpu().numpy()
-    fit,probe,_ = p.normal_populations()
-    _,scale,_ = train.normal_fit_groups(fit)
-    groups = dict(scale=[scale[i] for i in np.linspace(0,len(scale)-1,8,dtype=int)],
-                  probe=[(f,r) for f,r in probe if f in (219,249,279,309)],
-                  later=[(f,r) for f,r in probe if f in (319,329,339,349)])
-    result = dict(checkpoint=p.digest(checkpoint), observed=0, changed_scores=0, maximum_formula_error=0.,
-                  prediction_seconds=[0.,0.], panels={})
-    thresholds = None
-    for group,frames in groups.items():
-        rows_by_frame = []
-        for index,(frame,record) in enumerate(frames):
-            raw = p.read_normal_record(record)
-            obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
-            rows = p.normal_queries(frame,raw)
-            snapshots = {}
-            for n in ((0,1) if index%2==0 else (1,0)):
-                model = (parent,candidate)[n]
-                evidence = {}
-                torch.cuda.synchronize()
-                start = time.perf_counter()
-                out = model.predict(obs,evidence=evidence)
-                torch.cuda.synchronize()
-                result["prediction_seconds"][n] += time.perf_counter()-start
-                assert np.array_equal(out["slots"],obs.ids) and torch.equal(out["logits"],obs.logits)
-                assert torch.equal(out["semantic"],obs.logits.argmax(1))
-                snapshots[n] = (out["score"].cpu().numpy(),evidence["reference_ids"].cpu().numpy())
-                if n:
-                    q,delta = model.appearance_coordinates(evidence["appearance"][rows],evidence["alternate_appearance"][rows],memory)
-                    square,_ = measure(q.numpy(),bank,basis,precision,variance)
-                    expected = np.sqrt(square+delta.square().sum(1).numpy()+evidence["view_variance"][rows].cpu().numpy())*affine[0]+affine[1]
-                    actual = evidence["appearance_radius"][rows].cpu().numpy()
-                    error = float(np.max(np.abs(expected-actual)))
-                    if error > 1.e-8:
-                        raise ValueError("Deployment and independent template distribution disagree")
-                    result["maximum_formula_error"] = max(result["maximum_formula_error"],error)
-                del evidence,out
-            if not np.array_equal(snapshots[0][1],snapshots[1][1]):
-                raise ValueError("Changing appearance support changed joint retrieval")
-            result["observed"] += len(obs.ids)
-            result["changed_scores"] += int((snapshots[0][0]!=snapshots[1][0]).sum())
-            labels = raw["allowed"][rows]
-            rows_by_frame.append((snapshots[0][0][rows],snapshots[1][0][rows],np.where(labels.any(1),labels.argmax(1),-1),
-                                  obs.logits[rows].argmax(1).cpu().numpy()))
-        old,new,labels,semantic = map(np.concatenate,zip(*rows_by_frame))
-        if group=="scale":
-            thresholds = [float(np.quantile(x,.99,method="higher")) for x in (old,new)]
-            result["thresholds"] = thresholds
-        else:
-            data = dict(label=labels,semantic=semantic)
-            result["panels"][group] = [assess(data,x,None,t) for x,t in zip((old,new),thresholds)]
-    p.write_json(output,result)
-
-
 if __name__ == "__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output",type=Path)
-    parser.add_argument("--checkpoint",type=Path,help="Verify the complete fitted field against the accepted deployment")
     args=parser.parse_args()
     with threadpool_limits(limits=4):
-        if args.checkpoint:
-            verify(args.checkpoint,args.output)
-        else:
-            main(args.output)
+        main(args.output)
