@@ -54,7 +54,18 @@ def compare(run, output):
             return pred["score"][keep], e["reference_ids"][keep]
         old,ids = predict(parent)
         base,new_ids = predict(initial)
-        final,_ = predict(learned)
+        final,fit_ids = predict(learned)
+        movement = (final-base).abs()
+        changed_set = (fit_ids.sort(1).values != ids.sort(1).values).any(1)
+        threshold = torch.quantile(base,.99)
+        tail = base>=threshold
+        context = dict(changed_set=int(changed_set.sum()), ordered_changed=int((ids!=fit_ids).any(1).sum()),
+                       mean_abs=float(movement.double().mean()), max_abs=float(movement.max()),
+                       upper_percentile_mean_abs=float(movement[tail].double().mean()),
+                       upper_entered=int(((final>=threshold)&~tail).sum()),
+                       upper_left=int(((final<threshold)&tail).sum()))
+        for key,mask in (("same_set",~changed_set),("changed_set",changed_set)):
+            context[key+"_max_abs"] = float(movement[mask].max()) if mask.any() else None
         if not torch.equal(ids,new_ids):
             raise ValueError("Initial retrieval changed")
         stats = {}
@@ -67,7 +78,7 @@ def compare(run, output):
                 v.copy_(fit)
         if not torch.equal(predict(learned)[0],final):
             raise ValueError("Group intervention altered the restored model")
-        report[frame] = dict(returns=len(base),migration_max=float((base-old).abs().max()),migration_unequal=int((base!=old).sum()),groups=stats)
+        report[frame] = dict(returns=len(base),migration_max=float((base-old).abs().max()),migration_unequal=int((base!=old).sum()),groups=stats, change=context)
     p.write_json(output,report)
 
 
