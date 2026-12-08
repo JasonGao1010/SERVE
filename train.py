@@ -462,7 +462,7 @@ class CenteredUtility(nn.Module):
         # Carry their inherited values solely to reproduce addition rounding.
         self.register_buffer("constant", torch.stack((source.learned.bias[0], source.measured[0, 0, 0])).detach())
 
-    def forward(self, hidden, modulated, physical, condition, *, centered=True, center_change=None):
+    def forward(self, hidden, modulated, physical, condition, *, centered=True):
         design = torch.cat((self.constant[1:], self.measured)).reshape(3, 17)
         if not centered:
             route_weight, route_bias = self.level_and_route[1], self.offset[1:]
@@ -492,10 +492,6 @@ class CenteredUtility(nn.Module):
             if hasattr(self, "route_physical"):
                 route = route + ((condition @ self.route_physical) * physical).sum(2)
             observed = ((condition @ design) * physical).sum(2)
-            if center_change is not None:
-                # Only the utility receives the forecast. P removes its common
-                # component; the learned level and fixed route use observed returns.
-                observed = observed + ((condition @ design[:, 1:9]) * center_change).sum(2)
         change = (learned + observed) - level
         response = level + (change - change.mean(1, keepdim=True))
         return response, route, observed, learned
@@ -596,11 +592,8 @@ class TemplateVerifier(nn.Module):
                 condition = torch.stack((torch.ones_like(z[:, -4:]), z[:, -4:],
                                          F.cosine_similarity(q[:, None], keys, dim=2)), dim=2)
             if intrinsic:
-                change = None
-                if physical is not None and host_prob is not None and hasattr(self.compatibility, "centered_repeat"):
-                    change = self.compatibility.center_change(measured, ids)
                 surprise, relative, correction, base = self.output(initial_hidden, hidden, physical, condition,
-                                                                    centered=host_prob is not None, center_change=change)
+                                                                    centered=host_prob is not None)
             else:
                 pair, observed, learned = self.output(hidden, physical, condition)
                 if record is not None and measured is not None:
@@ -1187,37 +1180,6 @@ def measured_support(xyz):
     return np.column_stack([cell_support(xyz, *occupied_cells(xyz, width)) for width in (0.35, 1.4)])
 
 
-class RepeatMoments(nn.Module):
-    """Conditional first moment and diagonal variance in enrolled physical scale units."""
-
-    def __init__(self, width):
-        super().__init__()
-        self.shift = nn.Linear(width, width)
-        self.variance_root = nn.Parameter(torch.zeros(width + 1, width))
-        nn.init.zeros_(self.shift.weight)
-        nn.init.zeros_(self.shift.bias)
-
-    def forward(self, standardized):
-        # Physical counts, spreads and thicknesses are nonnegative. Squaring
-        # coefficients preserves nonnegative variance during later joint fits.
-        variance = F.pad(standardized, (1, 0), value=1.) @ self.variance_root.square()
-        return self.shift(standardized), variance
-
-
-def estimate_repeat_moments(source, peer, weights, scale):
-    """Sampling-weighted affine conditional mean and nonnegative diagonal second central moment."""
-    from scipy.optimize import nnls
-
-    x, y = source.astype(float) / scale, peer.astype(float) / scale
-    design = np.column_stack((np.ones(len(x)), x))
-    w = np.sqrt(weights / weights.mean())[:, None]
-    matrix = design * w
-    mean = np.linalg.lstsq(matrix, y * w, rcond=None)[0]
-    squared = np.square(y - design @ mean)
-    variance = np.column_stack([nnls(matrix, target)[0] for target in (squared * w).T])
-    return mean, variance, np.average(squared, axis=0, weights=weights)
-
-
 class PhysicalProfile(nn.Module):
     """A template’s enrolled physical profile supplies the measured block of the joint projection."""
 
@@ -1230,22 +1192,11 @@ class PhysicalProfile(nn.Module):
         residual = (measured[:, None] - self.profiles[ids]) / self.scale
         return (-0.5 * residual.square().mean(2)).exp()
 
-    def center_change(self, measured, ids):
-        shift, variance = self.moments(measured / self.scale)
-        delta = (measured[:, None] - self.profiles[ids]) / self.scale
-        # E[(Y-t)^2|X] - (X-t)^2 in each standardized measured coordinate.
-        return 2 * delta * shift[:, None] + (shift.square() + variance)[:, None]
-
     def design(self, measured, neighborhood, ids):
         means = self.profiles[ids]
         center_delta = (measured[:, None] - means) / self.scale
         neighbor_delta = (neighborhood[:, None] - means) / self.scale
-        if hasattr(self, "moments") and not hasattr(self, "centered_repeat"):
-            shift, variance = self.moments(measured / self.scale)
-            center_square = (center_delta + shift[:, None]).square() + variance[:, None]
-        else:
-            center_square = center_delta.square()
-        return F.pad(torch.cat((center_square, neighbor_delta.square()), 2), (1, 0), value=1.)
+        return F.pad(torch.cat((center_delta.square(), neighbor_delta.square()), 2), (1, 0), value=1.)
 
 
 class ScanHierarchy(nn.Module):
@@ -1469,11 +1420,6 @@ def restore_unified(model, state):
             verifier.constrain_response(RESPONSE_MODES[int(mode_id)])
     if "rank_attention.weights" in state:
         model.learn_pooling()
-    if prefix + "compatibility.moments.shift.weight" in state:
-        profile = model.shortlist.verifier.compatibility
-        profile.moments = RepeatMoments(profile.scale.numel()).to(profile.scale)
-        if prefix + "compatibility.centered_repeat" in state:
-            profile.register_buffer("centered_repeat", torch.tensor(True))
     defaults = model.state_dict()
     if prefix + "match.2.weight" in state:
         for key in ("weight", "bias"):
@@ -2282,42 +2228,7 @@ def reference_boundary(parent, evidence, rows):
 FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "normal-field")
 
 
-@torch.no_grad()
-def fit_repeat_geometry(profile, seed):
-    """Fit from verified optimizer scans. Each target is the geometry of the registered peer."""
-    from tail import frames, patch_witness
-
-    (_, sources, _), records = frames()
-    optimizer = dict(normal_fit_groups(p.normal_populations()[0])[2])
-    xs, ys, weights = [], [], []
-    scan_counts = {}
-    for frame in sources:
-        if not all(i in optimizer for i in (frame, frame-1, frame-2)):
-            raise ValueError("Repeat moment fitting requires three optimizer scans")
-        raw, peer, closure = [p.read_normal_record(records[i]) for i in (frame, frame-1, frame-2)]
-        eligible = np.flatnonzero(raw["normal"])
-        rng = np.random.default_rng([seed, frame, 4191])
-        rows = np.sort(rng.choice(eligible, min(1024, len(eligible)), replace=False))
-        targets = patch_witness(raw, peer, closure, rows)
-        valid = targets["peer_valid"]
-        xs.append(measured_support(raw["xyzi"][:, :3])[rows[valid]])
-        ys.append(targets["peer_measured"][valid])
-        weights.append(np.full(valid.sum(), len(eligible) / len(rows)))
-        scan_counts[frame] = dict(draws=len(rows), pairs=int(valid.sum()))
-    mean, variance, _ = estimate_repeat_moments(np.concatenate(xs), np.concatenate(ys),
-                                                np.concatenate(weights), profile.scale.cpu().numpy())
-    width = profile.scale.numel()
-    profile.moments = RepeatMoments(width).to(profile.scale)
-    profile.register_buffer("centered_repeat", torch.tensor(True, device=profile.scale.device))
-    def tensor(value):
-        return torch.as_tensor(value, device=profile.scale.device, dtype=profile.scale.dtype)
-    profile.moments.shift.weight.copy_(tensor(mean[1:].T - np.eye(width)))
-    profile.moments.shift.bias.copy_(tensor(mean[0]))
-    profile.moments.variance_root.copy_(tensor(np.sqrt(variance)))
-    return dict(frames=scan_counts, mean=mean.tolist(), variance=variance.tolist())
-
-
-def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, repeat_moments=False):
+def fit_joint(destination, checkpoint, steps, seed, objective, seconds):
     """Fit the deployed graph on measured normal surfaces with optional migration supervision."""
     if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Use a fresh output, nonnegative steps and positive finite seconds")
@@ -2354,9 +2265,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, repea
                    starting_checkpoint=p.digest(checkpoint) if checkpoint else None,
                    field_teacher=str(teacher_path) if teacher_path else None,
                    field_teacher_digest=p.digest(teacher) if teacher else None)
-    parent = load_model(teacher) if teacher is not None and steps else None
-    device = "cpu" if repeat_moments and not steps else "cuda"
-    model = load_model(checkpoint, device=device) if checkpoint is not None else initialize_normal_field(seed)
+    parent = load_model(teacher) if teacher is not None else None
+    model = load_model(checkpoint) if checkpoint is not None else initialize_normal_field(seed)
     if model.shortlist.verifier.response_mode != INTRINSIC:
         raise ValueError("Joint training requires the intrinsic response operator")
     if not hasattr(model, "evidence_location"):
@@ -2370,13 +2280,6 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, repea
     destination.mkdir(parents=True)
     saved_steps = saved.get("steps",0)
     save_unified(model,destination/"initial.pt",seed,saved_steps,field_draws=completed,**details)
-    if repeat_moments:
-        started = time.perf_counter()
-        report = fit_repeat_geometry(model.shortlist.verifier.compatibility, seed)
-        report["seconds"] = time.perf_counter() - started
-        p.write_json(destination/"repeat-moments.json", report)
-        if not steps:
-            save_unified(model,destination/"model.pt",seed,saved_steps,field_draws=completed,**details)
     if not steps:
         return
     optimizer = torch.optim.SGD(model.parameters(), lr=1.e-4)
@@ -2418,7 +2321,7 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, repea
                 labels = torch.as_tensor(labels[rows],device=obs.features.device)
         e = {}
         score = model.predict(obs,evidence=e)["score"]
-        if target is not None and not continuing and not repeat_moments and not history and not torch.allclose(score,target,rtol=0,atol=2.e-5 if pooled else 0):
+        if target is not None and not continuing and not history and not torch.allclose(score,target,rtol=0,atol=2.e-5 if pooled else 0):
             raise ValueError("Migrated scale changes first normal crop")
         loss = F.smooth_l1_loss(score[rows],target[rows]) if target is not None else score.new_zeros(())
         if metric:
@@ -3670,8 +3573,6 @@ if __name__ == "__main__":
     train.add_argument("--seed", type=int, default=SEED)
     train.add_argument("--objective", choices=("metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
-    train.add_argument("--fit-repeat-moments", action="store_true",
-                       help="Fit expected center-to-template physical discrepancies from registered optimizer returns")
     train.add_argument("--export-pairs", action="store_true", help="Export aligned verifier inputs for fitted controls")
     train.add_argument("--cohort", type=Path, default=p.ROOT/"assets/runs/normal-tail/cohort.npz",
                        help="Full-scan normal relation observations for the relation objective")
@@ -3735,11 +3636,9 @@ if __name__ == "__main__":
             del saved
         if args.steps is None:
             args.steps = 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
-        if args.fit_repeat_moments and objective not in FIELD_OBJECTIVES:
-            parser.error("--fit-repeat-moments requires a field objective")
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
-            fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,repeat_moments=args.fit_repeat_moments)
+            fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds)
         elif objective == "relation":
             checkpoint = args.checkpoint or p.ROOT/"assets/runs/compatibility-anchored/model.pt"
             fit_relation(args.destination, checkpoint, args.cohort, args.steps, args.seed, args.sampling,

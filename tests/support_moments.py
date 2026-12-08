@@ -7,7 +7,21 @@ from scipy.spatial.distance import cdist
 import torch
 
 from conditional_shortlist import panel, p
-from train import estimate_repeat_moments
+from scipy.optimize import nnls
+
+
+def estimate_repeat_moments(source, peer, weights, scale):
+    """Sampling-weighted affine conditional mean and nonnegative diagonal second central moment."""
+    from scipy.optimize import nnls
+
+    x, y = source.astype(float) / scale, peer.astype(float) / scale
+    design = np.column_stack((np.ones(len(x)), x))
+    w = np.sqrt(weights / weights.mean())[:, None]
+    matrix = design * w
+    mean = np.linalg.lstsq(matrix, y * w, rcond=None)[0]
+    squared = np.square(y - design @ mean)
+    variance = np.column_stack([nnls(matrix, target)[0] for target in (squared * w).T])
+    return mean, variance, np.average(squared, axis=0, weights=weights)
 
 
 def assess(data, bank, scale, mean, variance, constant):

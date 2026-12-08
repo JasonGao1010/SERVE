@@ -55,19 +55,7 @@ def compare(checkpoints, output):
             inputs = evidence["compatibility"]
             current_profile = model.shortlist.verifier.compatibility
             design = current_profile.design(inputs["measured"][rows], inputs["neighborhood"][rows], ids)
-            predicted_square = design[:, :, 1:1+profile.scale.numel()]
-            if hasattr(current_profile, "centered_repeat"):
-                predicted_square = predicted_square + current_profile.center_change(inputs["measured"][rows], ids)
-            forecast_error = .5 * predicted_square.mean(2) - actual_cost
-            verifier = model.shortlist.verifier
-            distance = (inputs["distance"][rows] - verifier.mean[-4:]) / verifier.scale[-4:]
-            cosine = torch.nn.functional.cosine_similarity(inputs["query"][rows,None], inputs["keys"][rows], dim=2)
-            condition = torch.stack((torch.ones_like(distance), distance, cosine), dim=2)
-            weights = torch.cat((verifier.output.constant[1:], verifier.output.measured)).reshape(3, 17)
-            coefficients = condition @ weights[:, 1:1+profile.scale.numel()]
-            peer_square = ((measured[:,None] - profile.profiles[ids]) / profile.scale).square()
-            projected_error = (coefficients * (predicted_square-peer_square)).sum(2)
-            projected_error = projected_error - projected_error.mean(1,keepdim=True)
+            forecast_error = .5 * design[:, :, 1:1+profile.scale.numel()].mean(2) - actual_cost
             level_error = forecast_error.mean(1)
             eligible = raw["normal"]
             eligible_ids = evidence["reference_ids"][eligible]
@@ -75,18 +63,9 @@ def compare(checkpoints, output):
             if not entries:
                 fixed = retrieved.clamp_max(-np.log(1.e-6))
                 initial_ids, initial_score, initial_response = eligible_ids, score[eligible], eligible_response
-                initial_attention = inputs["attention"][eligible]
             error = score[rows] - fixed
             bins = torch.bincount(evidence["reference_ids"][raw["normal"]].flatten(), minlength=512)
-            common_shift = (eligible_response.double()-initial_response.double()).mean(1).abs()
-            # The centered response itself is rounded in float32. Scale the
-            # comparison by the response magnitude for returns near a tie.
-            magnitude = torch.maximum(initial_response.abs().amax(1), eligible_response.abs().amax(1)).clamp_min(1.)
-            entries.append(dict(projected_contrast_mse=float(projected_error.square().mean()),
-                                changed_routing=int((inputs["attention"][eligible]!=initial_attention).any(1).sum()),
-                                max_common_shift=float(common_shift.max()),
-                                max_scaled_common_shift=float((common_shift/magnitude).max()),
-                                physical_level_mse=float(level_error.square().mean()),
+            entries.append(dict(physical_level_mse=float(level_error.square().mean()),
                                 physical_contrast_mse=float((forecast_error-level_error[:,None]).square().mean()),
                                 changed_ordered=int((eligible_ids!=initial_ids).any(1).sum()),
                                 changed_scores=int((score[eligible]!=initial_score).sum()),
