@@ -1026,7 +1026,12 @@ class NativeR3(nn.Module):
             if hasattr(self,"outcome"):
                 query = self.joint_memory.coordinates(features,residual)
                 ids,observed = self.outcome.select(query,self.joint_memory,self.shortlist.verifier)
-                joint = observed[:,0]
+                if hasattr(self.outcome,"unconditional_support"):
+                    bank = self.joint_memory.bank.cpu()
+                    nearest = reference_indices(query,bank,1,self.joint_memory.search_threads)[:,0]
+                    joint = (query-bank[nearest]).norm(dim=1).to(device)
+                else:
+                    joint = observed[:,0]
                 if with_distances:
                     distances.append(observed)
             else:
@@ -1448,6 +1453,8 @@ def restore_unified(model, state):
     state = dict(state)
     if "outcome.center" in state:
         model.outcome = OutcomeHead(state["outcome.center"],state["outcome.scale"],8,model.classes)
+        if "outcome.unconditional_support" in state:
+            model.outcome.register_buffer("unconditional_support",state["outcome.unconditional_support"].clone())
     if "bank_coordinates" in state:
         model.register_buffer("bank_coordinates", state["bank_coordinates"].clone())
     if "evidence_location" in state:
@@ -2360,15 +2367,24 @@ def fit_outcomes(x,physical,labels,weights,classes,seed,*,head=None,resume=None,
         seconds=time.perf_counter()-started, max_gradient=gradients,updates=updates)
 
 
-def fit_registered(destination,checkpoint,steps,seconds,seed):
+def fit_registered(destination,checkpoint,steps,seconds,seed,*,unconditional_support=False):
     """Train the repeat-outcome selector against raw-verified optimizer observations."""
-    if destination.exists() or steps<1 or not math.isfinite(seconds) or seconds<=0:
-        raise ValueError("Use a fresh output and a positive training budget")
+    if destination.exists() or steps<0 or not math.isfinite(seconds) or seconds<=0:
+        raise ValueError("Use a fresh output and a valid training budget")
     saved = torch.load(checkpoint,map_location="cpu",weights_only=True)
     model = load_model(checkpoint)
     continuing = hasattr(model,"outcome")
     if continuing and saved["seed"]!=seed:
         raise ValueError("Resume a registered fit with its original draw seed")
+    if not steps:
+        if not continuing or not unconditional_support or hasattr(model.outcome,"unconditional_support"):
+            raise ValueError("A zero-update intervention requires a fitted conditional selector")
+        model.outcome.register_buffer("unconditional_support",torch.tensor(True))
+        destination.mkdir(parents=True)
+        save_unified(model,destination/"model.pt",seed,saved["steps"],objective="registered",
+                     starting_checkpoint=p.digest(checkpoint),normal_initialization=saved["normal_initialization"],
+                     registered_updates=saved["registered_updates"],registered_state=saved["registered_state"])
+        return
     started = time.perf_counter()
     fit_records = p.normal_populations()[0]
     records = dict(fit_records)
@@ -2386,6 +2402,8 @@ def fit_registered(destination,checkpoint,steps,seconds,seed):
     head,history,state,report = fit_outcomes(x,data["peer_measured"]/scale,data["peer_label"],weights,
         model.classes,seed,head=model.outcome.cpu() if continuing else None,resume=saved.get("registered_state"),
         steps=steps,seconds=seconds)
+    if unconditional_support and not hasattr(head,"unconditional_support"):
+        head.register_buffer("unconditional_support",torch.tensor(True))
     model.outcome = head.to(model.neighbor_weight.device)
     destination.mkdir(parents=True)
     save_unified(model,destination/"model.pt",seed,saved["steps"]+len(history),objective="registered",
@@ -3776,6 +3794,8 @@ if __name__ == "__main__":
     train.add_argument("--seed", type=int, default=SEED)
     train.add_argument("--objective", choices=("registered", "metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
+    train.add_argument("--unconditional-joint-support",action="store_true",
+                       help="Use the whole normal bank for absolute support with registered explanation selection")
     train.add_argument("--field-optimizer", choices=("sgd", "adam"),
                        help="Optimizer for independent joint fitting; resume the stored optimizer by default")
     train.add_argument("--appearance-kernel", action="store_true",
@@ -3845,6 +3865,8 @@ if __name__ == "__main__":
             if args.checkpoint is not None or objective not in (None,"normal-field"):
                 parser.error("--appearance-kernel requires fresh normal-field enrollment")
             objective = "normal-field"
+        if args.unconditional_joint_support and objective!="registered":
+            parser.error("--unconditional-joint-support requires a registered selector")
         if args.field_optimizer is not None and objective != "normal-field":
             parser.error("--field-optimizer requires --objective normal-field")
         if args.steps is None:
@@ -3854,7 +3876,8 @@ if __name__ == "__main__":
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
                       field_optimizer=args.field_optimizer)
         elif objective == "registered":
-            fit_registered(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seconds,args.seed)
+            fit_registered(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seconds,args.seed,
+                           unconditional_support=args.unconditional_joint_support)
         elif objective == "relation":
             checkpoint = args.checkpoint or p.ROOT/"assets/runs/compatibility-anchored/model.pt"
             fit_relation(args.destination, checkpoint, args.cohort, args.steps, args.seed, args.sampling,
