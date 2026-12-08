@@ -48,3 +48,20 @@ class FieldTests(unittest.TestCase):
         torch.testing.assert_close(actual,expected)
         actual[:,0].sum().backward()
         self.assertGreater(model.input.weight.grad[:model.hidden_width,1:].abs().sum().item(),0)
+
+    def test_repeat_variance_moves_only_the_common_physical_distance(self):
+        profile = train.PhysicalProfile()
+        source = torch.tensor([[.3,.1,.6,1.,.25,.75,2.,3.]])
+        ids = torch.tensor([[0,1,2,3]])
+        with torch.no_grad():
+            profile.profiles[:4].copy_(torch.arange(32).reshape(4,8)/13)
+            base = profile.design(source,source,ids)
+            profile.moments = train.RepeatMoments(8)
+            self.assertTrue(torch.equal(base,profile.design(source,source,ids)))
+            profile.moments.variance_root[0].fill_(.5)
+            actual = profile.design(source,source,ids)
+            torch.testing.assert_close(actual[:,:,1:9],base[:,:,1:9]+.25)
+            self.assertTrue(torch.equal(actual[:,:,9:],base[:,:,9:]))
+            # A held repeat is still measured directly when building a training target.
+            expected = (-.5 * base[:,:,1:9].mean(2)).exp()
+            torch.testing.assert_close(profile.agreement(source,ids),expected)
