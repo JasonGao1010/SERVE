@@ -2355,7 +2355,7 @@ def reference_boundary(parent, evidence, rows):
 FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "normal-field")
 
 
-def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, fit_distribution=False):
+def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, fit_distribution=False, field_optimizer=None):
     """Fit the deployed graph on measured normal surfaces with optional migration supervision."""
     if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Use a fresh output, nonnegative steps and positive finite seconds")
@@ -2409,6 +2409,13 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
         if any(parameter.count_nonzero() for parameter in model.expansion["joint_residual"].parameters()):
             raise ValueError("Distance-coordinate migration requires a zero raw residual")
         model.register_buffer("bank_coordinates", torch.tensor(True))
+    field_optimizer = field_optimizer or saved.get("field_optimizer", "sgd")
+    if field_optimizer not in ("sgd", "adam") or (field_optimizer == "adam" and not independent):
+        raise ValueError("Adaptive field fitting requires the independent normal objective")
+    if field_optimizer == "adam":
+        details["field_optimizer"] = "adam"
+        if saved.get("field_optimizer") == "adam" and "optimizer_state" in saved:
+            details["optimizer_state"] = saved["optimizer_state"]
     destination.mkdir(parents=True)
     if appearance_report is not None:
         p.write_json(destination/"appearance-fit.json", appearance_report)
@@ -2423,7 +2430,12 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
             save_unified(model,destination/"model.pt",seed,saved_steps,field_draws=completed,**details)
     if not steps:
         return
-    optimizer = torch.optim.SGD(model.parameters(), lr=1.e-4)
+    if field_optimizer == "adam":
+        optimizer = torch.optim.Adam(model.parameters(), lr=1.e-4)
+        if "optimizer_state" in details:
+            optimizer.load_state_dict(details.pop("optimizer_state"))
+    else:
+        optimizer = torch.optim.SGD(model.parameters(), lr=1.e-4)
     fit = dict(normal_fit_groups(p.normal_populations()[0])[2])
     starts = [i for i in fit if i < 207 and i+1 in fit and i+2 in fit]
     host = p.FrozenHost()
@@ -2499,6 +2511,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
                 max_gradient[name] = max(max_gradient[name],float(parameter.grad.norm()))
         optimizer.step()
         history.append([frame,len(rows),len(left),float(loss.detach())])
+    if field_optimizer == "adam":
+        details["optimizer_state"] = optimizer.state_dict()
     save_unified(model,destination/"model.pt",seed,saved_steps+len(history),field_draws=completed+len(history),**details)
     p.write_json(destination/"fit.json",dict(history=history,max_gradient=max_gradient,seconds=time.perf_counter()-started,
                  peak_cuda_bytes=torch.cuda.max_memory_allocated(), updates={k:float((v.detach()-initial[k]).norm())
@@ -3716,6 +3730,8 @@ if __name__ == "__main__":
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--fit-appearance-support", action="store_true",
                        help="Fit a normal template distribution in the deployed appearance coordinate")
+    train.add_argument("--field-optimizer", choices=("sgd", "adam"),
+                       help="Optimizer for independent joint fitting; resume the stored optimizer by default")
     train.add_argument("--appearance-kernel", action="store_true",
                        help="Learn the appearance coordinate from normal cross-frame pairs before enrollment")
     train.add_argument("--export-pairs", action="store_true", help="Export aligned verifier inputs for fitted controls")
@@ -3785,12 +3801,14 @@ if __name__ == "__main__":
             if args.checkpoint is not None or objective not in (None,"normal-field"):
                 parser.error("--appearance-kernel requires fresh normal-field enrollment")
             objective = "normal-field"
+        if args.field_optimizer is not None and objective != "normal-field":
+            parser.error("--field-optimizer requires --objective normal-field")
         if args.steps is None:
             args.steps = 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
-                      fit_distribution=args.fit_appearance_support)
+                      fit_distribution=args.fit_appearance_support,field_optimizer=args.field_optimizer)
         elif objective == "relation":
             checkpoint = args.checkpoint or p.ROOT/"assets/runs/compatibility-anchored/model.pt"
             fit_relation(args.destination, checkpoint, args.cohort, args.steps, args.seed, args.sampling,
