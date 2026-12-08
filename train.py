@@ -2323,6 +2323,15 @@ def registered_queries(model, host, data, records):
     return queries, selected
 
 
+def outcome_losses(prediction,physical,labels):
+    mu,logvar,available,logits = prediction
+    error = (physical-mu).square().mean(1)
+    nll = .5*(error*(-logvar).exp()+logvar)
+    indicator = F.binary_cross_entropy_with_logits(available,(labels>=0).float())
+    categorical = F.cross_entropy(logits,labels,ignore_index=-1,reduction="sum")/len(labels)
+    return nll.mean(),indicator,categorical
+
+
 def fit_outcomes(x,physical,labels,weights,classes,seed,*,head=None,resume=None,steps=512,seconds=float("inf")):
     torch.manual_seed(seed)
     d = physical.shape[1]
@@ -2354,20 +2363,14 @@ def fit_outcomes(x,physical,labels,weights,classes,seed,*,head=None,resume=None,
         if history and time.perf_counter()-started>=seconds:
             break
         rows = rng.choice(len(x),256,replace=True,p=weights)
-        mu,logvar,available,logits = head(x[rows])
-        y = labels[rows]
-        valid = y>=0
-        error = (physical[rows]-mu).square().mean(1)
-        nll = .5*(error*(-logvar).exp()+logvar)
-        indicator = F.binary_cross_entropy_with_logits(available,valid.float())
-        categorical = F.cross_entropy(logits,y,ignore_index=-1,reduction="sum")/len(y)
-        loss = nll.mean()+indicator+categorical
+        terms = outcome_losses(head(x[rows]),physical[rows],labels[rows])
+        loss = sum(terms)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         for k,v in head.named_parameters():
             gradients[k] = max(gradients[k],float(v.grad.norm()))
         opt.step()
-        history.append([float(v.detach()) for v in (nll.mean(),indicator,categorical)])
+        history.append([float(v.detach()) for v in terms])
     updates = {k:float((v.detach()-initial[k]).norm()) for k,v in head.named_parameters()}
     return head,history,dict(optimizer=opt.state_dict(),rng=rng.bit_generator.state),dict(
         seconds=time.perf_counter()-started, max_gradient=gradients,updates=updates)
@@ -2431,7 +2434,7 @@ def reference_boundary(parent, evidence, rows):
     return ids, gap, ((selected[:, 4:] - selected[:, :4]) / gap).sigmoid()
 
 
-FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "normal-field")
+FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "normal-field", "registered-joint")
 
 
 def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, field_optimizer=None):
@@ -2440,7 +2443,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
         raise ValueError("Use a fresh output, nonnegative steps and positive finite seconds")
     independent = objective == "normal-field"
     pooled = objective != "joint"
-    explain = objective in ("explain", "metric")
+    registered = objective == "registered-joint"
+    explain = objective in ("explain", "metric","registered-joint")
     metric = objective == "metric"
     saved = torch.load(checkpoint,map_location="cpu",weights_only=True) if checkpoint else {}
     if independent and saved and not saved.get("normal_initialization"):
@@ -2449,7 +2453,7 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
     if continuing and saved["seed"] != seed:
         raise ValueError("A continuation requires its original normal draw seed")
     completed = 0
-    teacher = None if independent else checkpoint
+    teacher = None if independent else DEFAULT_CHECKPOINT if registered else checkpoint
     if continuing:
         if "field_draws" in saved:
             completed = saved["field_draws"]
@@ -2478,6 +2482,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
     if appearance_kernel or saved.get("appearance_initialization") == "kernel":
         details["appearance_initialization"] = "kernel"
     model = load_model(checkpoint) if checkpoint is not None else initialize_normal_field(seed, appearance_report=appearance_report)
+    if registered and (not hasattr(model,"outcome") or not hasattr(model.outcome,"unconditional_support")):
+        raise ValueError("Registered joint refinement requires the all-bank absolute support selector")
     if model.shortlist.verifier.response_mode != INTRINSIC:
         raise ValueError("Joint training requires the intrinsic response operator")
     if not hasattr(model, "evidence_location"):
@@ -2488,9 +2494,9 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
         if any(parameter.count_nonzero() for parameter in model.expansion["joint_residual"].parameters()):
             raise ValueError("Distance-coordinate migration requires a zero raw residual")
         model.register_buffer("bank_coordinates", torch.tensor(True))
-    field_optimizer = field_optimizer or saved.get("field_optimizer", "sgd")
-    if field_optimizer not in ("sgd", "adam") or (field_optimizer == "adam" and not independent):
-        raise ValueError("Adaptive field fitting requires the independent normal objective")
+    field_optimizer = field_optimizer or saved.get("field_optimizer", "adam" if registered else "sgd")
+    if field_optimizer not in ("sgd", "adam") or (field_optimizer == "adam" and not (independent or registered)):
+        raise ValueError("Adaptive field fitting requires independent or registered joint training")
     if field_optimizer == "adam":
         details["field_optimizer"] = "adam"
         if saved.get("field_optimizer") == "adam" and "optimizer_state" in saved:
@@ -2538,7 +2544,16 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
             if metric:
                 teacher_ids,gap,probability = reference_boundary(parent,fixed,rows)
             peer = parent.predict(crops[1][0])["score"][right] if parent is not None and len(right) and not explain else None
-            if len(right) and pooled:
+            if len(right) and registered:
+                raw_peer,observed_peer = records[1]
+                slots = crops[1][0].ids[right]
+                peer_rows = np.searchsorted(observed_peer.ids,slots)
+                if not np.array_equal(observed_peer.ids[peer_rows],slots) or not np.array_equal(raw_peer["slots"][peer_rows],slots):
+                    raise ValueError("Registered joint target lost its original slot identity")
+                physical_peer = torch.as_tensor(measured_support(observed_peer.xyz)[peer_rows],device=obs.features.device)
+                allowed = raw_peer["allowed"][peer_rows]
+                peer_label = torch.as_tensor(np.where(allowed.any(1),allowed.argmax(1),-1),device=obs.features.device)
+            elif len(right) and pooled:
                 physical_peer = torch.as_tensor(measured_support(crops[1][0].xyz)[right],device=obs.features.device)
             if not explain:
                 patch = physical_patches(obs,rows)
@@ -2546,7 +2561,7 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
                 labels = torch.as_tensor(labels[rows],device=obs.features.device)
         e = {}
         score = model.predict(obs,evidence=e)["score"]
-        if target is not None and not continuing and not history and not torch.allclose(score,target,rtol=0,atol=2.e-5 if pooled else 0):
+        if target is not None and not registered and not continuing and not history and not torch.allclose(score,target,rtol=0,atol=2.e-5 if pooled else 0):
             raise ValueError("Migrated scale changes first normal crop")
         loss = F.smooth_l1_loss(score[rows],target[rows]) if target is not None else score.new_zeros(())
         if metric:
@@ -2558,6 +2573,9 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
             profile = model.shortlist.verifier.compatibility
             ids = e["reference_ids"][left]
             agreement = profile.agreement(physical_peer,ids).detach()
+            if registered:
+                query = reference_query(model,e,left).to(device=physical_peer.device,dtype=torch.float32)
+                loss = loss + sum(outcome_losses(model.outcome(query),physical_peer/profile.scale,peer_label))
             v = model.shortlist.verifier
             prediction = v.relation.logits(e["compatibility"]["surprise"][left])
             loss = loss + F.binary_cross_entropy_with_logits(prediction,agreement)
@@ -3798,7 +3816,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("registered", "metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("registered", "registered-joint", "metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--unconditional-joint-support",action="store_true",
                        help="Use the whole normal bank for absolute support with registered explanation selection")
@@ -3873,8 +3891,8 @@ if __name__ == "__main__":
             objective = "normal-field"
         if args.unconditional_joint_support and objective!="registered":
             parser.error("--unconditional-joint-support requires a registered selector")
-        if args.field_optimizer is not None and objective != "normal-field":
-            parser.error("--field-optimizer requires --objective normal-field")
+        if args.field_optimizer is not None and objective not in ("normal-field","registered-joint"):
+            parser.error("--field-optimizer requires independent or registered joint fitting")
         if args.steps is None:
             args.steps = 512 if objective=="registered" else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
         if objective in FIELD_OBJECTIVES:
