@@ -304,6 +304,38 @@ class OrderedNeighborhood(nn.Module):
         return base.flatten()
 
 
+class RankAttention(nn.Module):
+    """Mix ordered observations conditional on the number of valid returns, preserving constants."""
+    def __init__(self):
+        super().__init__()
+        self.weights = nn.Parameter(torch.zeros(2, 9, 9, dtype=torch.float64))
+
+    @torch.no_grad()
+    def inherit(self, model):
+        for stage, pool in enumerate(model.neighborhood):
+            logits, mix = model.extension_readout.order(stage)
+            for count in range(1, 10):
+                base = torch.zeros(count, dtype=logits.dtype, device=logits.device)
+                if stage:
+                    base[-1] = 1
+                else:
+                    base[(count-1)//2] += .5
+                    base[count//2] += .5
+                base += pool.mean_shift * (1/count - base)
+                self.weights[stage,count-1,:count].copy_(base + mix * (logits[:count].softmax(0)-base))
+
+    def forward(self, stage, value, neighbors, valid):
+        near = torch.as_tensor(neighbors, device=value.device)
+        mask = torch.as_tensor(valid, device=value.device)
+        x = torch.cat((value[:,None],value[near].masked_fill(~mask,torch.inf)),1).sort(1).values
+        count = mask.sum(1) + 1
+        valid_rank = torch.arange(x.shape[1],device=value.device)[None] < count[:,None]
+        w = self.weights[stage,count-1,:x.shape[1]].masked_fill(~valid_rank,0)
+        # Affine projection preserves an input shift at every learned setting.
+        w = w + valid_rank * ((1-w.sum(1))/count)[:,None]
+        return (w*x.masked_fill(~valid_rank,0)).sum(1)
+
+
 class NormalMemory(nn.Module):
     def __init__(self, dimensions, retrieval):
         super().__init__()
@@ -679,6 +711,30 @@ class MarginalReadout(nn.Module):
         return self.hidden(z[:, None, :] * self.mask)
 
 
+class EvidenceInteraction(nn.Module):
+    """One learnable map of absolute joint distance, context discrepancy and template response."""
+    def __init__(self, source):
+        super().__init__()
+        dims = slice(2,5)
+        self.location = nn.Parameter(source.center[dims].clone())
+        self.width = nn.Parameter(source.scale[dims].clone())
+        first, _, self.shared, _ = source.hidden
+        h = first.out_features
+        self.input = nn.Linear(3,3*h).to(first.weight)
+        self.output = nn.Linear(3*h,3).to(first.weight)
+        with torch.no_grad():
+            self.input.weight.copy_(torch.block_diag(*(first.weight[:,j:j+1] for j in range(2,5))))
+            self.input.bias.copy_(first.bias.repeat(3))
+            self.output.weight.copy_(torch.block_diag(*(source.output.weight[j:j+1] for j in range(3))))
+            self.output.bias.copy_(source.output.bias[:3])
+        self.hidden_width = h
+
+    def forward(self,x):
+        z = (x-self.location)/self.width.clamp_min(1.e-8)
+        hidden = F.silu(self.input(z)).reshape(-1,3,self.hidden_width)
+        return x + self.output(F.silu(self.shared(hidden)).flatten(1))
+
+
 class JointVerifier(nn.Module):
     def __init__(self, context):
         super().__init__()
@@ -691,11 +747,14 @@ class JointVerifier(nn.Module):
         return self.integrate(self.verifier(x, ids), evidence)
 
     def integrate(self, surprise, evidence, readout=None, *, term_blocks=None):
-        c = (surprise - self.offset) / self.width
+        c = (surprise - self.offset) / self.width.clamp_min(1.e-8)
         # R1's fourth (shape) branch is absent, including its learned shift.
-        z = torch.cat((evidence, c[:, None], torch.zeros_like(c[:, None])), 1)
-        shifts = self.readout.output(self.readout.features(z)).diagonal(dim1=1, dim2=2)
-        values = z[:, 2:5] + shifts[:, :3]
+        if isinstance(self.readout, EvidenceInteraction):
+            values = self.readout(torch.cat((evidence[:,2:4],c[:,None]),1))
+        else:
+            z = torch.cat((evidence, c[:, None], torch.zeros_like(c[:, None])), 1)
+            shifts = self.readout.output(self.readout.features(z)).diagonal(dim1=1, dim2=2)
+            values = z[:, 2:5] + shifts[:, :3]
         terms = values.clamp(0, 1) if readout is None else readout.calibrate(values, slice(0, 3))
         if term_blocks is not None:
             term_blocks.append(terms)
@@ -971,12 +1030,22 @@ class NativeR3(nn.Module):
         distance = np.linalg.norm(xyz.astype(np.float64), axis=1)
         near, dist = other_neighbors(xyz, 32)
         near, dist = near[:, :8], dist[:, :8]
-        scale = np.interp(distance, self.range_centers.cpu().numpy(), self.range_scales.cpu().numpy())
         readout = getattr(self, "extension_readout", None)
-        order = (None, None) if readout is None else (readout.order(0), readout.order(1))
-        smooth = self.neighborhood[0](raw / torch.as_tensor(scale, device=device), near, dist <= 1.0,
-                                      order_weights=order[0])
-        composed = self.neighborhood[1](smooth, near, dist <= 0.25, maximum=True, order_weights=order[1])
+        if hasattr(self, "rank_attention"):
+            knots = self.range_centers
+            r = torch.as_tensor(distance, device=knots.device).clamp(knots[0],knots[-1])
+            hi = torch.searchsorted(knots,r).clamp(1,len(knots)-1)
+            lo = hi-1
+            slope = (self.range_scales[hi]-self.range_scales[lo])/(knots[hi]-knots[lo])
+            scale = (self.range_scales[lo]+slope*(r-knots[lo])).clamp_min(1.e-8)
+            smooth = self.rank_attention(0, raw/scale, near, dist <= 1.)
+            composed = self.rank_attention(1, smooth, near, dist <= .25)
+        else:
+            scale = np.interp(distance, self.range_centers.cpu().numpy(), self.range_scales.cpu().numpy())
+            order = (None, None) if readout is None else (readout.order(0), readout.order(1))
+            smooth = self.neighborhood[0](raw / torch.as_tensor(scale, device=device), near, dist <= 1.0,
+                                          order_weights=order[0])
+            composed = self.neighborhood[1](smooth, near, dist <= 0.25, maximum=True, order_weights=order[1])
         low, mid, high = torch.quantile(composed, composed.new_tensor([0.25, 0.5, 0.75]))
         if high - low <= 1e-12:
             raise ValueError("Degenerate scan scale")
@@ -1195,6 +1264,21 @@ class FunctionPreservingATG(NativeR3):
             nn.utils.parametrize.register_parametrization(memory, name, RelativeMetric(size))
             memory.parametrizations[name].original.requires_grad_(False)
 
+    def learn_pooling(self):
+        if hasattr(self, "rank_attention"):
+            return
+        self.rank_attention = RankAttention().to(self.range_scales.device)
+        self.rank_attention.inherit(self)
+        self.shortlist.readout = EvidenceInteraction(self.shortlist.readout)
+        del self.neighborhood, self.extension_readout.order_logits, self.extension_readout.order_mix
+        scales = self.range_scales
+        del self.range_scales
+        self.range_scales = nn.Parameter(scales)
+        output = self.shortlist.verifier.output
+        output.level_physical = nn.Parameter(output.level_physical)
+        self.shortlist.offset = nn.Parameter(self.shortlist.offset)
+        self.shortlist.width = nn.Parameter(self.shortlist.width)
+
     def learn_evidence_scale(self):
         q = torch.cat((self.score_quantiles, self.neighbor_quantiles[None]))
         self.evidence_location = nn.Parameter(torch.cat((q[:2, 1], q[2:, 3])))
@@ -1310,6 +1394,8 @@ def restore_unified(model, state):
                     verifier.output.register_buffer(key, torch.empty_like(value))
         else:
             verifier.constrain_response(RESPONSE_MODES[int(mode_id)])
+    if "rank_attention.weights" in state:
+        model.learn_pooling()
     defaults = model.state_dict()
     if prefix + "match.2.weight" in state:
         for key in ("weight", "bias"):
@@ -1549,7 +1635,7 @@ def save_unified(model, path, seed, steps, **details):
     try:
         torch.save(dict(kind="function-preserving-atg", native_width=model.native_width, classes=model.classes,
                         width=model.width, model=model.state_dict(), seed=seed, steps=steps,
-                        source_sha256=APPEARANCE_SOURCE_SHA, region_pooling="connected", **details), temp)
+                        source_sha256=None if details.get("normal_initialization") else APPEARANCE_SOURCE_SHA, region_pooling="connected", **details), temp)
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
@@ -1964,20 +2050,77 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
     )
 
 
-def fit_joint(destination, checkpoint, steps, seed):
+@torch.no_grad()
+def initialize_normal_field(seed):
+    """Enroll real, aligned marginal and joint references and estimate scales on disjoint frames."""
+    p.seed_all(seed)
+    host = p.FrozenHost()
+    enrollment, scale_frames, _ = normal_fit_groups(p.normal_populations()[0])
+    observations = []
+    model = None
+    for role, frames in enumerate((enrollment,scale_frames)):
+        for index in np.linspace(0,len(frames)-1,8,dtype=int):
+            f,record = frames[index]
+            raw = p.read_normal_record(record)
+            obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
+            if model is None:
+                model = FunctionPreservingATG(obs.features.shape[1],obs.logits.shape[1]).cuda().eval()
+                model.view_affine.copy_(model.view_affine.new_tensor([1.,0.]))
+                model.range_centers.copy_(model.range_centers.new_tensor([0.,15.,30.,50.]))
+                model.range_scales.fill_(1.)
+                model.neighbor_weight.zero_()
+                model.neighbor_bias.zero_()
+            # Select full-scan raw neighborhoods before encoding the enrollment returns.
+            rows = p.normal_queries(f,raw)[::64]
+            x,patch,points = native_measurements(obs,rows)
+            a,b,g,_,var = native_components(model,x,patch)
+            joint = model.joint_features(a,g)
+            measured = torch.as_tensor(measured_support(obs.xyz)[rows],device=a.device)
+            label = raw["allowed"][rows]
+            if role == 0:
+                observations.append((a,g,joint,measured,torch.as_tensor(label,device=a.device)))
+            else:
+                enc = dict(appearance=a,alternate_appearance=b,geometry=g,view_variance=var)
+                radius,geom,distance,_ = model.retrieve(enc)
+                diagnostics.append(torch.stack((p.semantic_ambiguity(-obs.logits[rows]),radius,geom,distance),1))
+        if role == 0:
+            a,g,j,physical,labels = [torch.cat(column) for column in zip(*observations)]
+            v = model.shortlist.verifier
+            for bank,values in ((model.appearance_memory,F.normalize(a)),(model.geometry_memory,F.normalize(g))):
+                bank.bank.copy_(values)
+                bank.classes.copy_(torch.where(labels.any(1),labels.long().argmax(1),-1))
+            model.joint_memory.bank.copy_(j)
+            v.tokens.copy_(j)
+            v.compatibility.profiles.copy_(physical)
+            v.compatibility.scale.copy_(physical.std(0).clamp_min(.001))
+            v.relation.classes.copy_((labels.float()+1/model.classes)/(labels.sum(1,keepdim=True)+1))
+            model.neighbor_bias.copy_(torch.cat((F.normalize(a),F.normalize(g)),1).mean(0))
+            diagnostics = []
+    values = torch.cat(diagnostics).double()
+    quantiles = torch.quantile(values,values.new_tensor([.25,.5,.75,.95]),dim=0).T
+    quantiles[:,2] = torch.maximum(quantiles[:,2],quantiles[:,0]+1.e-5)
+    model.score_quantiles.copy_(quantiles)
+    model.neighbor_quantiles.copy_(model.neighbor_quantiles.new_tensor([0.,1.,2.,2.]))
+    model.shortlist.verifier.use_centered_utility()
+    return model
+
+
+def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent=False):
     """Fit the deployed graph on aligned normal surfaces and actual normal score targets."""
     if destination.exists() or steps < 0:
         raise ValueError("Use a fresh output and a nonnegative update count")
-    parent = load_model(checkpoint)
-    model = load_model(checkpoint)
+    parent = load_model(checkpoint) if checkpoint is not None and not independent else None
+    model = load_model(checkpoint) if checkpoint is not None else initialize_normal_field(seed)
     if model.shortlist.verifier.response_mode != INTRINSIC:
         raise ValueError("Joint training requires the intrinsic response operator")
     if not hasattr(model, "evidence_location"):
         model.learn_evidence_scale()
+    if pooled:
+        model.learn_pooling()
     destination.mkdir(parents=True)
-    origin = p.digest(checkpoint)
-    saved_steps = torch.load(checkpoint, map_location="cpu", weights_only=True)["steps"]
-    save_unified(model, destination / "initial.pt", seed, saved_steps, objective="joint", starting_checkpoint=origin)
+    origin = p.digest(checkpoint) if checkpoint is not None else None
+    saved_steps = torch.load(checkpoint, map_location="cpu", weights_only=True)["steps"] if checkpoint else 0
+    save_unified(model, destination / "initial.pt", seed, saved_steps, objective=("normal-field" if independent else ("pooled" if pooled else "joint")), normal_initialization=independent, starting_checkpoint=origin)
     if not steps:
         return
     optimizer = torch.optim.SGD(model.parameters(), lr=1.e-4)
@@ -2002,16 +2145,28 @@ def fit_joint(destination, checkpoint, steps, seed):
             obs,labels,inside = crops[0]
             rows = np.flatnonzero(inside)
             rows = np.sort(rng.choice(rows,min(256,len(rows)),replace=False))
-            target = parent.predict(obs)["score"]
-            peer = parent.predict(crops[1][0])["score"][right] if len(right) else None
+            target = parent.predict(obs)["score"] if parent is not None else None
+            peer = parent.predict(crops[1][0])["score"][right] if parent is not None and len(right) else None
+            if len(right) and pooled:
+                physical_peer = torch.as_tensor(measured_support(crops[1][0].xyz)[right],device=obs.features.device)
             patch = physical_patches(obs,rows)
             distances = physical_targets(patch,patch.roll(1,0))
-            labels = torch.as_tensor(labels[rows],device=target.device)
+            labels = torch.as_tensor(labels[rows],device=obs.features.device)
         e = {}
         score = model.predict(obs,evidence=e)["score"]
-        if step == 0 and not torch.equal(score,target):
+        if target is not None and step == 0 and not torch.allclose(score,target,rtol=0,atol=2.e-5 if pooled else 0):
             raise ValueError("Migrated scale changes first normal crop")
-        loss = F.smooth_l1_loss(score[rows],target[rows])
+        loss = F.smooth_l1_loss(score[rows],target[rows]) if target is not None else score.new_zeros(())
+        if len(left) and pooled:
+            profile = model.shortlist.verifier.compatibility
+            ids = e["reference_ids"][left]
+            agreement = profile.agreement(physical_peer,ids).detach()
+            v = model.shortlist.verifier
+            prediction = v.relation.logits(e["compatibility"]["surprise"][left])
+            loss = loss + F.binary_cross_entropy_with_logits(prediction,agreement)
+            if target is None:
+                # Predict independent geometric nonconformity relative to the best available reference.
+                loss = loss + F.smooth_l1_loss(score[left],-agreement.amax(1).clamp_min(1.e-6).log())
         if peer is not None:
             loss = loss + F.smooth_l1_loss(score[left],peer)
         g = e["geometry"][rows]
@@ -2027,7 +2182,7 @@ def fit_joint(destination, checkpoint, steps, seed):
         torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
         optimizer.step()
         history.append([frame,len(rows),len(left),float(loss.detach())])
-    save_unified(model,destination/"model.pt",seed,saved_steps+steps,objective="joint",starting_checkpoint=origin)
+    save_unified(model,destination/"model.pt",seed,saved_steps+steps,objective=("normal-field" if independent else ("pooled" if pooled else "joint")),normal_initialization=independent,starting_checkpoint=origin)
     p.write_json(destination/"fit.json",dict(history=history, updates={k:float((v.detach()-initial[k]).norm())
                  for k,v in model.named_parameters()}))
 
@@ -3240,7 +3395,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--export-pairs", action="store_true", help="Export aligned verifier inputs for fitted controls")
     train.add_argument("--cohort", type=Path, default=p.ROOT/"assets/runs/normal-tail/cohort.npz",
@@ -3296,17 +3451,18 @@ if __name__ == "__main__":
             objective = "relation"
         if objective is None and args.checkpoint is not None:
             saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-            if saved.get("objective") == "joint":
-                objective = "joint"
+            if saved.get("objective") in ("normal-field","pooled","joint"):
+                objective = saved["objective"]
             elif saved.get("objective") in ("normal-relation", "relation-initial"):
                 objective = "relation"
             elif saved.get("steps", 0) > 0 and saved.get("objective") not in ("normal-compatibility", "anchored-compatibility"):
                 objective = "inherited"
             del saved
         if args.steps is None:
-            args.steps = 48 if objective == "joint" else (80 if objective == "relation" else 65536)
-        if objective == "joint":
-            fit_joint(args.destination,args.checkpoint or p.ROOT/"assets/runs/intrinsic-migrated/initial.pt",args.steps,args.seed)
+            args.steps = 48 if objective in ("joint","pooled","normal-field") else (80 if objective == "relation" else 65536)
+        if objective in ("joint","pooled","normal-field"):
+            parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
+            fit_joint(args.destination,parent,args.steps,args.seed,pooled=objective!="joint",independent=objective=="normal-field")
         elif objective == "relation":
             checkpoint = args.checkpoint or p.ROOT/"assets/runs/compatibility-anchored/model.pt"
             fit_relation(args.destination, checkpoint, args.cohort, args.steps, args.seed, args.sampling,
