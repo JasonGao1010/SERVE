@@ -1085,8 +1085,15 @@ class NativeR3(nn.Module):
             self, enc, context, ranges, ids, joint, self.neighbor_residual(context, target), enc["physical"],
             term_blocks=term_blocks, record=record
         )
-        a = appearance * self.support_gain[0] + self.support_offset[0]
-        g = geom * self.support_gain[1] + self.support_offset[1]
+        delta = readout.region_gate(relation) if relation is not None else None
+        if hasattr(self, "rank_attention"):
+            gain = self.point_gain * (1 + delta[:,:3].double().tanh())
+            a = appearance * gain[:,0] + self.point_offset[0]
+            g = geom * gain[:,1] + self.point_offset[1]
+            delta = delta[:,3:]
+        else:
+            a = appearance * self.support_gain[0] + self.support_offset[0]
+            g = geom * self.support_gain[1] + self.support_offset[1]
         semantic = energy.argmin(1)
         edge_state = readout.edge_embed(relation) if relation is not None else None
         blocks = []
@@ -1096,6 +1103,8 @@ class NativeR3(nn.Module):
             delta = readout.edge_delta(edge_state, rows, ids_near) if relation is not None else None
             blocks.append(self.spatial_prediction(logits[rows], local_score[ids_near], delta, weight_blocks=weight_blocks))
         local = torch.cat(blocks)
+        if hasattr(self, "rank_attention"):
+            local = local * gain[:,2]
         if evidence is not None:
             evidence.update({k: enc[k] for k in ("appearance", "alternate_appearance", "geometry",
                                                   "estimated_support", "view_variance", "physical")})
@@ -1111,7 +1120,6 @@ class NativeR3(nn.Module):
         point = torch.stack((score, a.float(), g.float(), local.float()), 1)
         structure = region_structure(xyz, semantic.detach().cpu().numpy())
         region = region_features(structure, score)
-        delta = readout.region_gate(relation) if relation is not None else None
         score = self.region_readout(point, region, delta)
         if evidence is not None:
             evidence.update(point_before_region=point, region=region)
@@ -1269,6 +1277,19 @@ class FunctionPreservingATG(NativeR3):
             return
         self.rank_attention = RankAttention().to(self.range_scales.device)
         self.rank_attention.inherit(self)
+        # One relation query controls both the three point evidence coordinates
+        # and the four regional representatives. Preserve the fitted regional rows.
+        old = self.extension_readout.region_gate
+        gate = nn.Linear(old.in_features,7).to(old.weight)
+        with torch.no_grad():
+            gate.weight.zero_()
+            gate.bias.zero_()
+            gate.weight[3:].copy_(old.weight)
+            gate.bias[3:].copy_(old.bias)
+        self.extension_readout.region_gate = gate
+        self.point_gain = nn.Parameter(torch.cat((self.support_gain[:2].detach(), self.support_gain.new_ones(1))))
+        self.point_offset = nn.Parameter(self.support_offset[:2].detach().clone())
+        del self.support_gain, self.support_offset
         self.shortlist.readout = EvidenceInteraction(self.shortlist.readout)
         del self.neighborhood, self.extension_readout.order_logits, self.extension_readout.order_mix
         scales = self.range_scales
