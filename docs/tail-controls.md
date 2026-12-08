@@ -67,6 +67,33 @@ The average of the common effect measured before and after applying the residual
 
 No fit was rerun. All anchor active decisions on the held cohort matched the saved deployment decisions. The maximum absolute differences between CPU replay and saved anchor surprise, attention and calibrated term were $1.53\times10^{-5}$, $8.35\times10^{-7}$ and $9.54\times10^{-7}$. On both trained models the actual endpoint agreed exactly with the complete verifier forward call on cached inputs. Weighted term and activity means also matched the production training validation records.
 
+## Separating response contrast from routing in the already trained verifier
+
+The preceding two-way residual includes both response contrasts and changed routing. We crossed three factors on the two existing trained checkpoints from commit `72bdd9e`, using the same held normal observations. For each query, $u_m=s_{1m}-s_{0m}$, $\mu=\sum_m u_m/4$, and $\delta_m=u_m-\mu$. Each counterfactual uses $s^*_m=s_{0m}+a\mu+b\delta_m$, with independent binary choices $a,b$. The third choice supplies either **both original routing measures** or **both trained measures** to the two existing pools. The trained measures are captured on the actual trained response before forming any counterfactual. In particular, changing $s^*$ cannot change routing through $\log q$. This intervenes on a trained function; fitting a constrained model optimizes a different function.
+
+Each row below is the design-weighted mean clipped local verifier term. The active and high groups overlap. All scores come from the same calibrated production readout.
+
+| Training / held panel | Anchor | Common | Contrast | Common + contrast | Route | Common + route | Contrast + route | Full |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mixed / ordinary | .00131 | .00103 | .00147 | .00107 | .00089 | .00058 | .00101 | .00120 |
+| Mixed / active | .32270 | .16637 | .34922 | .17625 | .22069 | .11386 | .25148 | .13592 |
+| Mixed / high | .04008 | .05168 | .04386 | .05799 | .03034 | .03455 | .03600 | .04778 |
+| Ordinary / ordinary | .00131 | .00201 | .00141 | .00221 | .00123 | .00149 | .00126 | .00200 |
+| Ordinary / active | .32270 | .26065 | .34274 | .27075 | .30447 | .23659 | .31175 | .23960 |
+| Ordinary / high | .04008 | .08822 | .04224 | .09509 | .03575 | .07323 | .03705 | .08111 |
+
+On originally active normals, common-only, contrast-only and route-only reproduced 90.37%, 2.64% and 46.05% of the mixed fit's actual positive-to-zero exits. The corresponding fractions for ordinary training were 94.32%, 2.56% and 15.21%. On the original raw responses, changing only the first pool's attention gave .22035 (mixed) and .30415 (ordinary), while changing only the second pool's relative mass gave .32337 and .32319. The second pool's routing had little mean effect on this cohort. The terms interact through the nonlinear readout and clipping. For instance, the mixed common-plus-routing term, .11386 on active normals, is smaller than the full term.
+
+The sigmoid makes even a common shift capable of changing centered *probabilities*. The mixed fit's centered probability MSE on active normals fell from .02105 to .01565 from the common shift alone. To check relative responses directly, use $D_{KL}(t/\sum_m t_m\Vert\operatorname{softmax}(\operatorname{logit}q))$ on mapped centers whose class has enrollment. The mixed contrast change lowered relative KL from .07827 to .06017 on ordinary normals, .20996 to .17142 on active normals, and .64661 to .41596 on high-scoring normals. The ordinary-trained contrasts attained .06612, .17518 and .43281, respectively. A common shift changed this metric by at most $1.44\times10^{-6}$ on any observed point. Consequently, the old fits learned some relative class structure even when the isolated contrast increased the average calibrated term. The targets are the enrolled class distributions; these scores provide no anomaly ranking comparison.
+
+Both crossed endpoints matched their actual calibrated deployment outputs exactly in the CPU replay. All centered-mean, additive reconstruction and normalized-pool shift checks had maximum absolute error below $8\times10^{-6}$. The JSON includes per-mode activity, exit recovery, measured-class NLL, relative KL and five-temporal-block descriptive intervals for changes of the mean term.
+
+## Which real fit labels are affected by missing class enrollment?
+
+All three classes absent from enrollment (*other-vehicle*, *bicyclist*, *parking*) also had zero mapped source returns across the permitted 189 early normal fit frames and zero source or corroborating class targets in the optimizer sample. The held sample contains 244 *other-vehicle* source labels, including 240 in the high-score panel, six ordinary and one active; 58 corroborating targets carried this label. These are overlapping panels. Neither of the other two absent classes occurred as a source or corroborating label in the held sample. Unmapped inliers remain real normal observations with unknown fine class.
+
+A controlled omission tests the gradient consequence of treating an unavailable class as reliable negative evidence. Withhold only the 42,720 *car* class annotations from enrollment, recompute the same smoothed profiles, and keep anchor agreement logits fixed on the 955 ordinary fit cars and their four genuine references. This changes the target alone. The mean enrolled match target fell from .91788 to $4.12\times10^{-8}$. The derivative of the single-reference absolute BCE with respect to the agreement logit is $q-t$ before averaging. Its mean rose from +.04647 to +.96434, and the fraction pushing agreement down rose from 39.55% to 100%. The availability mask suppresses the unavailable semantic derivative; 213 of these real source observations have a geometrically corroborated peer that can support physical supervision. This deliberately altered enrollment demonstrates a missing-label gradient mechanism. The authentic optimizer data cannot demonstrate a trained performance benefit from masking these three absent class labels, because none of them occurs in the fit targets.
+
 ## Reproduction
 
 Run on a completed normal-tail cohort using a fresh output path. The JSON stores all panels, fit coefficients, frame counts, per-time-block totals, matched contrasts and the classwise oracle attribution.
@@ -76,5 +103,6 @@ python tests/normal_tail_controls.py assets/runs/normal-tail/cohort.npz assets/r
 for sample in mixed ordinary; do
   run=assets/runs/relation-${sample}
   python tests/verifier_shift.py assets/runs/normal-tail/cohort.npz "$run/model.pt" "$run/shift.json"
+  python tests/verifier_shift.py assets/runs/normal-tail/cohort.npz "$run/model.pt" "$run/factorial.json" --factorial
 done
 ```

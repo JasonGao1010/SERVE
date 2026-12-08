@@ -1447,6 +1447,8 @@ def fit_relation(destination, checkpoint, cohort, steps, seed, sampling=None, se
     model = FunctionPreservingATG(saved["native_width"], saved["classes"], saved["width"]).eval()
     restore_unified(model, saved["model"])
     verifier = model.shortlist.verifier
+    controlled = (mode is not None or draw_seed is not None or verifier.response_mode != "full" or
+                  saved.get("fit_threads", 1 if "draw_seed" in saved else None) == 1)
     mode = mode or verifier.response_mode
     if mode != verifier.response_mode:
         if saved.get("objective") not in ("anchored-compatibility", "relation-initial"):
@@ -1479,12 +1481,20 @@ def fit_relation(destination, checkpoint, cohort, steps, seed, sampling=None, se
             }
         else:
             details = dict(objective="relation-initial", starting_checkpoint=p.digest(checkpoint))
-        if draw_seed != seed:
+        if controlled:
             details["draw_seed"] = draw_seed
+            details["fit_threads"] = 1
         save_unified(model, destination / "initial.pt", seed, int(saved["steps"]), **details)
         return
     sampling = sampling or saved.get("sampling", "mixed")
-    train_normal_relations(model, saved, destination, checkpoint, cohort, steps, seed, sampling, seconds, draw_seed)
+    threads = torch.get_num_threads()
+    try:
+        if controlled:
+            torch.set_num_threads(1)
+        train_normal_relations(model, saved, destination, checkpoint, cohort, steps, seed, sampling, seconds, draw_seed)
+    finally:
+        if controlled:
+            torch.set_num_threads(threads)
 
 
 def supervision_masks(source, peer, verified, enrolled):
@@ -1499,6 +1509,15 @@ def relation_loss(absolute, category, joint, physical, masks):
     semantic = ((absolute + category) * source).sum() / source.sum().clamp_min(1)
     peer_loss = joint * peer + physical * physical_only
     return semantic + peer_loss.sum() / (peer | physical_only).sum().clamp_min(1)
+
+
+def explanation_order(surprise, expected):
+    """Count correct comparisons among the six pairs with unequal enrollment targets."""
+    left, right = torch.triu_indices(4, 4, offset=1, device=surprise.device)
+    target = (expected[:, left] - expected[:, right]).sign()
+    prediction = (surprise[:, right] - surprise[:, left]).sign()
+    eligible = target != 0
+    return (((1 + prediction * target) * .5) * eligible).sum(1), eligible.sum(1)
 
 
 def train_normal_relations(model, saved, destination, checkpoint, cohort, steps, seed, sampling, seconds, draw_seed):
@@ -1602,6 +1621,7 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
         model.shortlist.integrate(raw, raw.new_zeros(len(raw), 4), model.extension_readout, term_blocks=terms)
         centered_prediction = logits.sigmoid() - logits.sigmoid().mean(1, keepdim=True)
         centered_target = expected - expected.mean(1, keepdim=True)
+        correct_pairs, total_pairs = explanation_order(surprise, expected)
         return dict(
             absolute=absolute_loss,
             category=class_loss,
@@ -1610,6 +1630,8 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
             supported=source_available,
             physical_only=physical_only,
             physical_error=physical_loss,
+            correct_pairs=correct_pairs,
+            total_pairs=total_pairs,
             within=(centered_prediction - centered_target).square().mean(1),
             correct=predicted.argmax(1) == labels[rows],
             term=terms[0][:, 2],
@@ -1650,6 +1672,10 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
                 mapped=int(mapped.sum()),
                 witnessed=int(paired.sum()),
                 supported=int(supported.sum()),
+                informative_pairs=int(predictions["total_pairs"][supported].sum()),
+                pair_accuracy=(float(np.sum(mass[supported] * predictions["correct_pairs"][supported]) /
+                                     np.sum(mass[supported] * predictions["total_pairs"][supported]))
+                               if predictions["total_pairs"][supported].any() else None),
                 physical_only=int(physical_only.sum()),
                 physical_bce=mean(predictions["physical_error"], physical_only),
                 bce=mean(predictions["absolute"], supported),
@@ -1739,6 +1765,7 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
         objective="normal-relation",
         sampling=sampling,
         draw_seed=draw_seed,
+        fit_threads=torch.get_num_threads(),
         starting_checkpoint=parent_digest,
         cohort_source=source_digest,
         cohort_sha256=cohort_digest,
@@ -1756,6 +1783,7 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
             seed=seed,
             mode=verifier.response_mode,
             draw_seed=draw_seed,
+            fit_threads=torch.get_num_threads(),
             draw_sha256=hashlib.sha256(rows.astype("<i8", copy=False).tobytes()).hexdigest(),
             source_without_enrollment=int((population[data["label"][rows]] == 0).sum()),
             physical_only_draws=int((data["peer_valid"][rows] & (

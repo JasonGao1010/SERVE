@@ -20,6 +20,8 @@ Two seed-206 checkpoints subsequently trained the per-template compatibility pat
 
 Two matched fits subsequently trained the joint verifier projection, routing and set pooling on normal annotations and corroborated physical patches. On Dev-192, ordinary-only training scored **45.82903%** AP and mixed hard-normal training scored **46.70063%**. The corresponding strict scan-instance counts were 122 and 127, compared with 133 for the physical anchor. The trained checkpoints are available locally at `assets/runs/relation-ordinary/model.pt` and `assets/runs/relation-mixed/model.pt`. [Normal-tail learning, uncertainty and remaining dependencies](docs/normal-tail-learning.md)
 
+With both routes frozen, training only zero-mean changes across the four template responses reached **48.30587% AP** and hit 134 strict scan-instances, including all 133 hit by the original deployment. The paired AP difference from that deployment was +0.30438 percentage points (95% interval +0.09421 to +0.64031). The checkpoint is `assets/runs/response-contrast/model.pt`. The four constrained fits were evaluated at a single training seed. [Matched response and routing comparisons](docs/response-components.md)
+
 ## Predict a scan
 
 Run from the Git root in the CUDA environment specified by the project requirements. The local environment is `~/Study/CVPR/.venv`. An input scan contains little-endian float32 XYZI records. Supply fresh output names. [Requirements](requirements.txt)
@@ -49,6 +51,8 @@ The earlier `--objective inherited` training recipe estimates the range-conditio
 The default `--objective compatibility` recipe trains the deployed per-template responses against measurements of independently observed, registered normal surfaces. It starts at zero updates, enrolls physical profiles on separate normal frames, and checks the training centers and their eight neighbors against the complete scan. Reproduction commands and transfer limits are in the [compatibility report](docs/template-compatibility.md#reproduction).
 
 The `--objective relation` recipe starts from the trained physical-anchor checkpoint. It uses normal source annotations and corroborated local patches to train template responses, routing and pooling. The matched ordinary-only and hard-normal fits use the same optimizer, loss and update count. [Reproduction and paired results](docs/normal-tail-learning.md) · [Sampling and physical correspondence](docs/tail-cohort.md) · [Reference-specific controls](docs/tail-controls.md)
+
+Set `--relation-mode` to `common`, `contrast`, `routing` or `contrast-routing` to train an individual mechanism in that verifier. These constraints separate a per-point shift shared across templates, a zero-mean change in the four responses, and the two ways their evidence is pooled. The model stores its constraint and frozen anchor projection in the checkpoint. The related normal-only studies compare independent appearance and physical candidate lists and ask what an enrolled template predicts on a corroborating patch. [Training and gradients](docs/constrained-training.md) · [Paired detector and witness results](docs/response-components.md) · [Candidate retrieval](docs/candidate-sources.md)
 
 The official evaluator calibrates on 32 sampled scans from sequence 201 and measures pooled performance on the fixed 192 development scans. The recorded evaluation includes 18,904,679 eligible returns and 8,450 anomaly labels. The remaining validation scans and hidden test are reserved. [Evaluation and selection protocol](program.md)
 
