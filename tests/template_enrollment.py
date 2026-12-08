@@ -13,7 +13,7 @@ from train import p
 
 
 @torch.inference_mode()
-def run(out):
+def run(out,candidate=None):
     if out.exists():
         raise FileExistsError(out)
     root=p.ROOT/"assets/runs"
@@ -47,6 +47,16 @@ def run(out):
             mu,prior=train.enrollment_profiles(x,physical,allowed,chosen,pooled)
             specs[name+("_pooled" if pooled else "_single")]=(x[chosen],mu,prior)
     np.testing.assert_allclose(specs["original_single"][2],v.relation.classes.cpu().numpy(),atol=1.e-7)
+    deployed = train.load_model(candidate) if candidate else None
+    if deployed is not None:
+        verifier=deployed.shortlist.verifier
+        for actual,expected in ((deployed.joint_memory.bank,specs["medoid_pooled"][0]),
+                                (verifier.compatibility.profiles,specs["medoid_pooled"][1]),
+                                (verifier.relation.classes,specs["medoid_pooled"][2]),
+                                (verifier.tokens,specs["medoid_pooled"][0])):
+            np.testing.assert_allclose(actual.cpu().numpy(),expected,atol=2.e-5,rtol=0)
+        torch.testing.assert_close(deployed.neighbor_bias,model.neighbor_bias,rtol=0,atol=2.e-6)
+        torch.testing.assert_close(verifier.compatibility.scale,v.compatibility.scale,rtol=0,atol=2.e-6)
     scale=v.compatibility.scale.cpu().numpy()
     result=dict(checkpoint=p.digest(checkpoint),enrollment=len(x),distortion=distortion,
                 changed=int((old!=new).sum()),panels={})
@@ -57,11 +67,21 @@ def run(out):
         for mask,enc,ix in train.registered_encodings(model,host,d,records):
             q=train.reference_query(model,enc,ix).cpu()
             frame=int(d["frame"][mask][0])
+            if deployed is not None:
+                raw=p.read_normal_record(records[frame])
+                obs=p.adapted_observations(host,raw["xyzi"],raw["slots"])
+                ev={}
+                pred=deployed.predict(obs,evidence=ev)
+                assert torch.equal(pred["logits"],obs.logits) and np.array_equal(pred["slots"],obs.ids)
+                assert np.array_equal(obs.ids[ix],d["slot"][mask])
+                actual_ids=ev["reference_ids"][ix].cpu().numpy()
             label=d["peer_label"][mask]
             mapped=label>=0
             metrics={}
             for name,(centers,means,prior) in specs.items():
                 ids=train.reference_indices(q,torch.from_numpy(centers),4,4).numpy()
+                if deployed is not None and name=="medoid_pooled":
+                    np.testing.assert_array_equal(ids,actual_ids)
                 error=np.square((d["peer_measured"][mask,None]-means[ids])/scale).mean(2)/2
                 likelihood=prior[ids].mean(1)
                 nll=-np.log(likelihood[mapped,label[mapped]])
@@ -71,10 +91,14 @@ def run(out):
                                                          for k in np.unique(classes)})
             panel[frame]=metrics
         result["panels"][folder]=panel
+    if candidate:
+        result["candidate"]=p.digest(candidate)
     p.write_json(out,result)
 
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out",type=Path)
-    run(parser.parse_args().out)
+    parser.add_argument("--candidate",type=Path)
+    args=parser.parse_args()
+    run(args.out,args.candidate)
