@@ -373,8 +373,10 @@ class JointMemory(nn.Module):
         self.register_buffer("center", torch.zeros(128, dtype=torch.float64))
         self.register_buffer("scale", torch.ones(128, dtype=torch.float64))
 
-    def forward(self, features, *, all_distances=False):
+    def forward(self, features, *, all_distances=False, residual=None):
         x = ((features.double().cpu() - self.center.cpu()) / self.scale.cpu()) @ self.transform.cpu()
+        if residual is not None:
+            x = x + residual.double().cpu()
         bank = self.bank.cpu()
         indices = reference_indices(x,bank,4,self.search_threads)
         if all_distances:
@@ -979,7 +981,9 @@ class NativeR3(nn.Module):
             radius = (radius.square() + enc["view_variance"][start : start + len(a)].double().cpu()).sqrt()
             geo, _ = self.marginal(g, self.geometry_memory)
             delta = enc["joint_residual"][start:start + len(a)] if "joint_residual" in enc else None
-            selected = self.joint_memory(self.joint_features(a,g,delta),all_distances=with_distances)
+            metric = hasattr(self, "bank_coordinates")
+            selected = self.joint_memory(self.joint_features(a,g,None if metric else delta),
+                                         all_distances=with_distances,residual=delta if metric else None)
             joint,ids = selected[:2]
             if with_distances:
                 distances.append(selected[2])
@@ -1099,6 +1103,8 @@ class NativeR3(nn.Module):
         if evidence is not None:
             evidence.update({k: enc[k] for k in ("appearance", "alternate_appearance", "geometry",
                                                   "estimated_support", "view_variance", "physical")})
+            if "joint_residual" in enc:
+                evidence["joint_residual"] = enc["joint_residual"]
             if record:
                 evidence["compatibility"] = {k: torch.cat([r[k] for r in record]) for k in record[0]}
             evidence.update(reference_context=context, range=ranges)
@@ -1393,6 +1399,8 @@ def restore_unified(model, state):
     """Migrate previous projections exactly; partially missing recent checkpoints remain invalid."""
     prefix = "shortlist.verifier."
     state = dict(state)
+    if "bank_coordinates" in state:
+        model.register_buffer("bank_coordinates", state["bank_coordinates"].clone())
     if "evidence_location" in state:
         model.learn_evidence_scale()
     mode_id = state.get(prefix + "response_mode_id")
@@ -2117,7 +2125,28 @@ def initialize_normal_field(seed):
     return model
 
 
-def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent=False, explain=False):
+def reference_query(model, evidence, rows):
+    residual = evidence["joint_residual"][rows]
+    metric = hasattr(model, "bank_coordinates")
+    features = model.joint_features(evidence["appearance"][rows], evidence["geometry"][rows],
+                                    None if metric else residual)
+    memory = model.joint_memory
+    query = ((features.double().cpu() - memory.center.cpu()) / memory.scale.cpu()) @ memory.transform.cpu()
+    return query + residual.double().cpu() if metric else query
+
+
+def reference_boundary(parent, evidence, rows):
+    """Compare each selected reference with its closest outside competitor on normal crops."""
+    distances = torch.cdist(reference_query(parent,evidence,rows), parent.joint_memory.bank.cpu())
+    ids = evidence["reference_ids"][rows].cpu()
+    competitor = distances.scatter(1, ids, float("inf")).argmin(1, keepdim=True)
+    ids = torch.cat((ids, competitor), 1)
+    selected = distances.gather(1, ids)
+    gap = (selected[:, 4:] - selected[:, 3:4]).clamp_min(1.e-7)
+    return ids, gap, ((selected[:, 4:] - selected[:, :4]) / gap).sigmoid()
+
+
+def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent=False, explain=False, metric=False):
     """Fit the deployed graph on aligned normal surfaces and actual normal score targets."""
     if destination.exists() or steps < 0:
         raise ValueError("Use a fresh output and a nonnegative update count")
@@ -2129,10 +2158,17 @@ def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent
         model.learn_evidence_scale()
     if pooled:
         model.learn_pooling()
+    if metric and not hasattr(model, "bank_coordinates"):
+        if any(parameter.count_nonzero() for parameter in model.expansion["joint_residual"].parameters()):
+            raise ValueError("Distance-coordinate migration requires a zero raw residual")
+        model.register_buffer("bank_coordinates", torch.tensor(True))
+    objective = "metric" if metric else ("normal-field" if independent else ("explain" if explain else ("pooled" if pooled else "joint")))
+    if independent and checkpoint and not torch.load(checkpoint,map_location="cpu",weights_only=True).get("normal_initialization"):
+        raise ValueError("Teacher-free continuation requires a normal-only initialization")
     destination.mkdir(parents=True)
     origin = p.digest(checkpoint) if checkpoint is not None else None
     saved_steps = torch.load(checkpoint, map_location="cpu", weights_only=True)["steps"] if checkpoint else 0
-    save_unified(model, destination / "initial.pt", seed, saved_steps, objective=("normal-field" if independent else ("explain" if explain else ("pooled" if pooled else "joint"))), normal_initialization=independent, starting_checkpoint=origin)
+    save_unified(model, destination / "initial.pt", seed, saved_steps, objective=objective, normal_initialization=independent, starting_checkpoint=origin)
     if not steps:
         return
     optimizer = torch.optim.SGD(model.parameters(), lr=1.e-4)
@@ -2159,7 +2195,10 @@ def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent
             obs,labels,inside = crops[0]
             rows = np.flatnonzero(inside)
             rows = np.sort(rng.choice(rows,min(256,len(rows)),replace=False))
-            target = parent.predict(obs)["score"] if parent is not None else None
+            fixed = {} if metric else None
+            target = parent.predict(obs,evidence=fixed)["score"] if parent is not None else None
+            if metric:
+                teacher_ids,gap,probability = reference_boundary(parent,fixed,rows)
             peer = parent.predict(crops[1][0])["score"][right] if parent is not None and len(right) and not explain else None
             if len(right) and pooled:
                 physical_peer = torch.as_tensor(measured_support(crops[1][0].xyz)[right],device=obs.features.device)
@@ -2171,6 +2210,11 @@ def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent
         if target is not None and step == 0 and not torch.allclose(score,target,rtol=0,atol=2.e-5 if pooled else 0):
             raise ValueError("Migrated scale changes first normal crop")
         loss = F.smooth_l1_loss(score[rows],target[rows]) if target is not None else score.new_zeros(())
+        if metric:
+            query = reference_query(model,e,rows)
+            distances = (query[:,None] - model.joint_memory.bank.cpu()[teacher_ids]).norm(dim=2)
+            logits = (distances[:,4:] - distances[:,:4]) / gap
+            loss = loss + F.binary_cross_entropy_with_logits(logits,probability).to(loss.device)
         if len(left) and pooled:
             profile = model.shortlist.verifier.compatibility
             ids = e["reference_ids"][left]
@@ -2199,7 +2243,7 @@ def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent
                 max_gradient[name] = max(max_gradient[name],float(parameter.grad.norm()))
         optimizer.step()
         history.append([frame,len(rows),len(left),float(loss.detach())])
-    save_unified(model,destination/"model.pt",seed,saved_steps+steps,objective=("normal-field" if independent else ("explain" if explain else ("pooled" if pooled else "joint"))),normal_initialization=independent,starting_checkpoint=origin)
+    save_unified(model,destination/"model.pt",seed,saved_steps+steps,objective=objective,normal_initialization=independent,starting_checkpoint=origin)
     p.write_json(destination/"fit.json",dict(history=history,max_gradient=max_gradient,seconds=time.perf_counter()-started,
                  peak_cuda_bytes=torch.cuda.max_memory_allocated(), updates={k:float((v.detach()-initial[k]).norm())
                  for k,v in model.named_parameters()}))
@@ -3413,7 +3457,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--export-pairs", action="store_true", help="Export aligned verifier inputs for fitted controls")
     train.add_argument("--cohort", type=Path, default=p.ROOT/"assets/runs/normal-tail/cohort.npz",
@@ -3469,7 +3513,7 @@ if __name__ == "__main__":
             objective = "relation"
         if objective is None and args.checkpoint is not None:
             saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-            if saved.get("objective") in ("normal-field","pooled","joint","explain"):
+            if saved.get("objective") in ("normal-field","pooled","joint","explain","metric"):
                 objective = saved["objective"]
             elif saved.get("objective") in ("normal-relation", "relation-initial"):
                 objective = "relation"
@@ -3477,10 +3521,10 @@ if __name__ == "__main__":
                 objective = "inherited"
             del saved
         if args.steps is None:
-            args.steps = 48 if objective in ("joint","pooled","normal-field","explain") else (80 if objective == "relation" else 65536)
-        if objective in ("joint","pooled","normal-field","explain"):
+            args.steps = 48 if objective in ("joint","pooled","normal-field","explain","metric") else (80 if objective == "relation" else 65536)
+        if objective in ("joint","pooled","normal-field","explain","metric"):
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
-            fit_joint(args.destination,parent,args.steps,args.seed,pooled=objective!="joint",independent=objective=="normal-field",explain=objective=="explain")
+            fit_joint(args.destination,parent,args.steps,args.seed,pooled=objective!="joint",independent=objective=="normal-field",explain=objective in ("metric","explain"),metric=objective=="metric")
         elif objective == "relation":
             checkpoint = args.checkpoint or p.ROOT/"assets/runs/compatibility-anchored/model.pt"
             fit_relation(args.destination, checkpoint, args.cohort, args.steps, args.seed, args.sampling,
