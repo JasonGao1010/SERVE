@@ -336,6 +336,24 @@ class RankAttention(nn.Module):
         return (w*x.masked_fill(~valid_rank,0)).sum(1)
 
 
+def reference_indices(query, bank, count, threads):
+    """Stable nearest normal identities for each role, with gradients on selected distances."""
+    x, b = query.detach().numpy(), bank.detach().numpy()
+    def select(start):
+        distances = cdist(x[start:start+512], b)
+        rows = np.arange(len(distances))
+        ids = np.empty((len(rows),count),np.int64)
+        for k in range(count):
+            ids[:,k] = distances.argmin(1)
+            distances[rows,ids[:,k]] = np.inf
+        return ids
+
+    if len(x)<=512:
+        return torch.from_numpy(select(0))
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        return torch.from_numpy(np.concatenate(list(pool.map(select,range(0,len(x),512)))))
+
+
 class NormalMemory(nn.Module):
     def __init__(self, dimensions, retrieval):
         super().__init__()
@@ -355,35 +373,15 @@ class JointMemory(nn.Module):
         self.register_buffer("center", torch.zeros(128, dtype=torch.float64))
         self.register_buffer("scale", torch.ones(128, dtype=torch.float64))
 
-    def forward(self, features):
+    def forward(self, features, *, all_distances=False):
         x = ((features.double().cpu() - self.center.cpu()) / self.scale.cpu()) @ self.transform.cpu()
         bank = self.bank.cpu()
-        query, reference = x.detach().numpy(), bank.detach().numpy()
-
-        def nearest_block(start):
-            distance = cdist(query[start : start + 512], reference)
-            first = distance.argmin(1)
-            # Repeated minima preserve the bank-order tie rule of the existing
-            # nearest reference. Each subsequent identity is distinct.
-            support = np.empty((len(first), 4), dtype=np.int64)
-            support[:, 0] = first
-            rows = np.arange(len(first))
-            for k in range(1, 4):
-                distance[rows, support[:, k - 1]] = np.inf
-                support[:, k] = distance.argmin(1)
-            return support
-
-        starts = range(0, len(x), 512)
-        if len(x) <= 512:
-            indices = np.concatenate([nearest_block(start) for start in starts])
-        else:
-            # cdist releases the GIL. Independent rows retain the identical
-            # FP64 kernel and tie order; at most sixteen 512-row blocks live.
-            with ThreadPoolExecutor(max_workers=self.search_threads) as pool:
-                indices = np.concatenate(list(pool.map(nearest_block, starts)))
-        first = indices[:, 0]
-        score = torch.linalg.vector_norm(x - bank[first], dim=1).to(features.device)
-        return score, torch.as_tensor(indices, device=features.device)
+        indices = reference_indices(x,bank,4,self.search_threads)
+        if all_distances:
+            distances = torch.linalg.vector_norm(x[:,None]-bank[indices],dim=2).to(features.device)
+            return distances[:,0],indices.to(features.device),distances
+        score = torch.linalg.vector_norm(x-bank[indices[:,0]],dim=1).to(features.device)
+        return score,indices.to(features.device)
 
 
 class SharedScene(nn.Module):
@@ -761,17 +759,18 @@ class JointVerifier(nn.Module):
         return terms.sum(1)
 
 
-def shortlist_local(model, enc, context, ranges, ids, joint, error, physical, *, term_blocks=None, record=None):
+def shortlist_local(model, enc, context, ranges, ids, joint, error, physical, *, term_blocks=None, record=None, distances=None):
     """Verify the four current joint templates with separate appearance and physical queries."""
-    memory = model.joint_memory
-    features = model.joint_features(enc["appearance"], enc["geometry"], enc.get("joint_residual")).double().cpu()
-    query = ((features - memory.center.cpu()) / memory.scale.cpu()) @ memory.transform.cpu()
-    distances = torch.cat(
-        [
-            (x[:, None] - memory.bank.cpu()[j.cpu()]).norm(dim=2)
-            for x, j in zip(query.split(4096), ids.split(4096))
-        ]
-    ).to(context.device)
+    if distances is None:
+        memory = model.joint_memory
+        features = model.joint_features(enc["appearance"], enc["geometry"], enc.get("joint_residual")).double().cpu()
+        query = ((features - memory.center.cpu()) / memory.scale.cpu()) @ memory.transform.cpu()
+        distances = torch.cat(
+            [
+                (x[:, None] - memory.bank.cpu()[j.cpu()]).norm(dim=2)
+                for x, j in zip(query.split(4096), ids.split(4096))
+            ]
+        ).to(context.device)
     x = torch.cat((context, physical, ranges[:, None], torch.log1p(distances).float()), 1)
     if hasattr(model, "evidence_location"):
         d = model.standardize(joint, 3)
@@ -962,29 +961,16 @@ class NativeR3(nn.Module):
             query = (query + other) * 0.5
         query = query @ metric
         bank = memory.bank.cpu()
-        x, b = query.detach().numpy(), bank.detach().numpy()
         count = 1 if memory.retrieval == "nearest" else 4
-
-        def select(start):
-            distances = cdist(x[start : start + 512], b)
-            ids = []
-            rows = np.arange(len(distances))
-            for _ in range(count):
-                idx = distances.argmin(1)
-                ids.append(idx)
-                distances[rows, idx] = np.inf
-            return np.stack(ids, axis=1)
-
-        with ThreadPoolExecutor(max_workers=memory.search_threads) as pool:
-            ids = torch.from_numpy(np.concatenate(list(pool.map(select, range(0, len(x), 512)))))
+        ids = reference_indices(query,bank,count,memory.search_threads)
         delta = query - bank[ids[:, -1]]
         if alternate is not None:
             delta = torch.cat((delta, displacement), 1)
         return torch.linalg.vector_norm(delta, dim=1), ids
 
-    def retrieve(self, enc):
+    def retrieve(self, enc, *, with_distances=False):
         device = enc["semantic"].device
-        parts, refs = [], []
+        parts, refs, distances = [], [], []
         start = 0
         for a, g, alt in zip(
             *(enc[k].split(8192) for k in ("appearance", "geometry", "alternate_appearance"))
@@ -993,7 +979,10 @@ class NativeR3(nn.Module):
             radius = (radius.square() + enc["view_variance"][start : start + len(a)].double().cpu()).sqrt()
             geo, _ = self.marginal(g, self.geometry_memory)
             delta = enc["joint_residual"][start:start + len(a)] if "joint_residual" in enc else None
-            joint, ids = self.joint_memory(self.joint_features(a, g, delta))
+            selected = self.joint_memory(self.joint_features(a,g,delta),all_distances=with_distances)
+            joint,ids = selected[:2]
+            if with_distances:
+                distances.append(selected[2])
             start += len(a)
             parts.append(
                 torch.stack(
@@ -1002,7 +991,8 @@ class NativeR3(nn.Module):
             )
             refs.append(ids)
         radius, geo, joint = torch.cat(parts).T
-        return radius, geo, joint, torch.cat(refs)
+        result = (radius,geo,joint,torch.cat(refs))
+        return (*result,torch.cat(distances)) if with_distances else result
 
     def joint_features(self, appearance, geometry, delta=None):
         a, g = self.shared_scene(appearance, geometry)
@@ -1019,7 +1009,8 @@ class NativeR3(nn.Module):
         xyz = sample["xyzi"][:, :3].detach().cpu().numpy()
         energy = enc["semantic"]
         device = energy.device
-        radius, geo, joint, ids = self.retrieve(enc)
+        selected = self.retrieve(enc,with_distances=hasattr(self,"rank_attention"))
+        radius,geo,joint,ids = selected[:4]
         values = torch.stack((p.semantic_ambiguity(energy), radius, geo, joint), 1)
         if hasattr(self, "evidence_location"):
             normalized = self.standardize(values[:, :2], slice(0, 2))
@@ -1083,7 +1074,7 @@ class NativeR3(nn.Module):
         record = [] if evidence is not None else None
         local_score, relation = shortlist_local(
             self, enc, context, ranges, ids, joint, self.neighbor_residual(context, target), enc["physical"],
-            term_blocks=term_blocks, record=record
+            term_blocks=term_blocks, record=record, distances=selected[4] if len(selected)>4 else None
         )
         delta = readout.region_gate(relation) if relation is not None else None
         if hasattr(self, "rank_attention"):
@@ -2126,7 +2117,7 @@ def initialize_normal_field(seed):
     return model
 
 
-def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent=False):
+def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent=False, explain=False):
     """Fit the deployed graph on aligned normal surfaces and actual normal score targets."""
     if destination.exists() or steps < 0:
         raise ValueError("Use a fresh output and a nonnegative update count")
@@ -2141,7 +2132,7 @@ def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent
     destination.mkdir(parents=True)
     origin = p.digest(checkpoint) if checkpoint is not None else None
     saved_steps = torch.load(checkpoint, map_location="cpu", weights_only=True)["steps"] if checkpoint else 0
-    save_unified(model, destination / "initial.pt", seed, saved_steps, objective=("normal-field" if independent else ("pooled" if pooled else "joint")), normal_initialization=independent, starting_checkpoint=origin)
+    save_unified(model, destination / "initial.pt", seed, saved_steps, objective=("normal-field" if independent else ("explain" if explain else ("pooled" if pooled else "joint"))), normal_initialization=independent, starting_checkpoint=origin)
     if not steps:
         return
     optimizer = torch.optim.SGD(model.parameters(), lr=1.e-4)
@@ -2167,7 +2158,7 @@ def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent
             rows = np.flatnonzero(inside)
             rows = np.sort(rng.choice(rows,min(256,len(rows)),replace=False))
             target = parent.predict(obs)["score"] if parent is not None else None
-            peer = parent.predict(crops[1][0])["score"][right] if parent is not None and len(right) else None
+            peer = parent.predict(crops[1][0])["score"][right] if parent is not None and len(right) and not explain else None
             if len(right) and pooled:
                 physical_peer = torch.as_tensor(measured_support(crops[1][0].xyz)[right],device=obs.features.device)
             patch = physical_patches(obs,rows)
@@ -2192,18 +2183,18 @@ def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent
             loss = loss + F.smooth_l1_loss(score[left],peer)
         g = e["geometry"][rows]
         valid = distances.isfinite()
-        if valid.any():
+        if valid.any() and not explain:
             loss = loss + F.smooth_l1_loss((g-g.roll(1,0)).square().sum(1)[valid],distances[valid])
         a = F.normalize(e["appearance"][rows],dim=1)
         marked = (labels>=0) & (labels.roll(1)>=0)
-        if marked.any():
+        if marked.any() and not explain:
             loss = loss + F.mse_loss((a*a.roll(1,0)).sum(1)[marked],(labels==labels.roll(1)).float()[marked])
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
         optimizer.step()
         history.append([frame,len(rows),len(left),float(loss.detach())])
-    save_unified(model,destination/"model.pt",seed,saved_steps+steps,objective=("normal-field" if independent else ("pooled" if pooled else "joint")),normal_initialization=independent,starting_checkpoint=origin)
+    save_unified(model,destination/"model.pt",seed,saved_steps+steps,objective=("normal-field" if independent else ("explain" if explain else ("pooled" if pooled else "joint"))),normal_initialization=independent,starting_checkpoint=origin)
     p.write_json(destination/"fit.json",dict(history=history, updates={k:float((v.detach()-initial[k]).norm())
                  for k,v in model.named_parameters()}))
 
@@ -3416,7 +3407,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--export-pairs", action="store_true", help="Export aligned verifier inputs for fitted controls")
     train.add_argument("--cohort", type=Path, default=p.ROOT/"assets/runs/normal-tail/cohort.npz",
@@ -3472,7 +3463,7 @@ if __name__ == "__main__":
             objective = "relation"
         if objective is None and args.checkpoint is not None:
             saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-            if saved.get("objective") in ("normal-field","pooled","joint"):
+            if saved.get("objective") in ("normal-field","pooled","joint","explain"):
                 objective = saved["objective"]
             elif saved.get("objective") in ("normal-relation", "relation-initial"):
                 objective = "relation"
@@ -3480,10 +3471,10 @@ if __name__ == "__main__":
                 objective = "inherited"
             del saved
         if args.steps is None:
-            args.steps = 48 if objective in ("joint","pooled","normal-field") else (80 if objective == "relation" else 65536)
-        if objective in ("joint","pooled","normal-field"):
+            args.steps = 48 if objective in ("joint","pooled","normal-field","explain") else (80 if objective == "relation" else 65536)
+        if objective in ("joint","pooled","normal-field","explain"):
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
-            fit_joint(args.destination,parent,args.steps,args.seed,pooled=objective!="joint",independent=objective=="normal-field")
+            fit_joint(args.destination,parent,args.steps,args.seed,pooled=objective!="joint",independent=objective=="normal-field",explain=objective=="explain")
         elif objective == "relation":
             checkpoint = args.checkpoint or p.ROOT/"assets/runs/compatibility-anchored/model.pt"
             fit_relation(args.destination, checkpoint, args.cohort, args.steps, args.seed, args.sampling,

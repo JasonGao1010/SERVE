@@ -7,3 +7,46 @@ Start in the complete deployed graph of the learned intrinsic checkpoint. Replac
 The second candidate starts at the same learned intrinsic reference. A count-conditioned affine attention over valid ordered neighbors absorbs both hand-selected spatial order statistics. A dense three-input compatibility map absorbs the separate masked heads for joint distance, neighborhood discrepancy and template response, with initially zero cross-channel connections. Learn the four range scales, the physical component of absolute template response and the verifier scale. Train on the same 48 normal crop updates with the added proper Bernoulli score on each reference's measured agreement with the independently registered peer surface. Predeclare the same two absolute protection criteria for the single trained endpoint. Run a separate teacher-free normal initialization and gradient check with the same graph, real enrolled references and disjoint scale estimation. Its normal-only objective includes predicting the independent peer's best-reference physical discrepancy. Its performance is a separate question.
 
 In the pooled model the same A/T/G relation query produces all seven adjustments to the inference readout. Three act on absolute appearance, absolute geometry and spatially pooled template evidence. Four act on the regional representatives. The original regional query rows initialize the latter four. Neutral rows initialize the first three. The old six-element support gain and offset tables are removed.
+
+## Model and training
+
+[Deployed architecture diagram (PDF)](figures/architecture.pdf)
+
+For each query, measure independent marginal distances with separate appearance and geometry reference coordinates. Match the joint embedding to four distinct normal references. The physical encoder receives raw metric neighborhoods, and the inherited geometry embedding also receives native point features. Counts, spread and thickness of raw occupied cells are directly available to template compatibility independently of the semantic prediction. The enhancement receives only the point observation interface. The external frozen host computes its own logits internally. No second host feature map, prior detector prediction or historical activation enters inference.
+
+Let $u_m$ be learned reference utility, $b_m$ its level coordinate, and $P=I-\mathbf1\mathbf1^T/4$. The response vector is $s=\bar b\mathbf1+Pu$. The physical coefficients in $b$ can learn without introducing a free template-independent offset into $Pu$. The inherited contextual routing weights pool $s$. A shared three-coordinate map then evaluates joint distance, neighborhood discrepancy and the pooled verifier response. Learned edges pool this compatibility over metric neighbors. Given $n$ valid spatial returns, the learned rank operator computes $\sum_{k=1}^{n} w_{nk}x_{(k)}$ with $\sum_k w_{nk}=1$. It can express the original order statistics at initialization and receives gradients in the deployed score.
+
+For each of the three point evidence coordinates $v=(A,G,H)$, let $z$ be the shared post-retrieval representation. The first three rows of a seven-output linear query produce the per-point gains $g_i=g_0\odot(1+\tanh(W_{1:3}z_i+b_{1:3}))$. The affine contributions sum to a preliminary score $t_i$. The last four rows adjust the gates on four regional observations $r_{ik}$, giving $S_i=t_i+\frac14\sum_k\tanh(e_{ik}+(Wz_i+b)_{k+3})(r_{ik}-t_i)$. Every point returns its original native logits, class and slot.
+
+The migrated pooled fit used 48 updates, 12,288 sampled normal centers and 4,602 registered pairs. Of 216 parameter tensors, 193 changed numerically. To test deployed contributions we restored one group at a time to its own starting state and scored complete normal scans 219, 249, 279 and 309. This conditional intervention measures dependence in the learned model. It does not assign AP to individual groups.
+
+| Restored group | Changed scores / 486,280 | Maximum absolute change |
+| --- | ---: | ---: |
+| Appearance | 486,277 | 0.27339 |
+| Geometry | 431,962 | 0.98125 |
+| Template coordinates and projections | 44,602 | 0.00081 |
+| Joint representation and interaction | 481,187 | 0.98229 |
+| Per-template compatibility | 245,603 | 0.00099 |
+| Spatial aggregation | 486,269 | 0.00162 |
+| Remaining evidence readout | 485,799 | 0.00014 |
+
+The initial pooled checkpoint matched all 486,280 eligible scores and all ordered identities on these four scans. The external historical detector is used only for optional training targets and initialization. The independent initializer enrolls 512 real normal returns from eight enrollment frames, fits scale on eight disjoint scale frames and initializes both marginal banks, joint coordinates, class profiles and physical profiles. Its separate eight-update fit used 614 registered normal pairs and changed 146 parameter tensors. This verifies the executable independence of the recipe. Its Dev-192 performance has not been measured.
+
+## Fixed operations and inherited structure
+
+The model retains separate marginal metrics, deterministic four-nearest selection, two metric neighborhood radii, scan quantiles, bounded support transforms, physical grid measurements and same-host-class connected components at 0.3 m. Regional statistics are fixed observations. Their contribution and point evidence gains are learned. The migrated fit retains the earlier embedding, normal banks and calibration as initialization. The normal-only startup uses no SERVE weights. Independent initialization, cross-host transfer and migrated performance are three distinct claims.
+
+## Reproduction
+
+```bash
+r=assets/runs
+python train.py train "$r/pooled-field" --objective pooled --steps 48
+python train.py train "$r/normal-field" --objective normal-field --steps 8
+python tests/joint_contributions.py "$r/pooled-field" "$r/pooled-field/role-contributions.json"
+python prepare.py evaluate "$r/pooled-field-dev" --checkpoint "$r/pooled-field/model.pt" --parent "$r/intrinsic-migrated-dev"
+python tests/joint_benchmark.py "$r/pooled-field-dev"
+```
+
+## Single retrieval and registered explanation training
+
+Before scoring this candidate, keep the same starting checkpoint, seed, 48 crops and preservation criteria. Compute ordered reference IDs and their differentiable distances together, and pass this same evidence to the template verifier. Use the same stable nearest-reference operation for all three roles. Train the deployed scalar against the same-observation reference only. Independent repeat scans supervise which of the retrieved explanations predicts the physical patch and its available mapped class. A teacher's absolute score on a different scan can also change with sampling density and scene normalization. The paired score target in the first two fits transfers that variation to the center without identifying its cause. The revised objective uses relative physical agreement and class predictive log loss on the peer. It removes the rolling-pair appearance objective, the rolling-pair geometry objective and direct cross-scan scalar regression in this fit. This architecture and supervision comparison keeps learning rates and exposure fixed.
