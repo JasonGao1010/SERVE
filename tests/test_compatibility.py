@@ -40,7 +40,7 @@ class PhysicalCompatibilityTests(unittest.TestCase):
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(516)
             verifier = train.TemplateVerifier(context=8, width=12)
-        verifier.compatibility = train.PhysicalCompatibility()
+        verifier.enable_joint_projection(classes=3)
         ids = torch.arange(4).expand(2, -1)
         measured = torch.arange(16, dtype=torch.float32).reshape(2, 8) / 8
         inputs = torch.linspace(-.3, .6, steps=42).reshape(2, 21)
@@ -49,7 +49,7 @@ class PhysicalCompatibilityTests(unittest.TestCase):
             inherited = verifier(inputs, ids)
             initial = verifier(inputs, ids, measured=measured, neighborhood=measured.flip(0))
             self.assertTrue(torch.equal(inherited, initial))
-            verifier.compatibility.coefficients[0, 1] = -.5
+            verifier.output.measured[0, 0, 1] = -.5
         recorded = []
         result = verifier(inputs, ids, measured=measured, neighborhood=measured.flip(0), record=recorded)
         row = recorded[0]
@@ -66,16 +66,16 @@ class PhysicalCompatibilityTests(unittest.TestCase):
         # readout, without using the inherited pair-match output as its normal target.
         verifier.zero_grad(set_to_none=True)
         row["anchored_logits"].sum().backward()
-        self.assertIsNone(verifier.match[-1].weight.grad)
-        self.assertGreater(verifier.compatibility.coefficients.grad.norm().item(), 0)
+        self.assertIsNone(verifier.output.learned.weight.grad)
+        self.assertGreater(verifier.output.measured.grad.norm().item(), 0)
         with torch.no_grad():
-            verifier.compatibility.coefficients[0, 9] = .4
+            verifier.output.measured[0, 0, 9] = .4
             shifted = verifier(inputs, ids, measured=measured, neighborhood=measured.flip(0))
             aligned = verifier(inputs, ids, measured=measured, neighborhood=measured)
             self.assertFalse(torch.equal(aligned, shifted))
         aligned = verifier(inputs, ids, measured=measured, neighborhood=measured)
         aligned.sum().backward()
-        self.assertGreater(verifier.compatibility.coefficients.grad.norm().item(), 0)
+        self.assertGreater(verifier.output.measured.grad.norm().item(), 0)
 
 
 @unittest.skipUnless(train.DEFAULT_CHECKPOINT.is_file(), "requires the initialized unified model")
@@ -110,7 +110,7 @@ class FullSceneInputsTests(unittest.TestCase):
         # Requesting either normal training probability never changes a point score.
         for changed in (False, True):
             if changed:
-                model.shortlist.verifier.compatibility.coefficients[0, 1] = .07
+                model.shortlist.verifier.output.measured[0, 0, 1] = .07
             baseline = model.predict(obs)["score"]
             diagnostic = {}
             replay = model.predict_measurements(obs, inputs, evidence=diagnostic, reference_context=context)["score"]

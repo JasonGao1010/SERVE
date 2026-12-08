@@ -365,6 +365,29 @@ class SharedScene(nn.Module):
         return a, g
 
 
+class ReferenceProjection(nn.Module):
+    """One two-output projection over hidden pair evidence and measured physical evidence.
+
+    The physical block contracts measurement features with three reference conditions
+    before the final sum. This order exactly represents the fitted legacy projection.
+    Both the response and routing rows can now use both feature blocks.
+    """
+
+    def __init__(self, learned):
+        super().__init__()
+        self.learned = learned
+        self.measured = nn.Parameter(torch.zeros(2, 3, 17))
+
+    def forward(self, hidden, physical=None, condition=None):
+        learned = self.learned(hidden)
+        if physical is None:
+            return learned, None, learned
+        # Preserve reduction order independently for each output, including when only
+        # the response row occupies the physical block in a migrated checkpoint.
+        contributions = torch.stack([((condition @ w) * physical).sum(2) for w in self.measured], dim=2)
+        return learned + contributions, contributions, learned
+
+
 class TemplateVerifier(nn.Module):
     def __init__(self, context, width=64):
         super().__init__()
@@ -381,6 +404,14 @@ class TemplateVerifier(nn.Module):
         self.match = nn.Sequential(nn.Linear(3 * width, width), nn.SiLU(), nn.Linear(width, 2))
         self.readout = nn.Sequential(nn.Linear(width + 2, width), nn.SiLU(), nn.Linear(width, 1))
 
+    def enable_joint_projection(self, classes):
+        # Move the original rank-two projection into the common pair output. Neither
+        # its parameter tensors nor their initialization are duplicated.
+        self.output = ReferenceProjection(self.match[2])
+        self.match = self.match[:2]
+        self.compatibility = PhysicalProfile()
+        self.relation = TemplateMeasure(classes, self.output.learned.in_features)
+
     def template_keys(self):
         return self.initial_keys + self.project(self.tokens)
 
@@ -392,40 +423,113 @@ class TemplateVerifier(nn.Module):
     def pooling_weights(self, z, keys, logits):
         return sum((logits + q).softmax(1) for q in self.context_logits(z, keys)) * 0.5
 
-    def relations(self, x, ids, query_delta=None, key_delta=None, *, measured=None, neighborhood=None, record=None):
+    def relation_inputs(self, x, ids, query_delta=None, key_delta=None):
         z = (x - self.mean) / self.scale
         q = self.query(z[:, :-4])
         keys = self.template_keys()[ids]
         if query_delta is not None:
             q = q + query_delta
             keys = keys + key_delta
+        return q, keys
+
+    def pair_state(self, x, ids, q, keys, *, measured=None, neighborhood=None, host_prob=None, record=None):
+        """Form the two coupled pair outputs and their measure from the same A/T/G state."""
+        z = (x - self.mean) / self.scale
         distance = self.distance(z[:, -4:, None])
         query = q[:, None, :].expand_as(keys)
-        pair = self.match(torch.cat((query * keys, keys - query, distance), dim=-1))
-        support = pair[:, :, 0]
-        attention = self.pooling_weights(z, keys, pair[:, :, 1])
-        if measured is not None:
-            base = support
-            correction = self.compatibility(measured, neighborhood, ids, z[:, -4:], q, keys)
-            support = base + correction
-            if record is not None:
-                # The inherited readout increases anomaly surprise as these responses rise.
-                # Use the opposite orientation for normal physical agreement.
-                prior = self.compatibility.agreement(measured, ids)
-                # Use the numerical clip of the physical persistence control. The same
-                # correction that raises deployed surprise lowers predicted future agreement.
-                physical_logit = torch.logit(prior.double(), eps=1.e-12).to(correction) - correction
-                record.append(dict(logits=-support, anchored_logits=physical_logit, physical_prior=prior,
-                                   correction=correction, base=-base, surprise=support, attention=attention, distance=x[:, -4:],
-                                   query=q, measured=measured, neighborhood=neighborhood, keys=keys))
-        return q, support, attention
+        interactions = torch.cat((query * keys, keys - query, distance), dim=-1)
+        hidden = self.match[1](self.match[0](interactions))
+        log_mass = None
+        if host_prob is not None:
+            features = self.relation.features(ids, host_prob, x[:, :-13], z[:, -4:],
+                                              self.compatibility, measured, neighborhood)
+            # Multiplicative modulation changes the original response and routing units.
+            # A zero log-scale leaves the existing activation exactly representable.
+            changes = (features @ self.relation.modulation).tanh()
+            hidden = hidden * changes[:, :, :-1].exp()
+            log_mass = changes[:, :, -1]
+        if hasattr(self, "output"):
+            physical = condition = None
+            if measured is not None:
+                physical = self.compatibility.design(measured, neighborhood, ids)
+                condition = torch.stack((torch.ones_like(z[:, -4:]), z[:, -4:],
+                                         F.cosine_similarity(q[:, None], keys, dim=2)), dim=2)
+            pair, observed, learned = self.output(hidden, physical, condition)
+        else:
+            pair = self.match[2](hidden)
+        surprise, relative = pair.unbind(2)
+        if log_mass is not None:
+            absolute = self.relation.logits(surprise)
+            log_mass = log_mass + self.relation.confidence.tanh() * F.logsigmoid(absolute)
+            relative = relative + log_mass
+        attention = self.pooling_weights(z, keys, relative)
+        if log_mass is None:
+            average = surprise.mean(1, keepdim=True)
+        else:
+            # Only relative mass enters this mean. Subtracting a shared log mass
+            # preserves its value when an absolute compatibility logit is extreme.
+            mass = (log_mass - log_mass.amax(1,keepdim=True)).exp()
+            average = ((mass / mass.mean(1, keepdim=True)) * surprise).mean(1, keepdim=True)
+        if measured is not None and record is not None:
+            prior = self.compatibility.agreement(measured, ids)
+            correction = observed[:, :, 0]
+            base = learned[:, :, 0]
+            physical_logit = torch.logit(prior.double(), eps=1.e-12).to(correction) - correction
+            entry = dict(logits=-surprise, anchored_logits=physical_logit, physical_prior=prior,
+                         correction=correction, base=-base, surprise=surprise, attention=attention,
+                         distance=x[:, -4:], query=q, measured=measured, neighborhood=neighborhood, keys=keys)
+            if log_mass is not None:
+                entry.update(semantic_match_logits=absolute, relation_mass=mass)
+            record.append(entry)
+        return surprise, attention, average
 
-    def forward(self, x, ids, query_delta=None, key_delta=None, *, measured=None, neighborhood=None, record=None):
-        q, support, attention = self.relations(x, ids, query_delta, key_delta, measured=measured,
-                                               neighborhood=neighborhood, record=record)
-        return self.readout(
-            torch.cat((q, (attention * support).sum(1, keepdim=True), support.mean(1, keepdim=True)), 1)
-        ).flatten()
+    def relations(self, x, ids, query_delta=None, key_delta=None, **inputs):
+        q, keys = self.relation_inputs(x, ids, query_delta, key_delta)
+        response, attention, _ = self.pair_state(x, ids, q, keys, **inputs)
+        return q, response, attention
+
+    def forward(self, x, ids, query_delta=None, key_delta=None, **inputs):
+        q, keys = self.relation_inputs(x, ids, query_delta, key_delta)
+        surprise, attention, average = self.pair_state(x, ids, q, keys, **inputs)
+        return self.readout(torch.cat((q, (attention * surprise).sum(1, keepdim=True), average), 1)).flatten()
+
+
+def enrolled_class_profiles(counts, global_counts):
+    """Class probabilities for a random enrolled draw given each reference identity."""
+    counts = torch.as_tensor(counts, dtype=torch.float64)
+    global_counts = torch.as_tensor(global_counts, dtype=torch.float64, device=counts.device)
+    if (counts.ndim != 2 or global_counts.shape != counts.shape[1:] or (counts < 0).any()
+            or (global_counts < 0).any() or global_counts.sum() <= 0):
+        raise ValueError("Expected nonnegative enrollment class counts and at least one mapped observation")
+    population = (global_counts + .5) / (global_counts.sum() + .5 * len(global_counts))
+    return ((counts + 8 * population) / (counts.sum(1, keepdim=True) + 8)).float()
+
+
+class TemplateMeasure(nn.Module):
+    """A reference's class and physical agreement conditions both matching and evidence pooling."""
+
+    def __init__(self, classes, width):
+        super().__init__()
+        self.register_buffer("classes", torch.full((512, classes), 1. / classes))
+        self.register_buffer("location", torch.zeros(()))
+        self.register_buffer("scale", torch.ones(()))
+        self.modulation = nn.Parameter(torch.zeros(7, width + 1))
+        self.confidence = nn.Parameter(torch.zeros(()))
+
+    def logits(self, surprise):
+        return (self.location - surprise) / self.scale
+
+    def features(self, ids, host_prob, context, distance, physical, measured, neighborhood):
+        profile = self.classes[ids]
+        a = 2 * (host_prob[:, None] * profile).sum(2) - 1
+        cells = context.reshape(len(context), 2, host_prob.shape[1] + 1)
+        coverage = cells[:, :, -1:]
+        # Occupied neighboring faces at the two spatial scales vote for the context class.
+        surrounding = (cells[:, :, :-1] * coverage).sum(1) / coverage.sum(1).clamp_min(1.e-12)
+        c = (2 * (surrounding[:, None] * profile).sum(2) - 1) * (coverage.sum(1) > 0)
+        g = 2 * physical.agreement(measured, ids) - 1
+        h = 2 * physical.agreement(neighborhood, ids) - 1
+        return torch.stack((a, c, g, h, a*g, c*h, distance.tanh()), dim=2)
 
 
 class MarginalReadout(nn.Module):
@@ -490,7 +594,8 @@ def shortlist_local(model, enc, context, ranges, ids, joint, error, physical, *,
             dq, dk, state = model.post_interaction(enc["atg"][block], ordered, context[block],
                                                    physical[block], ranges[block])
             response = model.shortlist.verifier(inputs, ordered, dq, dk, measured=enc["observed_support"][block],
-                                               neighborhood=enc["neighbor_support"][block], record=record)
+                                               neighborhood=enc["neighbor_support"][block],
+                                               host_prob=enc["host_prob"][block], record=record)
             states.append(state)
         else:
             response = model.shortlist.verifier(inputs, ordered)
@@ -749,6 +854,7 @@ class NativeR3(nn.Module):
         ranges = torch.linalg.vector_norm(sample["xyzi"][:, :3], dim=1)
         neighbors = torch.as_tensor(near, device=device, dtype=torch.long)
         probs = (-energy).softmax(1)
+        enc["host_prob"] = probs
         row_blocks = torch.arange(len(xyz), device=device).split(8192)
         # Compute the eight shared affinities once. Before verification these weights pool
         # observations, independent of template and score. The inherited spatial readout
@@ -851,29 +957,23 @@ def measured_support(xyz):
     return np.column_stack([cell_support(xyz, *occupied_cells(xyz, width)) for width in (0.35, 1.4)])
 
 
-class PhysicalCompatibility(nn.Module):
-    """Learn how observed support changes each existing verifier response on its own absolute scale."""
+class PhysicalProfile(nn.Module):
+    """A template’s enrolled physical profile supplies the measured block of the joint projection."""
 
     def __init__(self):
         super().__init__()
         self.register_buffer("profiles", torch.zeros(512, 8))
         self.register_buffer("scale", torch.ones(8))
-        # Constant, standardized log distance and query-key agreement condition
-        # the intercept and coefficient of each squared physical deviation.
-        self.coefficients = nn.Parameter(torch.zeros(3, 17))
 
     def agreement(self, measured, ids):
         residual = (measured[:, None] - self.profiles[ids]) / self.scale
         return (-0.5 * residual.square().mean(2)).exp()
 
-    def forward(self, measured, neighborhood, ids, distance, query, keys):
+    def design(self, measured, neighborhood, ids):
         means = self.profiles[ids]
         center_delta = (measured[:, None] - means) / self.scale
         neighbor_delta = (neighborhood[:, None] - means) / self.scale
-        physical = F.pad(torch.cat((center_delta.square(), neighbor_delta.square()), 2), (1, 0), value=1.)
-        relation = torch.stack((torch.ones_like(distance), distance,
-                                F.cosine_similarity(query[:, None], keys, dim=2)), dim=2)
-        return ((relation @ self.coefficients) * physical).sum(2)
+        return F.pad(torch.cat((center_delta.square(), neighbor_delta.square()), 2), (1, 0), value=1.)
 
 
 class ScanHierarchy(nn.Module):
@@ -940,7 +1040,7 @@ class FunctionPreservingATG(NativeR3):
         self.query_delta = nn.Linear(width + 1, 64)
         self.key_delta = nn.Linear(width + 1, 64)
         self.extension_readout = LearnableReadout(width)
-        self.shortlist.verifier.compatibility = PhysicalCompatibility()
+        self.shortlist.verifier.enable_joint_projection(classes)
         self.register_buffer("reference_prior", torch.full((4, 512), 1. / 512))
         for head in (*self.expansion.values(), self.query_delta, self.key_delta):
             nn.init.zeros_(head.weight)
@@ -968,6 +1068,7 @@ class FunctionPreservingATG(NativeR3):
             if key in ("appearance_memory.metric", "geometry_memory.metric", "joint_memory.transform"):
                 module, name = key.split(".")
                 key = f"{module}.parametrizations.{name}.original"
+            key = key.replace("shortlist.verifier.match.2.", "shortlist.verifier.output.learned.")
             state[key] = value
         model.load_state_dict(state, strict=True)
         return model.to(reference.input_mean.device).train(reference.training)
@@ -1039,10 +1140,22 @@ class FunctionPreservingATG(NativeR3):
 
 
 def restore_unified(model, state):
-    """Older unified exports predate the zero-initialized physical response correction."""
-    prefix = "shortlist.verifier.compatibility."
-    if not any(name.startswith(prefix) for name in state):
-        state = {**state, **{name: t for name, t in model.state_dict().items() if name.startswith(prefix)}}
+    """Migrate previous projections exactly; partially missing recent checkpoints remain invalid."""
+    prefix = "shortlist.verifier."
+    state = dict(state)
+    defaults = model.state_dict()
+    if prefix + "match.2.weight" in state:
+        for key in ("weight", "bias"):
+            state[prefix + "output.learned." + key] = state.pop(prefix + "match.2." + key)
+        measured = torch.zeros_like(defaults[prefix + "output.measured"])
+        previous = prefix + "compatibility.coefficients"
+        if previous in state:
+            measured[0].copy_(state.pop(previous))
+        else:
+            for key in ("compatibility.scale", "compatibility.profiles"):
+                state[prefix + key] = defaults[prefix + key]
+        state[prefix + "output.measured"] = measured
+        state.update({k: v for k, v in defaults.items() if k.startswith(prefix + "relation.")})
     model.load_state_dict(state, strict=True)
 
 
@@ -1275,6 +1388,300 @@ def save_unified(model, path, seed, steps, **details):
         temp.unlink(missing_ok=True)
 
 
+def fit_relation(destination, checkpoint, cohort, steps, seed, sampling=None, seconds=1800):
+    """Export the migrated parent, or fit its template relation on independent normal annotations."""
+    if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("Use a fresh relation output, nonnegative steps and a positive time budget")
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if saved.get("kind") != "function-preserving-atg" or saved.get("seed") != seed:
+        raise ValueError("Expected a unified checkpoint with the declared seed")
+    p.seed_all(seed)
+    model = FunctionPreservingATG(saved["native_width"], saved["classes"], saved["width"]).eval()
+    restore_unified(model, saved["model"])
+    destination.mkdir(parents=True)
+    if steps == 0:
+        objective = saved.get("objective")
+        if objective in ("normal-relation", "relation-initial"):
+            details = {
+                k: v
+                for k, v in saved.items()
+                if k
+                not in (
+                    "kind",
+                    "steps",
+                    "model",
+                    "seed",
+                    "classes",
+                    "width",
+                    "native_width",
+                    "source_sha256",
+                    "region_pooling",
+                )
+            }
+        else:
+            details = dict(objective="relation-initial", starting_checkpoint=p.digest(checkpoint))
+        save_unified(model, destination / "initial.pt", seed, int(saved["steps"]), **details)
+        return
+    sampling = sampling or saved.get("sampling", "mixed")
+    train_normal_relations(model, saved, destination, checkpoint, cohort, steps, seed, sampling, seconds)
+
+
+def train_normal_relations(model, saved, destination, checkpoint, cohort, steps, seed, sampling, seconds):
+    """Fit the pair projection and its measure. Frozen inputs come from the full deployment scans."""
+    import tail
+
+    started = time.perf_counter()
+    manifest = json.loads(cohort.with_suffix(".json").read_text())
+    parent_digest = p.digest(checkpoint)
+    continuing = saved.get("objective") == "normal-relation"
+    source_digest = (
+        saved.get("cohort_source", saved.get("starting_checkpoint", parent_digest))
+        if (continuing or saved.get("objective") == "relation-initial")
+        else parent_digest
+    )
+    cohort_digest = p.digest(cohort)
+    if continuing and cohort_digest != saved.get("cohort_sha256"):
+        raise ValueError("Continuing a relation fit requires the original sampled observations and targets")
+    if manifest["checkpoint"] != source_digest:
+        raise ValueError("Cached query/keys must come from the declared parent of this relation fit")
+    with np.load(cohort) as archive:
+        data = {k: archive[k] for k in archive.files}
+    split = data["split"]
+    if set(np.unique(split)) != {0, 1, 2} or any(
+        set(data["frame"][split == i]) & set(data["frame"][split == j]) for i, j in [(0, 1), (0, 2), (1, 2)]
+    ):
+        raise ValueError("Enrollment, fitting and validation need disjoint normal source frames")
+    verifier = model.shortlist.verifier
+    relation = verifier.relation
+    counts = data.pop("enroll_class_counts")
+    population = data.pop("enroll_global_class_counts")
+    if not np.array_equal(counts.sum(0), 4 * population):
+        raise ValueError("Enrollment votes must use all four actual reference identities")
+    relation.classes.copy_(enrolled_class_profiles(counts, population))
+    arrays = {k: torch.from_numpy(v) for k, v in data.items()}
+    ids = arrays["ids"]
+    labels = arrays["label"].long()
+    # Calibrate location, scale and mean agreement from separate enrollment scans.
+    # Weight its representative per-frame draws by the known number of eligible returns.
+    enrollment = np.flatnonzero((split == 0) & data["ordinary"] & (data["label"] >= 0))
+    values = arrays["surprise"][enrollment].double()
+    y = relation.classes[ids[enrollment], labels[enrollment, None]].double()
+    weight = arrays["ordinary_weight"][enrollment].double()
+    weight = (weight / weight.sum())[:, None] / ids.shape[1]
+    center = (weight * values).sum()
+    scale = (weight * (values - center).square()).sum().sqrt()
+    level = (weight * y).sum()
+    if scale <= 0 or not 0 < level < 1:
+        raise ValueError("Insufficient variation among normal enrollment responses")
+    relation.location.copy_(center + scale * level.logit())
+    relation.scale.copy_(scale)
+
+    def forward(rows, *, details=False):
+        x, query, keys, candidates, measured, neighborhood, appearance = (
+            arrays[k][rows] for k in ("x", "query", "keys", "ids", "measured", "neighborhood", "host_prob")
+        )
+        surprise, attention, average = verifier.pair_state(
+            x, candidates, query, keys, measured=measured, neighborhood=neighborhood, host_prob=appearance
+        )
+        logits = relation.logits(surprise)
+        profiles = relation.classes[candidates]
+        # Rows without a mapping enter the coverage report only. Use a valid
+        # gather index there, then exclude them from every label-scored mean.
+        source_label = labels[rows].clamp_min(0)
+        expected = profiles.gather(2, source_label[:, None, None].expand(-1, 4, 1)).squeeze(2)
+        predicted = (attention[:, :, None] * profiles).sum(1)
+        absolute_loss = F.binary_cross_entropy_with_logits(logits, expected, reduction="none").mean(1)
+        class_loss = -predicted.gather(1, source_label[:, None]).squeeze(1).log()
+        # On verified revisits, a random enrolled class draw must agree with the
+        # independently labeled partner and its measured surface must match as well.
+        peer_observed = arrays["peer_valid"][rows] & (arrays["peer_label"][rows] >= 0)
+        peer_classes = arrays["peer_label"][rows].long().clamp_min(0)
+        peer_agreement = profiles.gather(2, peer_classes[:, None, None].expand(-1, 4, 1)).squeeze(2)
+        observed = verifier.compatibility.agreement(arrays["peer_measured"][rows], candidates)
+        joint_target = peer_agreement * observed
+        # log(sigmoid(logits)*p_physical) in double precision avoids clipping
+        # the range of the deployed semantic agreement or its gradients.
+        log_joint = (
+            F.logsigmoid(logits.double()) + arrays["physical_prior"][rows].double().clamp_min(1.0e-30).log()
+        )
+        log_complement = (-torch.expm1(log_joint)).clamp_min(1.0e-30).log()
+        joint_loss = -(joint_target * log_joint + (1 - joint_target) * log_complement).mean(1)
+        if not details:
+            denominator = peer_observed.sum().clamp_min(1)
+            return absolute_loss.mean() + class_loss.mean() + (joint_loss * peer_observed).sum() / denominator
+        combined = torch.cat((query, (attention * surprise).sum(1, keepdim=True), average), 1)
+        raw = verifier.readout(combined).flatten()
+        terms = []
+        model.shortlist.integrate(raw, raw.new_zeros(len(raw), 4), model.extension_readout, term_blocks=terms)
+        centered_prediction = logits.sigmoid() - logits.sigmoid().mean(1, keepdim=True)
+        centered_target = expected - expected.mean(1, keepdim=True)
+        return dict(
+            absolute=absolute_loss,
+            category=class_loss,
+            joint=joint_loss,
+            peer=peer_observed,
+            within=(centered_prediction - centered_target).square().mean(1),
+            correct=predicted.argmax(1) == labels[rows],
+            term=terms[0][:, 2],
+            surprise=surprise,
+            attention=attention,
+        )
+
+    fit = (split == 1) & (data["label"] >= 0)
+    ordinary = np.flatnonzero(fit & data["ordinary"])
+    hard_flags = ("active", "boundary", "high", "discordant")
+    cases = [np.flatnonzero(fit & data[k]) for k in hard_flags]
+    if not len(ordinary) or any(not len(v) for v in cases):
+        raise ValueError("Requested normal training strata are empty")
+    # A stratified without-replacement panel supplies exact inclusion probabilities.
+    # The ordinary outcome uses only the random sample, weighted by its sampling design.
+    held = np.flatnonzero(split == 2)
+    inclusion = tail.inclusion_probability(data, manifest["frames"])
+
+    @torch.no_grad()
+    def validate():
+        parts = [forward(row, details=True) for row in np.array_split(held, math.ceil(len(held) / 1024))]
+        predictions = {k: torch.cat([part[k] for part in parts]).numpy() for k in parts[0]}
+        summaries = {}
+        for k in ("ordinary", *hard_flags, "sparse", "rough", "ambiguous", "rare", "wrong"):
+            keep = data[k][held]
+            mapped = keep & (data["label"][held] >= 0)
+            paired = keep & predictions["peer"]
+            mass = data["ordinary_weight"][held] if k == "ordinary" else 1 / inclusion[held]
+
+            def mean(v, mask):
+                return float(np.average(v[mask], weights=mass[mask])) if mask.any() else None
+
+            summaries[k] = dict(
+                centers=int(keep.sum()),
+                mapped=int(mapped.sum()),
+                witnessed=int(paired.sum()),
+                bce=mean(predictions["absolute"], mapped),
+                class_nll=mean(predictions["category"], mapped),
+                class_accuracy=mean(predictions["correct"], mapped),
+                joint_bce=mean(predictions["joint"], paired),
+                within_set_mse=mean(predictions["within"], mapped),
+                active=mean(predictions["term"] > 0, keep),
+                mean_term=mean(predictions["term"], keep),
+            )
+        errors = {
+            k: float(np.max(np.abs(predictions[k] - data[k][held]))) for k in ("surprise", "attention", "term")
+        }
+        return summaries, errors
+
+    model.requires_grad_(False)
+    parameters = {k: v for k, v in verifier.named_parameters() if k.startswith(("relation.", "output."))}
+    for v in parameters.values():
+        v.requires_grad_(True)
+    initial = {k: v.detach().clone() for k, v in parameters.items()}
+    before, errors = validate()
+    # CPU vs full-scan GPU can differ at single-precision rounding scale.
+    if not continuing and (
+        errors["surprise"] > 0.001 or errors["attention"] > 0.0001 or errors["term"] > 0.0001
+    ):
+        raise ValueError(f"Cached full-scan verifier could not be replayed: {errors}")
+    optimizer = torch.optim.Adam(parameters.values(), lr=0.001)
+    ordinary_rng, comparison_rng = [np.random.default_rng([seed, 8021, i]) for i in (0, 1)]
+    if continuing:
+        optimizer.load_state_dict(saved["optimizer_state"])
+        ordinary_rng.bit_generator.state = saved["ordinary_rng"]
+        comparison_rng.bit_generator.state = saved["comparison_rng"]
+    selected = []
+    grad = {}
+    history = []
+    optimizer_start = time.perf_counter()
+    for step in range(steps):
+        common = ordinary_rng.choice(ordinary, 128)
+        others = (
+            comparison_rng.choice(ordinary, 128)
+            if sampling == "ordinary"
+            else np.concatenate([comparison_rng.choice(pool, 32) for pool in cases])
+        )
+        rows = np.concatenate((common, others))
+        selected.append(rows)
+        optimizer.zero_grad(set_to_none=True)
+        loss = forward(rows)
+        loss.backward()
+        nn.utils.clip_grad_norm_(parameters.values(), 5.0, error_if_nonfinite=True)
+        for k, v in parameters.items():
+            if v.grad is not None:
+                grad[k] = max(grad.get(k, 0.0), float(v.grad.norm()))
+        optimizer.step()
+        history.append(float(loss.detach()))
+        if time.perf_counter() - optimizer_start >= seconds:
+            break
+    optimization = time.perf_counter() - optimizer_start
+    after, movement = validate()
+    rows = np.concatenate(selected)
+    updates = {k: float((v.detach() - initial[k]).norm()) for k, v in parameters.items()}
+    physical_change = (verifier.output.measured.detach() - initial["output.measured"]).flatten(1).norm(dim=1)
+    # The trained output projection and measure have separate roles. Disable each
+    # parameter group in turn while evaluating the same held-out scan observations.
+    diagnostic = {}
+    for group in ("relation.", "output."):
+        original = {k: v.detach().clone() for k, v in parameters.items() if k.startswith(group)}
+        with torch.no_grad():
+            for k in original:
+                parameters[k].copy_(initial[k])
+            diagnostic["reset_" + group[:-1]], _ = validate()
+            for k, v in original.items():
+                parameters[k].copy_(v)
+    save_unified(
+        model,
+        destination / "model.pt",
+        seed,
+        int(saved["steps"]) + len(history),
+        objective="normal-relation",
+        sampling=sampling,
+        starting_checkpoint=parent_digest,
+        cohort_source=source_digest,
+        cohort_sha256=cohort_digest,
+        optimizer_state=optimizer.state_dict(),
+        ordinary_rng=ordinary_rng.bit_generator.state,
+        comparison_rng=comparison_rng.bit_generator.state,
+    )
+    p.write_json(
+        destination / "fit.json",
+        dict(
+            steps=len(history),
+            requested_steps=steps,
+            time_limit=seconds,
+            sampling=sampling,
+            seed=seed,
+            batch=256,
+            enrollment_class_mean=float(level),
+            response_loc=float(relation.location),
+            response_scale=float(relation.scale),
+            ordinary_fit=int(len(ordinary)),
+            strata=dict(zip(hard_flags, map(len, cases))),
+            draws=len(rows),
+            unique_centers=int(len(np.unique(rows))),
+            witnessed_draws=int((data["peer_valid"][rows] & (data["peer_label"][rows] >= 0)).sum()),
+            draw_strata={
+                k: int(data[k][rows].sum()) for k in (*hard_flags, "ordinary", "wrong", "rare", "ambiguous")
+            },
+            trained_parameters=sum(v.numel() for v in parameters.values()),
+            update_l2=updates,
+            max_clipped_gradient=grad,
+            physical_row_update_l2=physical_change.tolist(),
+            before=before,
+            after=after,
+            controls=diagnostic,
+            initial_replay_errors=None if continuing else errors,
+            start_vs_anchor=errors,
+            max_change=movement,
+            training_loss=history,
+            optimizer_seconds=optimization,
+            elapsed_seconds=time.perf_counter() - started,
+            parent=parent_digest,
+            cohort_source=source_digest,
+            optimizer="Adam",
+            learning_rate=0.001,
+            gradient_clip=5.0,
+        ),
+    )
+
+
 def fit_unified(destination, seed, steps, seconds, checkpoint=None):
     """Fit one stage with fixed reference identities on real normal observations from the optimizer split."""
     if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
@@ -1307,7 +1714,9 @@ def fit_unified(destination, seed, steps, seconds, checkpoint=None):
     if not torch.all(widths > 0):
         raise ValueError("Invalid source distance widths")
     # Only the active three scans and their current crop are retained. The host is frozen.
-    model.shortlist.verifier.compatibility.requires_grad_(False)
+    # The historical objectives updated neither a measured block nor semantic modulation.
+    model.shortlist.verifier.output.measured.requires_grad_(False)
+    model.shortlist.verifier.relation.requires_grad_(False)
     parameters = {k: v for k, v in model.named_parameters() if v.requires_grad}
     optimizer = torch.optim.SGD(parameters.values(), lr=1.e-3)
     initial = {k: v.detach().cpu().clone() for k, v in parameters.items()}
@@ -1680,11 +2089,11 @@ def fit_compatibility(destination, seed, steps, seconds, checkpoint, *, export_p
     # original verifier readout. The encoder and actual post-retrieval query and keys
     # can learn through the same live response used by that readout at deployment.
     prefixes = ("hierarchy.", "interaction.", "edge_attention.", "role", "template_identity", "template_pool", "bank_projection.",
-                "blind_", "query_delta.", "key_delta.", "shortlist.verifier.match.", "shortlist.verifier.compatibility.")
+                "blind_", "query_delta.", "key_delta.", "shortlist.verifier.match.", "shortlist.verifier.output.")
     params = {k: v for k, v in model.named_parameters() if k.startswith(prefixes)}
     for name, v in model.named_parameters():
         v.requires_grad_(name in params)
-    physical = model.shortlist.verifier.compatibility.coefficients
+    physical = model.shortlist.verifier.output.measured
     remaining = [v for v in params.values() if v is not physical]
     opt = torch.optim.Adam([dict(params=[physical], lr=.002), dict(params=remaining, lr=.0001)])
     initial = {k: v.detach().clone() for k,v in params.items()}
@@ -1699,6 +2108,8 @@ def fit_compatibility(destination, seed, steps, seconds, checkpoint, *, export_p
             loss = F.binary_cross_entropy_with_logits(logits, target)
             opt.zero_grad(set_to_none=True)
             loss.backward()
+            if physical.grad is not None:
+                physical.grad[1].zero_()
             nn.utils.clip_grad_norm_(params.values(), 5., error_if_nonfinite=True)
             for name, v in params.items():
                 if v.grad is not None:
@@ -1725,7 +2136,9 @@ def fit_compatibility(destination, seed, steps, seconds, checkpoint, *, export_p
         identical_centers_ordered_templates_and_targets=True, full_scan_native_retrieval_and_context_verified=True,
         before=before, after=after,
         train_bce=losses, group_update_l2={k: math.sqrt(v) for k,v in updates.items()}, max_clipped_gradient=gradient,
-        parameter_count=sum(v.numel() for v in params.values()), physical_coefficients=physical.detach().cpu().tolist(),
+        # Those objectives depend only on the absolute physical row.
+        parameter_count=sum(v.numel() for v in params.values()) - physical[1].numel(),
+        physical_coefficients=physical[0].detach().cpu().tolist(),
         optimizer="Adam", coefficient_learning_rate=.002, backbone_learning_rate=.0001, gradient_clip=5.))
 
 
@@ -2110,6 +2523,35 @@ def _fit_witness_models(dataset_path, result_path, seeds, steps, batch, template
     return result
 
 
+def fit_tail_semantic_control(design, target):
+    """Fit shared slopes for absolute class agreement and an observed normal-class mixture."""
+    from scipy.optimize import minimize
+    from scipy.special import expit
+
+    # Each template proposes a class distribution learned on separate enrollment
+    # frames. The measured class selects that distribution's probability target.
+    # Normalizing the four sigmoid supports gives mixture weights for the actual class.
+    n, k, dim = design.shape
+    x = design.reshape(-1, dim).astype(np.float64)
+    t = target.astype(np.float64)
+    def objective(theta):
+        z = (x @ theta).reshape(n, k)
+        q = expit(z).clip(1.e-15, 1-1.e-15)
+        supported = (q*t).sum(1, keepdims=True)
+        total = q.sum(1, keepdims=True)
+        absolute = (np.logaddexp(0., z) - t*z).mean()
+        mixture = -np.log(supported/total).mean()
+        delta = (q-t)/k + q*(1-q)*(1/total - t/supported)
+        gradient = x.T @ delta.reshape(-1)/n
+        gradient[1:] += .002*theta[1:]
+        return absolute + mixture + .001 * (theta[1:] @ theta[1:]), gradient
+    result = minimize(objective, np.zeros(dim), jac=True, method="L-BFGS-B",
+                      options=dict(maxiter=200, ftol=1.e-12, gtol=1.e-7))
+    if not result.success:
+        raise ValueError(f"Semantic control optimization failed: {result.message}")
+    return result.x
+
+
 class ProfileControl(nn.Module):
     """Predict each production target with or without the retrieved key, at equal capacity."""
     def __init__(self, inputs, key_size):
@@ -2444,13 +2886,17 @@ if __name__ == "__main__":
     )
     train.add_argument("destination", nargs="?", type=Path, default=p.ROOT / "assets/runs/candidate")
     train.add_argument("--method", choices=("unified",), default="unified", help=argparse.SUPPRESS)
-    train.add_argument("--steps", type=int, default=65536, help="Use 0 to export the initialized model")
+    train.add_argument("--steps", type=int, help="Use 0 to export the initialization; default 80 for relation, 65536 otherwise")
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--export-pairs", action="store_true", help="Export aligned verifier inputs for fitted controls")
+    train.add_argument("--cohort", type=Path, default=p.ROOT/"assets/runs/normal-tail/cohort.npz",
+                       help="Full-scan normal relation observations for the relation objective")
+    train.add_argument("--sampling", choices=("ordinary","mixed"),
+                       help="Pure probability sample or half probability/half difficult normal queries for relation training")
     score = commands.add_parser("evaluate", help="Evaluate on fixed Dev-192 with sampled normal calibration")
     score.add_argument("destination", nargs="?", type=Path, default=p.ROOT / "assets/runs/evaluation")
     score.add_argument("--parent", type=Path, help="Completed parent evaluation for paired comparisons")
@@ -2493,10 +2939,17 @@ if __name__ == "__main__":
         objective = args.objective
         if objective is None and args.checkpoint is not None:
             saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-            if saved.get("steps", 0) > 0 and saved.get("objective") not in ("normal-compatibility", "anchored-compatibility"):
+            if saved.get("objective") in ("normal-relation", "relation-initial"):
+                objective = "relation"
+            elif saved.get("steps", 0) > 0 and saved.get("objective") not in ("normal-compatibility", "anchored-compatibility"):
                 objective = "inherited"
             del saved
-        if objective in (None, "compatibility", "anchored-compatibility"):
+        if args.steps is None:
+            args.steps = 80 if objective == "relation" else 65536
+        if objective == "relation":
+            checkpoint = args.checkpoint or p.ROOT/"assets/runs/compatibility-anchored/model.pt"
+            fit_relation(args.destination, checkpoint, args.cohort, args.steps, args.seed, args.sampling, args.seconds)
+        elif objective in (None, "compatibility", "anchored-compatibility"):
             fit_compatibility(args.destination, args.seed, args.steps, args.seconds, args.checkpoint,
                               export_pairs=args.export_pairs, anchored=objective == "anchored-compatibility")
         else:
