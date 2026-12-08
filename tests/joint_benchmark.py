@@ -6,9 +6,11 @@ from threadpoolctl import threadpool_limits
 from response_comparison import paired_scores, measure, p
 
 
-def compare(run):
+def compare(run, matched=None):
     root = run.parent
     paths = {"historical":"unified-init-dev","intrinsic":"intrinsic-migrated-dev","field":run.name}
+    if matched is not None:
+        paths = {"matched":matched,"field":run.name}
     ap,hits,ids,_,n,_ = paired_scores(root,paths)
     scans = p.Scans()
     labels = [r["targets"][r["targets"]>=0] for r in scans]
@@ -20,18 +22,20 @@ def compare(run):
     recall = {key:p.resampled_strict_recall(np.load(root/path/"scores.npy",mmap_mode="r"),labels,slices,draws)
               for key,path in paths.items()}
     out = {}
-    for ref in ("historical","intrinsic"):
+    for ref in (key for key in paths if key != "field"):
         sets = {}
         for budget,mask in hits["field"].items():
             before = np.unique(ids[hits[ref][budget] & (ids>0)])
             after = np.unique(ids[mask & (ids>0)])
             sets[budget] = dict(gained=np.setdiff1d(after,before).tolist(),lost=np.setdiff1d(before,after).tolist())
         out[ref] = dict(ap=measure(ap["field"]-ap[ref]),strict_recall=measure(recall["field"]-recall[ref]),instances=sets)
-    p.write_json(run/"two-references.json",out)
+    p.write_json(run/("matched-reference.json" if matched else "two-references.json"),out)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run",type=Path)
+    parser.add_argument("--matched", help="Compare with a matched research endpoint from the same runs directory")
+    args = parser.parse_args()
     with threadpool_limits(limits=1):
-        compare(parser.parse_args().run)
+        compare(args.run, args.matched)
