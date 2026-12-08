@@ -292,16 +292,27 @@ def summarize(path):
 
 
 @torch.inference_mode()
-def collect(output, checkpoint):
+def collect(output, checkpoint, extend=None):
     groups, records = frames()
     p.configure_runtime()
     started = time.perf_counter()
     model, host = train.load_model(checkpoint), p.FrozenHost()
     out = Path(output)
-    out.mkdir(exist_ok=False, parents=True)
     chunks, report = [], []
     enroll = np.zeros((512, model.classes), dtype=np.int64)
     global_counts = np.zeros(model.classes, dtype=np.int64)
+    if extend is not None:
+        source = json.loads((extend / "cohort.json").read_text())
+        if source["checkpoint"] != p.digest(checkpoint) or list(groups) != source["eligible_role_groups"]:
+            raise ValueError("Extension requires the original sampler, model and enrolled population")
+        with np.load(extend / "cohort.npz") as original:
+            enroll = original["enroll_class_counts"]
+            global_counts = original["enroll_global_class_counts"]
+        later = [i for i, _ in p.normal_populations()[1] if i > max(groups[2])]
+        if later != [319, 329, 339, 349]:
+            raise ValueError("The fixed four later probe frames changed")
+        groups = ([], [], later)
+    out.mkdir(exist_ok=False, parents=True)
     for split, group in enumerate(groups):
         for f in group:
             raw = p.read_normal_record(records[f])
@@ -463,7 +474,10 @@ if __name__ == "__main__":
     parser.add_argument("--report", type=Path, help="Fresh output path for a paired readout comparison")
     parser.add_argument("--calibration-report", type=Path, help="Optional original sequence-201 threshold and checkpoint record")
     parser.add_argument("--label-coverage", action="store_true", help="Audit the pre-210 fit-label populations")
+    parser.add_argument("--extend", type=Path, help="Capture the later probe frames using the original cohort's enrollment")
     args = parser.parse_args()
+    if args.extend and (args.summary or args.readout_check or args.label_coverage):
+        parser.error("Extension captures a new held-only cohort")
     if args.label_coverage:
         if args.summary or args.readout_check:
             parser.error("Choose one cohort analysis")
@@ -475,4 +489,4 @@ if __name__ == "__main__":
     elif args.summary:
         summarize(args.output)
     else:
-        collect(args.output,args.checkpoint)
+        collect(args.output,args.checkpoint,args.extend)

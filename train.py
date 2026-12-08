@@ -397,6 +397,70 @@ class ReferenceProjection(nn.Module):
 
 
 RESPONSE_MODES = ("full", "common", "contrast", "routing", "contrast-routing")
+INTRINSIC = "intrinsic"
+
+
+class CenteredUtility(nn.Module):
+    """A scalar utility on the four candidates with a fixed inherited level and route.
+
+    Over the reals the response is mean(base) + utility - mean(utility). Evaluate
+    that centering about the original four responses to preserve the FP32 function
+    of already fitted contrast checkpoints, including near ranking and clipping ties.
+    """
+
+    def __init__(self, source):
+        super().__init__()
+        self.measured = nn.Parameter(source.measured[0].detach().flatten()[1:].clone())
+        self.weight = nn.Parameter(source.learned.weight[0].detach().clone())
+        self.register_buffer("level_and_route", source.anchor_weight)
+        self.register_buffer("offset", source.anchor_bias)
+        self.register_buffer("level_physical", source.anchor_measured[0].clone())
+        if torch.count_nonzero(source.anchor_measured[1]):
+            self.register_buffer("route_physical", source.anchor_measured[1].clone())
+        if (not torch.equal(source.learned.weight[1], source.anchor_weight[1])
+                or not torch.equal(source.learned.bias[1], source.anchor_bias[1])
+                or not torch.equal(source.measured[1], source.anchor_measured[1])):
+            # Legacy host-free calls use the raw routing row. Production contrast
+            # fits leave this row equal to the inherited route and share its storage.
+            self.register_buffer("raw_route", torch.cat((source.learned.weight[1], source.learned.bias[1:],
+                                                         source.measured[1].flatten())).detach())
+        # These two constant utility terms cancel under centering over the reals.
+        # Carry their inherited values solely to reproduce addition rounding.
+        self.register_buffer("constant", torch.stack((source.learned.bias[0], source.measured[0, 0, 0])).detach())
+
+    def forward(self, hidden, modulated, physical, condition, *, centered=True):
+        design = torch.cat((self.constant[1:], self.measured)).reshape(3, 17)
+        if not centered:
+            route_weight, route_bias = self.level_and_route[1], self.offset[1:]
+            route_physical = getattr(self, "route_physical", None)
+            if hasattr(self, "raw_route"):
+                route_weight, route_bias, coefficients = self.raw_route.split((self.weight.numel(), 1, 51))
+                route_physical = coefficients.reshape(3, 17)
+            pair = F.linear(hidden, torch.stack((self.weight, route_weight)),
+                            torch.cat((self.constant[:1], route_bias)))
+            learned, route = pair.unbind(2)
+            if physical is None:
+                return learned, route, None, learned
+            observed = ((condition @ design) * physical).sum(2)
+            if route_physical is not None:
+                route = route + ((condition @ route_physical) * physical).sum(2)
+            return learned + observed, route, observed, learned
+
+        level, route = F.linear(hidden, self.level_and_route, self.offset).unbind(2)
+        # Keep the original matrix product width for reproducible CPU/CUDA GEMM.
+        # Padding has no learned coefficient or route, and only column zero is read.
+        weight = F.pad(self.weight[None], (0, 0, 0, 1))
+        bias = F.pad(self.constant[:1], (0, 1))
+        learned = F.linear(modulated, weight, bias)[:, :, 0]
+        observed = torch.zeros_like(learned)
+        if physical is not None:
+            level = level + ((condition @ self.level_physical) * physical).sum(2)
+            if hasattr(self, "route_physical"):
+                route = route + ((condition @ self.route_physical) * physical).sum(2)
+            observed = ((condition @ design) * physical).sum(2)
+        change = (learned + observed) - level
+        response = level + (change - change.mean(1, keepdim=True))
+        return response, route, observed, learned
 
 
 class TemplateVerifier(nn.Module):
@@ -433,6 +497,19 @@ class TemplateVerifier(nn.Module):
         self.output.register_buffer("anchor_bias", self.output.learned.bias.detach().clone())
         self.output.register_buffer("anchor_measured", self.output.measured.detach().clone())
 
+    def use_centered_utility(self):
+        if self.response_mode == "full":
+            if self.relation.modulation.any() or self.relation.confidence.any():
+                raise ValueError("Learned full response and routing cannot migrate to a fixed-route utility")
+            self.constrain_response("contrast")
+        if self.response_mode != "contrast":
+            raise ValueError("Only a fixed-route contrast can migrate to the centered utility")
+        self.output = CenteredUtility(self.output)
+        self.relation.modulation = nn.Parameter(self.relation.modulation[:, :-1].detach().clone())
+        del self.relation.confidence
+        self.response_mode = INTRINSIC
+        self.response_mode_id.fill_(len(RESPONSE_MODES))
+
     def template_keys(self):
         return self.initial_keys + self.project(self.tokens)
 
@@ -461,13 +538,17 @@ class TemplateVerifier(nn.Module):
         interactions = torch.cat((query * keys, keys - query, distance), dim=-1)
         hidden = self.match[1](self.match[0](interactions))
         initial_hidden = hidden
+        intrinsic = getattr(self, "response_mode", None) == INTRINSIC
         log_mass = None
         if host_prob is not None:
             features = self.relation.features(ids, host_prob, x[:, :-13], z[:, -4:],
                                               self.compatibility, measured, neighborhood)
             # Multiplicative modulation changes the original response and routing units.
             # A zero log-scale leaves the existing activation exactly representable.
-            changes = (features @ self.relation.modulation).tanh()
+            modulation = self.relation.modulation
+            if intrinsic:
+                modulation = F.pad(modulation, (0, 1))
+            changes = (features @ modulation).tanh()
             hidden = hidden * changes[:, :, :-1].exp()
             log_mass = changes[:, :, -1]
         if hasattr(self, "output"):
@@ -476,11 +557,21 @@ class TemplateVerifier(nn.Module):
                 physical = self.compatibility.design(measured, neighborhood, ids)
                 condition = torch.stack((torch.ones_like(z[:, -4:]), z[:, -4:],
                                          F.cosine_similarity(q[:, None], keys, dim=2)), dim=2)
-            pair, observed, learned = self.output(hidden, physical, condition)
+            if intrinsic:
+                surprise, relative, correction, base = self.output(initial_hidden, hidden, physical, condition,
+                                                                    centered=host_prob is not None)
+            else:
+                pair, observed, learned = self.output(hidden, physical, condition)
+                if record is not None and measured is not None:
+                    correction, base = observed[:, :, 0], learned[:, :, 0]
         else:
             pair = self.match[2](hidden)
-        surprise, relative = pair.unbind(2)
-        if log_mass is not None:
+        if not intrinsic:
+            surprise, relative = pair.unbind(2)
+        if intrinsic and host_prob is not None:
+            log_mass = torch.zeros_like(relative)
+            absolute = self.relation.logits(surprise)
+        elif log_mass is not None:
             mode = self.response_mode
             if mode == "full":
                 route_response = surprise
@@ -516,8 +607,6 @@ class TemplateVerifier(nn.Module):
             average = ((mass / mass.mean(1, keepdim=True)) * surprise).mean(1, keepdim=True)
         if measured is not None and record is not None:
             prior = self.compatibility.agreement(measured, ids)
-            correction = observed[:, :, 0]
-            base = learned[:, :, 0]
             physical_logit = torch.logit(prior.double(), eps=1.e-12).to(correction) - correction
             entry = dict(logits=-surprise, anchored_logits=physical_logit, physical_prior=prior,
                          correction=correction, base=-base, surprise=surprise, attention=attention,
@@ -1189,7 +1278,15 @@ def restore_unified(model, state):
     state = dict(state)
     mode_id = state.get(prefix + "response_mode_id")
     if mode_id is not None:
-        model.shortlist.verifier.constrain_response(RESPONSE_MODES[int(mode_id)])
+        verifier = model.shortlist.verifier
+        if int(mode_id) == len(RESPONSE_MODES):
+            verifier.use_centered_utility()
+            for key in ("route_physical", "raw_route"):
+                value = state.get(prefix + "output." + key)
+                if value is not None:
+                    verifier.output.register_buffer(key, torch.empty_like(value))
+        else:
+            verifier.constrain_response(RESPONSE_MODES[int(mode_id)])
     defaults = model.state_dict()
     if prefix + "match.2.weight" in state:
         for key in ("weight", "bias"):
@@ -1450,7 +1547,22 @@ def fit_relation(destination, checkpoint, cohort, steps, seed, sampling=None, se
     controlled = (mode is not None or draw_seed is not None or verifier.response_mode != "full" or
                   saved.get("fit_threads", 1 if "draw_seed" in saved else None) == 1)
     mode = mode or verifier.response_mode
-    if mode != verifier.response_mode:
+    converting = mode == INTRINSIC and verifier.response_mode != INTRINSIC
+    if converting:
+        if verifier.response_mode == "full" and saved.get("objective") not in ("relation-initial", "anchored-compatibility"):
+            raise ValueError("The centered utility requires a physical initialization or fitted fixed-route contrast")
+        verifier.use_centered_utility()
+        if "optimizer_state" in saved:
+            # Retain the moments of each surviving coordinate and the original
+            # sampler state, so the migrated trained checkpoint supports resume.
+            old = saved["optimizer_state"]
+            moments = {}
+            selectors = (lambda x: x[0].flatten()[1:], lambda x: x[0], lambda x: x[:, :-1])
+            for new_id, (old_id, select) in enumerate(zip((0, 1, 3), selectors)):
+                moments[new_id] = {k: select(v).clone() if v.ndim else v
+                                   for k, v in old["state"][old_id].items()}
+            saved["optimizer_state"] = dict(state=moments, param_groups=[dict(old["param_groups"][0], params=[0, 1, 2])])
+    elif mode != verifier.response_mode:
         if saved.get("objective") not in ("anchored-compatibility", "relation-initial"):
             raise ValueError("Constrained relations must start at the untrained physical anchor")
         if verifier.relation.modulation.any() or verifier.relation.confidence.any():
@@ -1484,6 +1596,8 @@ def fit_relation(destination, checkpoint, cohort, steps, seed, sampling=None, se
         if controlled:
             details["draw_seed"] = draw_seed
             details["fit_threads"] = 1
+        if converting:
+            details["projection_source"] = p.digest(checkpoint)
         save_unified(model, destination / "initial.pt", seed, int(saved["steps"]), **details)
         return
     sampling = sampling or saved.get("sampling", "mixed")
@@ -1745,7 +1859,9 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
                  for k, value in changes.items()}
     rows = np.concatenate(selected)
     updates = {k: float((v.detach() - initial[k]).norm()) for k, v in parameters.items()}
-    physical_change = (verifier.output.measured.detach() - initial["output.measured"]).flatten(1).norm(dim=1)
+    physical_delta = verifier.output.measured.detach() - initial["output.measured"]
+    physical_rows = physical_delta[None] if physical_delta.ndim == 1 else physical_delta.flatten(1)
+    physical_change = physical_rows.norm(dim=1)
     # The trained output projection and measure have separate roles. Disable each
     # parameter group in turn while evaluating the same held-out scan observations.
     diagnostic = {}
@@ -3040,7 +3156,7 @@ if __name__ == "__main__":
                        help="Full-scan normal relation observations for the relation objective")
     train.add_argument("--sampling", choices=("ordinary","mixed"),
                        help="Pure probability sample or half probability/half difficult normal queries for relation training")
-    train.add_argument("--relation-mode", choices=RESPONSE_MODES,
+    train.add_argument("--relation-mode", choices=(*RESPONSE_MODES, INTRINSIC),
                        help="Constrain common response, centered contrast or both template routing distributions")
     train.add_argument("--draw-seed", type=int, help="Relation minibatch stream, independent of the checkpoint seed")
     score = commands.add_parser("evaluate", help="Evaluate on fixed Dev-192 with sampled normal calibration")

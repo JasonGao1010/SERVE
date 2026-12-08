@@ -81,3 +81,25 @@ python tests/candidate_sources.py ambiguity
 ```
 
 The normal source feature pass took 25.5 s, with 1.09 GB peak CUDA allocation and 3.07 GB peak process resident memory. CPU comparison took 7.1 s, with 1.13 GB peak resident memory, and the donor check took 0.9 s. Local results, sampled IDs and both absolute distances occupy 38 MiB under `assets/runs/candidate-sources/`. An independent full 512-identity sort and distance check reproduced all candidates on 165 probe centers; all original Joint identities across the full sample matched the cohort.
+
+## Independent geometry within the original four
+
+Keep every original ordered identity. Use the eight measured source coordinates to find the physically closest of the four enrolled mean profiles with the established standardized squared distance. Compare the selected identity with a uniform draw from its three alternatives and a draw from the fixed contextual route. Split exact distance ties evenly. Score the eight-coordinate squared error on a corroborated previous-scan patch and the negative log probability of its available annotated class under the selected identity's enrollment law. The quantities below are the expected loss of **one drawn identity**. A mixture forecast follows a different scoring rule. The physical oracle picks the closest enrolled prototype after seeing the peer; persistence copies the measured source geometry.
+
+| Earlier held population | Corroborated | Physical error, selected / others / route | Peer class labels | Peer class NLL, selected / others / route |
+| --- | ---: | --- | ---: | --- |
+| Ordinary | 2,751 | 0.3132 / 0.5194 / 0.4411 | 2,668 | 0.0958 / 0.0930 / 0.0829 |
+| Source host probability below 0.75 | 699 | 0.6186 / 0.9673 / 0.8304 | 315 | 0.8410 / 1.0935 / 0.9871 |
+| Original verifier active | 617 | 0.6649 / 1.0664 / 0.9391 | 407 | 0.3178 / 0.3779 / 0.3251 |
+
+On ordinary points the paired selected-minus-others physical error was −0.2062 (five-block interval −0.2350 to −0.1756). Even the physical oracle (0.2878) had larger error than simply copying the source (0.1879). Selecting by geometry inside the four candidates can recover a more appropriate enrolled profile while a direct measurement better predicts the return. The ordinary semantic difference was +0.0028 (−0.0070 to +0.0127). On the 315 ambiguous registered points with mapped peer labels the semantic difference was −0.2525 (−0.3172 to −0.2030). This group is defined by the host's source confidence before observing the partner. Only matches with an observed semantic target contribute to that comparison. Restricting to represented peer categories gave −0.2538 on 313 ambiguous points.
+
+Run `python tests/candidate_sources.py within-four --cohort assets/runs/normal-tail` to reproduce. The same selector and losses were fixed for the four later probe frames before accessing them. All distances, route weights and category probabilities are computed from the first scan and enrollment. Geometry may correlate with class, range, visibility and the assignment of references in the original bank.
+
+| Later sources | Corroborated | Physical error, selected / others / route | Peer class labels | Peer class NLL, selected / others / route |
+| --- | ---: | --- | ---: | --- |
+| Ordinary | 1,064 | 0.3791 / 0.5526 / 0.4805 | 1,019 | 0.1994 / 0.1994 / 0.1823 |
+| Source host probability below 0.75 | 321 | 0.6246 / 0.8633 / 0.7581 | 152 | 0.7364 / 0.8502 / 0.7713 |
+| Original verifier active | 239 | 0.5765 / 0.9446 / 0.8106 | 133 | 1.1477 / 1.3587 / 1.2541 |
+
+On sources 319, 329, 339 and 349 the nearest candidate again predicted the peer geometry more accurately than its three alternatives. The ordinary difference was −0.1735 (four-frame interval −0.1888 to −0.1607), and direct source persistence again had lower error (0.2692) than even the best individual mean profile selected after seeing the peer (0.3394). The ambiguous-host semantic difference was −0.1138 (−0.2050 to +0.0104). The ordinary semantic difference was −0.00002 (−0.0288 to +0.0245). Physical proximity therefore has repeatable within-list predictive value for this physical target. Category selection has a weaker, subgroup-dependent signal. These comparisons preserve the four-candidate reference space and leave the deployed contextual weights fixed. The [temporal exposure audit](seed-confirmation.md#additional-normal-observations) identifies all earlier uses of the four partner pairs by the physical anchor. Reproduce with the same command using `--cohort assets/runs/normal-tail-later`.

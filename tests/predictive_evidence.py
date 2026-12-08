@@ -64,6 +64,30 @@ def measure(law, label, bins):
     return np.where(label >= 0, joint, marginal), marginal
 
 
+def source_semantics(host, context):
+    """Observed center and surrounding semantic distributions, independent of the peer marks."""
+    host = np.maximum(host.astype(float), 1.e-12)
+    host /= host.sum(1, keepdims=True)
+    context = context.astype(float).reshape(len(host), 2, -1)
+    surroundings = (context[:, :, :-1] * context[:, :, -1:]).sum(1)
+    mass = surroundings.sum(1, keepdims=True)
+    surroundings = np.divide(surroundings, mass, out=host.copy(), where=mass > 0)
+    surroundings = (surroundings + 1.e-12) / (surroundings.sum(1, keepdims=True) + 1.e-12 * host.shape[1])
+    return host, surroundings
+
+
+def fit_source_law(host, surroundings, src, peer, labels, train, design):
+    """Fit class interpolation and count transition using the specified training observations only."""
+    which = np.flatnonzero(train & (labels >= 0))
+    eta = scalar_gate(host[which, labels[which]], surroundings[which, labels[which]], design[which])
+    base_class = blend(host, surroundings, eta)
+    trans = np.full((6, 6), .5)
+    fit_weight = design[train] / design[train].mean()
+    np.add.at(trans, (src[train], peer[train]), fit_weight)
+    trans /= trans.sum(1, keepdims=True)
+    return (base_class[:, :, None] * trans[src, None, :]).reshape(len(src), -1), eta
+
+
 def evaluate(cohort, output):
     if output.exists():
         raise FileExistsError(output)
@@ -88,22 +112,8 @@ def evaluate(cohort, output):
         raise ValueError("Check disjoint source roles")
     design = data["ordinary_weight"][rows].astype(float)
     fit_weight = design[train] / design[train].mean()
-    host = data["host_prob"][rows].astype(float)
-    host = np.maximum(host, 1.e-12)
-    host /= host.sum(1, keepdims=True)
-    context = data["context"][rows].astype(float).reshape(len(rows), 2, -1)
-    surroundings = (context[:, :, :-1] * context[:, :, -1:]).sum(1)
-    mass = surroundings.sum(1, keepdims=True)
-    surroundings = np.divide(surroundings, mass, out=host.copy(), where=mass > 0)
-    surroundings = (surroundings + 1.e-12) / (surroundings.sum(1, keepdims=True) + 1.e-12 * host.shape[1])
-    mapped = train & (labels >= 0)
-    which = np.flatnonzero(mapped)
-    eta = scalar_gate(host[which, labels[which]], surroundings[which, labels[which]], design[which])
-    base_class = blend(host, surroundings, eta)
-    trans = np.full((6, 6), .5)
-    np.add.at(trans, (src[train], peer[train]), fit_weight)
-    trans /= trans.sum(1, keepdims=True)
-    base = (base_class[:, :, None] * trans[src, None, :]).reshape(len(rows), -1)
+    host, surroundings = source_semantics(data["host_prob"][rows], data["context"][rows])
+    base, eta = fit_source_law(host, surroundings, src, peer, labels, train, design)
     base_value, base_geom = measure(base, labels, peer)
 
     pooled, profiles, host_groups = enrollment_laws(data, enrollment, host.shape[1])

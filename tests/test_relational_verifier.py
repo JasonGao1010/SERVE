@@ -140,3 +140,78 @@ class ReferenceProjectionTests(unittest.TestCase):
                 _, other_alpha, other_mass = state(v)
                 self.assertTrue(torch.equal(alpha, other_alpha))
                 self.assertTrue(torch.equal(mass, other_mass))
+
+    def test_intrinsic_migrates_trained_contrast_and_keeps_only_estimable_directions(self):
+        from copy import deepcopy
+
+        v = self.verifier
+        v.enable_joint_projection(2)
+        with torch.no_grad():
+            # A nonzero fixed physical routing row exercises general checkpoint
+            # migration; the measured production anchor has a zero routing row.
+            v.output.measured[1, 1, 4] = .3
+            v.constrain_response("contrast")
+            v.relation.modulation[:, :-1].uniform_(-.3, .3, generator=self.rng)
+            v.output.learned.weight[0].mul_(1.2)
+            v.output.learned.bias[0].add_(.023)
+            v.output.measured[0, 0, 0] = -.17
+        def scores(model):
+            q, k = model.relation_inputs(self.x, self.ids)
+            return model.pair_state(self.x, self.ids, q, k, measured=self.b,
+                                    neighborhood=self.h, host_prob=self.appearance)
+
+        intrinsic = deepcopy(v)
+        intrinsic.use_centered_utility()
+        trained = dict(intrinsic.output.named_parameters()) | dict(intrinsic.relation.named_parameters())
+        self.assertEqual({k: p.numel() for k, p in trained.items()},
+                         dict(measured=50, weight=12, modulation=7 * 12))
+        for expected, actual in zip(scores(v), scores(intrinsic)):
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        s, a, _ = scores(intrinsic)
+        ((s * a).sum() + s.square().mean()).backward()
+        for p in trained.values():
+            self.assertGreater(p.grad.abs().sum().item(), 0)
+        with torch.no_grad():
+            for p in trained.values():
+                p.add_(.025 * p.grad)
+        new_scores, new_route, _ = scores(intrinsic)
+        torch.testing.assert_close(a, new_route, atol=0, rtol=0)
+        torch.testing.assert_close(s.mean(1), new_scores.mean(1), atol=1e-6, rtol=0)
+        self.assertGreater((s - new_scores).abs().max().item(), 0)
+
+    def test_host_free_forward_and_relations_retain_raw_response_and_route(self):
+        from copy import deepcopy
+
+        old = self.verifier
+        old.enable_joint_projection(2)
+        old.constrain_response("contrast")
+        with torch.no_grad():
+            old.output.learned.weight[0].add_(.13)
+            old.output.measured[0, 1].add_(.21)
+        for separate_route in (False, True):
+            if separate_route:
+                with torch.no_grad():
+                    old.output.learned.weight[1].add_(.22)
+                    old.output.learned.bias[1].sub_(.19)
+                    old.output.measured[1, 2].sub_(.27)
+            new = deepcopy(old)
+            new.use_centered_utility()
+            self.assertEqual(hasattr(new.output, "raw_route"), separate_route)
+            for inputs in ({}, dict(measured=self.b, neighborhood=self.h)):
+                with self.subTest(separate_route=separate_route, physical=bool(inputs)):
+                    a = old.relations(self.x, self.ids, **inputs)
+                    b = new.relations(self.x, self.ids, **inputs)
+                    for original, migrated in zip(a, b):
+                        torch.testing.assert_close(original, migrated, atol=0, rtol=0)
+                    torch.testing.assert_close(old(self.x, self.ids, **inputs),
+                                               new(self.x, self.ids, **inputs), atol=0, rtol=0)
+
+    def test_trained_full_routing_migration_refuses_before_mutation(self):
+        v = self.verifier
+        v.enable_joint_projection(2)
+        with torch.no_grad():
+            v.relation.confidence.fill_(.07)
+        with self.assertRaisesRegex(ValueError, "Learned full response"):
+            v.use_centered_utility()
+        self.assertEqual(v.response_mode, "full")
+        self.assertFalse(hasattr(v.output, "anchor_weight"))

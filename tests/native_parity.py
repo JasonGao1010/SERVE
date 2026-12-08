@@ -25,6 +25,9 @@ SCORES_SHA = "bcf008b12076b66a41c7b8b4a7866982c3e079437df1c2e2dd2fc4aa0e20a066"
 ANCHORED_REVISION = "ddc61ca285f879a67a5a2e8c6d9ff2a35d35afa2"
 ANCHORED_SHA = "e5d0084cfdfc5959fe611fa3ddb3fa8daaba6b3e9eee1d9011cd0e2d8de564b4"
 ANCHORED_SCORES = "9972adecedb0e656af61e8fd6fc3d0143264d29effb8fd22e1c535baf68ae25b"
+CONTRAST_REVISION = "f92a3248373861fafc462b546e885696b66afa56"
+CONTRAST_SHA = "fc25940a2dc2fa305195028ced002d1562d63995beef977b8f81fdc35e35bc0b"
+CONTRAST_SCORES = "147b24f4180b5c43d396e890efbe164d357a0fd2a84284c3f9b808509e08d31f"
 
 
 def historical_model(revision=REVISION, checkpoint=train.APPEARANCE_SOURCE, checkpoint_sha=CHECKPOINT_SHA):
@@ -110,7 +113,9 @@ class PairedPrediction:
         if "compatibility" in expected_evidence:
             old = expected_evidence.pop("compatibility")
             new = actual_evidence.pop("compatibility", {})
-            for name in ("surprise", "attention", "distance"):
+            for name in ("surprise", "attention", "distance", "relation_mass"):
+                if name not in old:
+                    continue
                 self.compare("compatibility." + name, old[name], new.get(name), record, obs.ids)
         for name, value in (expected | expected_evidence).items():
             self.compare(name, value, actual.get(name, actual_evidence.get(name)), record, obs.ids)
@@ -185,17 +190,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--reference", choices=("native", "anchored"), default="native")
+    parser.add_argument("--reference", choices=("native", "anchored", "contrast"), default="native")
     args = parser.parse_args()
     if args.output.exists():
         raise FileExistsError(args.output)
     candidate = train.load_model(args.checkpoint)
     if not isinstance(candidate, train.FunctionPreservingATG):
         raise ValueError("Parity requires the unified deployment checkpoint")
-    if args.reference == "anchored":
-        checkpoint = p.ROOT / "assets/runs/compatibility-anchored/model.pt"
-        archived = historical_model(ANCHORED_REVISION, checkpoint, ANCHORED_SHA)
-        paired = PairedPrediction(candidate, archived, args.output, ANCHORED_REVISION, ANCHORED_SHA, ANCHORED_SCORES)
+    if args.reference in ("anchored", "contrast"):
+        runs = {"anchored": ("compatibility-anchored", ANCHORED_REVISION, ANCHORED_SHA, ANCHORED_SCORES),
+                "contrast": ("response-contrast", CONTRAST_REVISION, CONTRAST_SHA, CONTRAST_SCORES)}
+        run, revision, checkpoint_sha, scores_sha = runs[args.reference]
+        archived = historical_model(revision, p.ROOT / "assets/runs" / run / "model.pt", checkpoint_sha)
+        paired = PairedPrediction(candidate, archived, args.output, revision, checkpoint_sha, scores_sha)
     else:
         paired = PairedPrediction(candidate, historical_model(), args.output)
     try:

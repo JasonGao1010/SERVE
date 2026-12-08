@@ -353,9 +353,74 @@ def ambiguity_panel(cohort, out):
     p.write_json(out/"ambiguity.json", report)
 
 
+def within_four(cohort, out):
+    """Can source-only physical proximity pick one of the four fixed identities on an independent patch?"""
+    meta = json.loads((cohort / "cohort.json").read_text())
+    bank = json.loads((out / "collection.json").read_text())
+    if meta["checkpoint"] != bank["checkpoint"] or bank["checkpoint"] != p.digest(tail.ANCHOR):
+        raise ValueError("The cohort and physical prototypes must share their original retrieval mechanism")
+    with np.load(cohort / "cohort.npz") as z:
+        held = z["split"] == 2
+        fields = ("frame", "ids", "measured", "peer_measured", "peer_valid", "peer_label", "attention",
+                  "ordinary", "ordinary_weight", *tail.STRATA)
+        d = {key: z[key][held] for key in fields}
+        counts = z["enroll_global_class_counts"]
+        profiles = train.enrolled_class_profiles(z["enroll_class_counts"], counts).numpy()
+    with np.load(out / "sources.npz") as z:
+        means, scale = z["g"][d["ids"]], z["sd_g"]
+        if len(z["g"]) != len(profiles) or z["mass"].sum() != bank["n_enrolled"] * 4:
+            raise ValueError("Geometry and class banks must use the same four-seat enrollment")
+    # Scores below describe drawing a single identity. This makes the physical and
+    # semantic comparisons well-defined for a tie, a soft route or a unique winner.
+    def error_to(measurement):
+        return np.square((means - measurement[:, None]) / scale).mean(2)
+
+    distance = error_to(d["measured"])
+    selected = (distance == distance.min(1, keepdims=True)).astype(float)
+    selected /= selected.sum(1, keepdims=True)
+    remaining = (1 - selected) / 3
+    route = d["attention"].astype(float)
+    route /= route.sum(1, keepdims=True)
+    weights = np.stack((selected, remaining, route), axis=1)
+    peer = error_to(d["peer_measured"])
+    persistence = np.square((d["measured"] - d["peer_measured"]) / scale).mean(1)
+    physical = np.column_stack((np.einsum("nrk,nk->nr", weights, peer), peer.min(1), persistence))
+    labels = d["peer_label"]
+    nll = -np.log(profiles[d["ids"], labels.clip(min=0)[:, None]].astype(float))
+    semantic = np.einsum("nrk,nk->nr", weights, nll)
+    frames = [r for r in meta["frames"] if r["split"] == 2]
+    union_weight = 1 / tail.inclusion_probability(d, frames)
+    source_frames, blocks = np.unique(d["frame"], return_inverse=True)
+    if source_frames.tolist() == list(range(219, 310, 10)):
+        blocks //= 2
+    elif source_frames.tolist() != [319, 329, 339, 349]:
+        raise ValueError("Unexpected held temporal population")
+    n_blocks = int(blocks.max() + 1)
+    report = {}
+    for group in ("ordinary", "ambiguous", "active"):
+        w = d["ordinary_weight"] if group == "ordinary" else union_weight
+        mask = d[group] & d["peer_valid"]
+        results = {}
+        for name, values, valid in (("geometry", physical, mask), ("semantic", semantic, mask & (labels >= 0)),
+                                   ("enrolled_semantic", semantic, mask & (labels >= 0) & (counts[labels.clip(min=0)] > 0))):
+            stat = summarize(values, w, blocks, valid, n_blocks)
+            if stat["rows"]:
+                left = summarize(values[:, :1], w, blocks, valid, n_blocks)
+                right = summarize(values[:, 1:2], w, blocks, valid, n_blocks)
+                stat["selected_minus_remaining"] = contrast(left, right)
+            results[name] = stat
+        report[group] = results
+    output = cohort / "within-four.json"
+    if output.exists():
+        raise FileExistsError(output)
+    p.write_json(output, dict(groups=report, source_frames=source_frames.tolist(),
+                              columns=["source_nearest", "other_three", "fixed_route"],
+                              extra_geometry_columns=["peer_oracle", "source_persistence"]))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["collect", "compare", "donor", "ambiguity"])
+    parser.add_argument("stage", choices=["collect", "compare", "donor", "ambiguity", "within-four"])
     parser.add_argument("--cohort", type=Path, default=COHORT)
     parser.add_argument("--output", type=Path, default=OUT)
     args = parser.parse_args()
@@ -363,5 +428,5 @@ if __name__ == "__main__":
         collect(args.cohort, args.output)
     else:
         with threadpool_limits(limits=4):
-            stages = dict(compare=compare, donor=replace_geometry, ambiguity=ambiguity_panel)
+            stages = {"compare": compare, "donor": replace_geometry, "ambiguity": ambiguity_panel, "within-four": within_four}
             stages[args.stage](args.cohort, args.output)

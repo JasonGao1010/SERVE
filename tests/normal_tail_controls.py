@@ -69,15 +69,15 @@ def observations(q, target):
     return np.column_stack((agreement, centered, category))
 
 
-def summarize(values, weights, blocks, mask):
+def summarize(values, weights, blocks, mask, n_blocks=5):
     x, w, b = values[mask], weights[mask], blocks[mask]
     if not len(x):
         return dict(rows=0)
-    mass = np.bincount(b, weights=w, minlength=5)
-    sums = np.stack([np.bincount(b, weights=w * v, minlength=5) for v in x.T], axis=1)
+    mass = np.bincount(b, weights=w, minlength=n_blocks)
+    sums = np.stack([np.bincount(b, weights=w * v, minlength=n_blocks) for v in x.T], axis=1)
     return dict(
         rows=len(x),
-        block_rows=np.bincount(b, minlength=5).tolist(),
+        block_rows=np.bincount(b, minlength=n_blocks).tolist(),
         mean=(sums.sum(0) / mass.sum()).tolist(),
         block_mass=mass.tolist(),
         block_sums=sums.tolist(),
@@ -91,7 +91,7 @@ def contrast(left, right):
     if not np.array_equal(w, right["block_mass"]):
         raise ValueError("Paired inference requires identical held rows and weights")
     diff = np.array(left["block_sums"]) - right["block_sums"]
-    draws = np.array(list(itertools.product(range(5), repeat=5)))
+    draws = np.array(list(itertools.product(range(len(w)), repeat=len(w))))
     total = w[draws].sum(1)
     samples = diff[draws].sum(1)[total > 0] / total[total > 0, None]
     return dict(
