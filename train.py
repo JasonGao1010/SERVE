@@ -16,6 +16,7 @@ import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
+from scipy.special import logsumexp
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 import prepare as p
@@ -240,6 +241,159 @@ class RegionReadout(nn.Module):
         logits = self.weights(torch.cat((point,region),1))
         shifts = (logits if delta is None else logits + delta).tanh()
         return point[:,0] + ((representatives-point[:,:1])*shifts).mean(1)
+
+
+def angular_observations(xyz, rows, *, allow_missing=False):
+    """Gather eight other observed returns using direction only, never query distance."""
+    xyz = np.asarray(xyz,np.float64)
+    rows = np.asarray(rows,dtype=np.int64)
+    r = np.linalg.norm(xyz,axis=1)
+    if (r<=0).any():
+        raise ValueError("Expected positive ranges in sensor coordinates")
+    u = xyz/r[:,None]
+    tree = cKDTree(u)
+    result = np.zeros((len(rows),8),np.int64)
+    found = np.zeros(len(rows),bool)
+    pending = np.arange(len(rows))
+    k = min(16,len(xyz))
+    while k>=8 and len(pending) and np.linalg.norm(np.ptp(u,axis=0))>1.e-6:
+        # Bound temporary candidate arrays even for scans with many coincident directions.
+        size = max(1,262144//k)
+        for start in range(0,len(pending),size):
+            batch = pending[start:start+size]
+            d,near = tree.query(u[rows[batch]],k=k,workers=1)
+            valid = (d>1.e-6)&(near!=rows[batch,None])
+            good = valid.sum(1)>=8
+            chosen = np.argsort(~valid[good],axis=1,kind="stable")[:,:8]
+            result[batch[good]] = np.take_along_axis(near[good],chosen,axis=1)
+            found[batch[good]] = True
+        if k==len(xyz):
+            break
+        pending = pending[~found[pending]]
+        k = min(2*k,len(xyz))
+    if not allow_missing and not found.all():
+        raise ValueError("Fewer than eight observed returns off the query direction")
+    near = result[found]
+    rows = rows[found]
+    yaw=np.arctan2(u[rows,1],u[rows,0])
+    east=np.column_stack((-np.sin(yaw),np.cos(yaw),np.zeros(len(yaw))))
+    north=np.cross(u[rows],east)
+    delta=u[near]-u[rows,None]
+    ranges=np.log(r[near])
+    median=np.median(ranges,axis=1,keepdims=True)
+    x=np.stack(((delta*east[:,None]).sum(2),(delta*north[:,None]).sum(2),
+                ranges-median,np.broadcast_to(median,ranges.shape),
+                np.broadcast_to(u[rows,2,None],ranges.shape)),2)
+    values = x.astype(np.float32),ranges.astype(np.float32),np.log(r[rows]).astype(np.float32)
+    return (values,found) if allow_missing else values
+
+
+class RayDensity(torch.nn.Module):
+    def __init__(self,center,scale):
+        super().__init__()
+        self.register_buffer("center",center)
+        self.register_buffer("scale",scale)
+        self.edge=network(5,24,3)
+
+    def parameters_for(self,x,log_range,mixture):
+        weight,offset,width=self.edge((x-self.center)/self.scale).unbind(2)
+        log_w=weight.log_softmax(1)
+        w=log_w.exp()
+        mu=log_range+.1*offset
+        # One common scale per query allows distinct visible surfaces to remain separate.
+        b=F.softplus((w*width).sum(1,keepdim=True)-4)+1.e-4
+        if not mixture:
+            mean=(w*mu).sum(1,keepdim=True)
+            b=(b.square()+.5*(w*(mu-mean).square()).sum(1,keepdim=True)).sqrt()
+            mu=mean
+            log_w=torch.zeros_like(mean)
+        return log_w,mu,b
+
+    def forward(self,x,log_range,target,mixture):
+        log_w,mu,b=self.parameters_for(x,log_range,mixture)
+        z=(target[:,None]-mu)/b
+        nll=-torch.logsumexp(log_w-z.abs()-(2*b).log(),1)
+        cdf=.5+.5*z.sign()*(-torch.expm1(-z.abs()))
+        return nll,(log_w.exp()*cdf).sum(1)
+
+
+def lower_density_mass(log_w,mu,b,target):
+    """Integrate where the conditional density is at most the query density, including both outer tails."""
+    order=np.argsort(mu,axis=1,kind="stable")
+    mu=np.take_along_axis(mu,order,axis=1).astype(float)
+    log_w=np.take_along_axis(log_w,order,axis=1).astype(float)
+    log_w-=logsumexp(log_w,axis=1,keepdims=True)
+    b=np.asarray(b,dtype=float).reshape(-1,1)
+    if not (b>0).all():
+        raise ValueError("Laplace scale must be positive")
+    gap=np.diff(mu,axis=1)/b
+    log_d=logsumexp(log_w-np.abs(target[:,None]-mu)/b,axis=1)
+    left,right=log_w.copy(),log_w.copy()
+    for i in range(1,mu.shape[1]):
+        left[:,i]=np.logaddexp(left[:,i],left[:,i-1]-gap[:,i-1])
+        right[:,-i-1]=np.logaddexp(right[:,-i-1],right[:,-i]-gap[:,-i])
+    tail=np.logaddexp(np.minimum(log_d,right[:,0]),np.minimum(log_d,left[:,-1]))-np.log(2.)
+    for i,h in enumerate(gap.T):
+        a,c=left[:,i],right[:,i+1]
+        # For z=(u-mu_i)/b in [0,h], the scaled density is exp(a-z)+exp(c+z-h).
+        log_ratio=np.log(4.)+a+c-h-2*log_d
+        root=np.sqrt(-np.expm1(np.minimum(log_ratio,0.)))
+        log_sum=log_d+np.log1p(root)
+        lo=np.maximum(0.,np.log(2.)+a-log_sum)
+        hi=np.minimum(h,h+log_sum-np.log(2.)-c)
+        ok=(log_ratio<=0)&(hi>lo)
+        if ok.any():
+            width=hi[ok]-lo[ok]
+            integral=(np.logaddexp(a[ok]-lo[ok],c[ok]+hi[ok]-h[ok])-np.log(2.)
+                      +np.log(-np.expm1(-width)))
+            tail[ok]=np.logaddexp(tail[ok],integral)
+    return np.minimum(tail,0.)
+
+
+def support_quantiles(ray,original):
+    # Preserve empirical quantiles, including resolution in the upper and lower scale tails.
+    levels=np.unique(np.r_[np.linspace(0,1,101),2.**-np.arange(2,16),1-2.**-np.arange(2,16)])
+    x,y=np.quantile(ray,levels),np.quantile(original,levels)
+    knots,start,count=np.unique(x,return_index=True,return_counts=True)
+    return knots,np.add.reduceat(y,start)/count
+
+
+class RaySupport(nn.Module):
+    """Replace pointwise geometry excess with normal range probability in the enrolled support units."""
+
+    def __init__(self, density, knots, values):
+        super().__init__()
+        self.density = density
+        self.register_buffer("knots",torch.as_tensor(knots,dtype=torch.float64))
+        self.register_buffer("values",torch.as_tensor(values,dtype=torch.float64))
+
+    def forward(self, xyz, original):
+        # The analytic, piecewise integral runs on the CPU in float64; the density uses
+        # the same small CPU edge network as its normal fit. No host features enter it.
+        scores = ray_surprise(self.density, xyz, np.arange(len(xyz)),allow_missing=True)
+        calibrated = np.interp(scores,self.knots.detach().cpu().numpy(),self.values.detach().cpu().numpy())
+        result = torch.as_tensor(calibrated,device=original.device,dtype=original.dtype)
+        return torch.where(result.isnan(),original,result)
+
+
+@torch.no_grad()
+def ray_surprise(head, xyz, rows, *, allow_missing=False):
+    data,valid = angular_observations(xyz,rows,allow_missing=True)
+    if not allow_missing and not valid.all():
+        raise ValueError("Insufficient off-query directions for a measured probability")
+    output = np.full(len(rows),np.nan)
+    inputs = tuple(torch.from_numpy(v) for v in data)
+    device = head.center.device
+    parts = []
+    for block in torch.arange(int(valid.sum())).split(4096):
+        if not block.numel():
+            continue
+        x,r,y = (v[block] for v in inputs)
+        lw,mu,b = head.parameters_for(x.to(device),r.to(device),True)
+        parts.append(-lower_density_mass(lw.cpu().numpy(),mu.cpu().numpy(),b.cpu().numpy(),y.numpy()))
+    if parts:
+        output[valid] = np.concatenate(parts)
+    return output
 
 
 class GeometryTransfer(nn.Module):
@@ -1102,6 +1256,8 @@ class NativeR3(nn.Module):
             raise ValueError("Degenerate scan scale")
         appearance = (composed - mid) / (high - low)
         scale_support = enc["estimated_support"]
+        if hasattr(self,"ray_support"):
+            scale_support = self.ray_support(xyz,scale_support)
         if hasattr(self, "evidence_location"):
             z = self.standardize(geo, 2) * self.calibration_log_scale[0].to(geo).exp() + self.calibration_shift[0].to(geo)
             distance_support = readout.calibrate(z, 3)
@@ -1163,7 +1319,7 @@ class NativeR3(nn.Module):
                 evidence["joint_residual"] = enc["joint_residual"]
             if record:
                 evidence["compatibility"] = {k: torch.cat([r[k] for r in record]) for k in record[0]}
-            evidence.update(reference_context=context, range=ranges)
+            evidence.update(reference_context=context, range=ranges, estimated_support=scale_support)
             evidence["neighbors"] = neighbors
             evidence.update(A=appearance, G=geom, local_score=local_score, spatial=local)
             evidence.update(
@@ -1455,6 +1611,9 @@ def restore_unified(model, state):
     """Migrate previous projections exactly; partially missing recent checkpoints remain invalid."""
     prefix = "shortlist.verifier."
     state = dict(state)
+    if "ray_support.knots" in state:
+        density = RayDensity(state["ray_support.density.center"],state["ray_support.density.scale"])
+        model.ray_support = RaySupport(density,state["ray_support.knots"],state["ray_support.values"])
     if "outcome.center" in state:
         model.outcome = OutcomeHead(state["outcome.center"],state["outcome.scale"],8,model.classes)
         if "outcome.unconditional_support" in state:
@@ -1501,7 +1660,10 @@ def load_model(path=DEFAULT_CHECKPOINT, *, init_seed=SEED, device="cuda"):
         raise ValueError("Expected a function-preserving A/T/G checkpoint")
     model = FunctionPreservingATG(saved["native_width"], saved["classes"], width=saved["width"])
     restore_unified(model, saved["model"])
-    return model.to(device).eval()
+    model.to(device).eval()
+    if hasattr(model,"ray_support"):
+        model.ray_support.cpu()
+    return model
 
 
 def _load_reference():
@@ -2323,6 +2485,93 @@ def initialize_normal_field(seed, *, appearance_report=None, pooled_medoids=Fals
     model.neighbor_quantiles.copy_(model.neighbor_quantiles.new_tensor([0.,1.,2.,2.]))
     model.shortlist.verifier.use_centered_utility()
     return model
+
+
+def ray_training_observations(fit):
+    """Draw the same ordinary 1,024 mapped or unmapped inlier points per optimizer scan."""
+    samples = []
+    frames = []
+    for frame,record in normal_fit_groups(fit)[2]:
+        if frame >= 210 or frame%10 not in (3,6):
+            continue
+        raw = p.read_normal_record(record)
+        eligible = np.flatnonzero(raw["normal"])
+        rng = np.random.default_rng([206,frame,4191])
+        rows = np.sort(rng.choice(eligible,min(len(eligible),1024),replace=False))
+        samples.append(angular_observations(raw["xyzi"][:,:3],rows))
+        frames.append(frame)
+    return tuple(torch.from_numpy(np.concatenate(v)) for v in zip(*samples)),frames
+
+
+def fit_ray_density(data, seed, steps, *, mixture=True, seconds=float("inf"), head=None, resume=None):
+    """Fit a conditional range law on CPU with identical draws for the distribution controls."""
+    if steps<1 or seconds<=0:
+        raise ValueError("Range-density fitting requires positive updates and time")
+    started = time.perf_counter()
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        torch.manual_seed(seed)
+        x = data[0]
+        if head is None:
+            head = RayDensity(x.mean((0,1)),x.std((0,1)).clamp_min(1.e-6))
+        optimizer = torch.optim.Adam(head.parameters(),lr=.001)
+        rng = np.random.default_rng(seed)
+        if resume is not None:
+            optimizer.load_state_dict(resume["optimizer"])
+            rng.bit_generator.state = resume["draws"]
+        losses = []
+        for step in range(steps):
+            if step and time.perf_counter()-started>=seconds:
+                break
+            rows = rng.integers(len(x),size=256)
+            nll,_ = head(*(v[rows] for v in data),mixture)
+            loss = nll.mean()
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            losses.append(float(loss.detach()))
+    finally:
+        torch.set_num_threads(threads)
+    return head,losses,dict(optimizer=optimizer.state_dict(),draws=rng.bit_generator.state)
+
+
+def fit_ray_field(destination, checkpoint, steps, seed, seconds):
+    """Learn conditional geometry and place it in the existing geometric excess channel."""
+    if destination.exists() or not math.isfinite(seconds) or seconds<=0 or steps<1:
+        raise ValueError("Use a fresh destination and positive finite training allocation")
+    model = load_model(checkpoint)
+    saved = torch.load(checkpoint,map_location="cpu",weights_only=True)
+    continuing = hasattr(model,"ray_support")
+    if continuing and (saved.get("objective")!="ray-support" or saved["seed"]!=seed or "ray_state" not in saved):
+        raise ValueError("Continuing the fitted ray law requires its original seed, draws and Adam state")
+    fit,_,_ = p.normal_populations()
+    observed,frames = ray_training_observations(fit)
+    started = time.perf_counter()
+    density,losses,ray_state = fit_ray_density(observed,seed,steps,seconds=seconds,
+        head=model.ray_support.density if continuing else None,resume=saved.get("ray_state") if continuing else None)
+    fit_time = time.perf_counter()-started
+    host = p.FrozenHost()
+    scale = normal_fit_groups(fit)[1]
+    scores,old,scale_frames = [],[],[]
+    with torch.no_grad():
+        for i in np.linspace(0,len(scale)-1,8,dtype=int):
+            f,record = scale[i]
+            raw = p.read_normal_record(record)
+            obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
+            _,enc = model.encode_measurements(obs,native_measurements(obs,np.arange(len(obs.ids))))
+            rows = p.normal_queries(f,raw)
+            scores.append(ray_surprise(density,obs.xyz,rows))
+            old.append(enc["estimated_support"][rows].cpu().numpy())
+            scale_frames.append(f)
+    knots,values = support_quantiles(np.concatenate(scores),np.concatenate(old))
+    model.ray_support = RaySupport(density,knots,values)
+    destination.mkdir(parents=True)
+    save_unified(model,destination/"model.pt",seed,saved["steps"]+len(losses),objective="ray-support",ray_state=ray_state,
+                 starting_checkpoint=p.digest(checkpoint),normal_initialization=saved.get("normal_initialization",False))
+    p.write_json(destination/"fit.json",dict(frames=frames,scale_frames=scale_frames,examples=len(observed[0]),
+                 updates=len(losses),exposures=len(losses)*256,fit_seconds=fit_time,
+                 nll=[float(np.mean(losses[i:i+256])) for i in range(0,len(losses),256)]))
 
 
 def reference_query(model, evidence, rows):
@@ -3899,7 +4148,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("registered", "registered-joint", "patch-joint", "metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("ray-support", "registered", "registered-joint", "patch-joint", "metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--unconditional-joint-support",action="store_true",
                        help="Use the whole normal bank for absolute support with registered explanation selection")
@@ -3962,7 +4211,7 @@ if __name__ == "__main__":
             objective = "relation"
         if objective is None and args.checkpoint is not None:
             saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-            if saved.get("objective") in (*FIELD_OBJECTIVES,"registered"):
+            if saved.get("objective") in (*FIELD_OBJECTIVES,"registered","ray-support"):
                 objective = saved["objective"]
             elif saved.get("objective") in ("normal-relation", "relation-initial"):
                 objective = "relation"
@@ -3982,11 +4231,13 @@ if __name__ == "__main__":
         if args.field_optimizer is not None and objective not in ("normal-field","registered-joint","patch-joint"):
             parser.error("--field-optimizer requires independent or registered joint fitting")
         if args.steps is None:
-            args.steps = 512 if objective=="registered" else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
+            args.steps = 3072 if objective=="ray-support" else 512 if objective=="registered" else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
                       field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids)
+        elif objective == "ray-support":
+            fit_ray_field(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seed,args.seconds)
         elif objective == "registered":
             fit_registered(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seconds,args.seed,
                            unconditional_support=args.unconditional_joint_support)

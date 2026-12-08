@@ -9,14 +9,7 @@ from scipy.stats import spearmanr
 
 from ray_probability import evidence
 from ray_support import rays,RayDensity,train,p
-
-
-def distribution_map(ray,original):
-    # Preserve empirical quantiles, including resolution in the upper and lower scale tails.
-    levels=np.unique(np.r_[np.linspace(0,1,101),2.**-np.arange(2,16),1-2.**-np.arange(2,16)])
-    x,y=np.quantile(ray,levels),np.quantile(original,levels)
-    knots,start,count=np.unique(x,return_index=True,return_counts=True)
-    return knots,np.add.reduceat(y,start)/count
+from train import support_quantiles as distribution_map
 
 
 @torch.inference_mode()

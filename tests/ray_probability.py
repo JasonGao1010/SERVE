@@ -4,44 +4,11 @@ import json
 from pathlib import Path
 
 import numpy as np
-from scipy.special import logsumexp
 from scipy.stats import spearmanr
 import torch
 
 from ray_support import p,panel,RayDensity
-
-
-def log_mass(log_w,mu,b,target):
-    """Integrate where the conditional density is at most the query density, including both outer tails."""
-    order=np.argsort(mu,axis=1,kind="stable")
-    mu=np.take_along_axis(mu,order,axis=1).astype(float)
-    log_w=np.take_along_axis(log_w,order,axis=1).astype(float)
-    log_w-=logsumexp(log_w,axis=1,keepdims=True)
-    b=np.asarray(b,dtype=float).reshape(-1,1)
-    if not (b>0).all():
-        raise ValueError("Laplace scale must be positive")
-    gap=np.diff(mu,axis=1)/b
-    log_d=logsumexp(log_w-np.abs(target[:,None]-mu)/b,axis=1)
-    left,right=log_w.copy(),log_w.copy()
-    for i in range(1,mu.shape[1]):
-        left[:,i]=np.logaddexp(left[:,i],left[:,i-1]-gap[:,i-1])
-        right[:,-i-1]=np.logaddexp(right[:,-i-1],right[:,-i]-gap[:,-i])
-    tail=np.logaddexp(np.minimum(log_d,right[:,0]),np.minimum(log_d,left[:,-1]))-np.log(2.)
-    for i,h in enumerate(gap.T):
-        a,c=left[:,i],right[:,i+1]
-        # For z=(u-mu_i)/b in [0,h], the scaled density is exp(a-z)+exp(c+z-h).
-        log_ratio=np.log(4.)+a+c-h-2*log_d
-        root=np.sqrt(-np.expm1(np.minimum(log_ratio,0.)))
-        log_sum=log_d+np.log1p(root)
-        lo=np.maximum(0.,np.log(2.)+a-log_sum)
-        hi=np.minimum(h,h+log_sum-np.log(2.)-c)
-        ok=(log_ratio<=0)&(hi>lo)
-        if ok.any():
-            width=hi[ok]-lo[ok]
-            integral=(np.logaddexp(a[ok]-lo[ok],c[ok]+hi[ok]-h[ok])-np.log(2.)
-                      +np.log(-np.expm1(-width)))
-            tail[ok]=np.logaddexp(tail[ok],integral)
-    return np.minimum(tail,0.)
+from train import lower_density_mass as log_mass
 
 
 def check():
