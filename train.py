@@ -462,7 +462,7 @@ class CenteredUtility(nn.Module):
         # Carry their inherited values solely to reproduce addition rounding.
         self.register_buffer("constant", torch.stack((source.learned.bias[0], source.measured[0, 0, 0])).detach())
 
-    def forward(self, hidden, modulated, physical, condition, *, centered=True):
+    def forward(self, hidden, modulated, physical, condition, *, centered=True, center_change=None):
         design = torch.cat((self.constant[1:], self.measured)).reshape(3, 17)
         if not centered:
             route_weight, route_bias = self.level_and_route[1], self.offset[1:]
@@ -492,6 +492,10 @@ class CenteredUtility(nn.Module):
             if hasattr(self, "route_physical"):
                 route = route + ((condition @ self.route_physical) * physical).sum(2)
             observed = ((condition @ design) * physical).sum(2)
+            if center_change is not None:
+                # Only the utility receives the forecast. P removes its common
+                # component; the learned level and fixed route use observed returns.
+                observed = observed + ((condition @ design[:, 1:9]) * center_change).sum(2)
         change = (learned + observed) - level
         response = level + (change - change.mean(1, keepdim=True))
         return response, route, observed, learned
@@ -592,8 +596,11 @@ class TemplateVerifier(nn.Module):
                 condition = torch.stack((torch.ones_like(z[:, -4:]), z[:, -4:],
                                          F.cosine_similarity(q[:, None], keys, dim=2)), dim=2)
             if intrinsic:
+                change = None
+                if physical is not None and host_prob is not None and hasattr(self.compatibility, "centered_repeat"):
+                    change = self.compatibility.center_change(measured, ids)
                 surprise, relative, correction, base = self.output(initial_hidden, hidden, physical, condition,
-                                                                    centered=host_prob is not None)
+                                                                    centered=host_prob is not None, center_change=change)
             else:
                 pair, observed, learned = self.output(hidden, physical, condition)
                 if record is not None and measured is not None:
@@ -1223,11 +1230,17 @@ class PhysicalProfile(nn.Module):
         residual = (measured[:, None] - self.profiles[ids]) / self.scale
         return (-0.5 * residual.square().mean(2)).exp()
 
+    def center_change(self, measured, ids):
+        shift, variance = self.moments(measured / self.scale)
+        delta = (measured[:, None] - self.profiles[ids]) / self.scale
+        # E[(Y-t)^2|X] - (X-t)^2 in each standardized measured coordinate.
+        return 2 * delta * shift[:, None] + (shift.square() + variance)[:, None]
+
     def design(self, measured, neighborhood, ids):
         means = self.profiles[ids]
         center_delta = (measured[:, None] - means) / self.scale
         neighbor_delta = (neighborhood[:, None] - means) / self.scale
-        if hasattr(self, "moments"):
+        if hasattr(self, "moments") and not hasattr(self, "centered_repeat"):
             shift, variance = self.moments(measured / self.scale)
             center_square = (center_delta + shift[:, None]).square() + variance[:, None]
         else:
@@ -1459,6 +1472,8 @@ def restore_unified(model, state):
     if prefix + "compatibility.moments.shift.weight" in state:
         profile = model.shortlist.verifier.compatibility
         profile.moments = RepeatMoments(profile.scale.numel()).to(profile.scale)
+        if prefix + "compatibility.centered_repeat" in state:
+            profile.register_buffer("centered_repeat", torch.tensor(True))
     defaults = model.state_dict()
     if prefix + "match.2.weight" in state:
         for key in ("weight", "bias"):
@@ -2222,6 +2237,7 @@ def fit_repeat_geometry(profile, seed):
                                                 np.concatenate(weights), profile.scale.cpu().numpy())
     width = profile.scale.numel()
     profile.moments = RepeatMoments(width).to(profile.scale)
+    profile.register_buffer("centered_repeat", torch.tensor(True, device=profile.scale.device))
     def tensor(value):
         return torch.as_tensor(value, device=profile.scale.device, dtype=profile.scale.dtype)
     profile.moments.shift.weight.copy_(tensor(mean[1:].T - np.eye(width)))
