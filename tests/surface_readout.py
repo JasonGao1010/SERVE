@@ -11,6 +11,34 @@ import train
 from train import p
 
 
+class SurfaceReadout(torch.nn.Module):
+    """Estimate the persistent point score by weighting the query and its eight observed neighbors."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("center", torch.zeros(10))
+        self.register_buffer("scale", torch.ones(10))
+        self.edge = train.network(10, 16, 1)
+
+    @staticmethod
+    def design(point, xyz, probabilities, neighbors, rows):
+        near = neighbors[rows].long()
+        offset = xyz[near]-xyz[rows,None]
+        difference = point[near]-point[rows,None]
+        overlap = (probabilities[near]*probabilities[rows,None]).sum(2)
+        features = torch.stack((offset[:,:,:2].norm(dim=2).log1p(),offset[:,:,2].abs().log1p(),
+                                overlap, probabilities[rows].amax(1)[:,None].expand_as(overlap),
+                                point[rows,0,None].expand_as(overlap), *difference.unbind(2),
+                                xyz[rows].norm(dim=1).log1p()[:,None].expand_as(overlap)),2)
+        scores = torch.cat((point[rows,:1],point[near,0]),1)
+        return features, scores
+
+    def forward(self, features, scores):
+        logits = self.edge((features-self.center)/self.scale).squeeze(2)
+        weights = torch.nn.functional.pad(logits,(1,0)).softmax(1)
+        return (weights*scores).sum(1)
+
+
 @torch.inference_mode()
 def samples(model, host, records, folder, split):
     data = train.registered_panel(folder, split, records)
@@ -32,7 +60,7 @@ def samples(model, host, records, folder, split):
                 parts["target"].append(point[ix,0].cpu())
             else:
                 xyz = torch.as_tensor(obs.xyz,device=point.device)
-                x, values = train.SurfaceReadout.design(point,xyz,obs.logits.softmax(1),ev["neighbors"],ix)
+                x, values = SurfaceReadout.design(point,xyz,obs.logits.softmax(1),ev["neighbors"],ix)
                 parts["x"].append(x.cpu())
                 parts["values"].append(values.cpu())
                 parts["parent"].append(pred["score"][ix].cpu())
@@ -56,7 +84,7 @@ def run(out, seed):
     change = values[:,1:].mean(1)-self_score
     alpha = ((weight*change*(target-self_score)).sum()/(weight*change.square()).sum()).clamp(0,1)
     torch.manual_seed(seed)
-    head = train.SurfaceReadout()
+    head = SurfaceReadout()
     head.center.copy_(x.mean((0,1)))
     head.scale.copy_(x.std((0,1)).clamp_min(1.e-5))
     opt = torch.optim.Adam(head.parameters(),lr=.002)

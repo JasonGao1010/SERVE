@@ -242,34 +242,6 @@ class RegionReadout(nn.Module):
         return point[:,0] + ((representatives-point[:,:1])*shifts).mean(1)
 
 
-class SurfaceReadout(nn.Module):
-    """Estimate the persistent point score by weighting the query and its eight observed neighbors."""
-
-    def __init__(self):
-        super().__init__()
-        self.register_buffer("center", torch.zeros(10))
-        self.register_buffer("scale", torch.ones(10))
-        self.edge = network(10, 16, 1)
-
-    @staticmethod
-    def design(point, xyz, probabilities, neighbors, rows):
-        near = neighbors[rows].long()
-        offset = xyz[near]-xyz[rows,None]
-        difference = point[near]-point[rows,None]
-        overlap = (probabilities[near]*probabilities[rows,None]).sum(2)
-        features = torch.stack((offset[:,:,:2].norm(dim=2).log1p(),offset[:,:,2].abs().log1p(),
-                                overlap, probabilities[rows].amax(1)[:,None].expand_as(overlap),
-                                point[rows,0,None].expand_as(overlap), *difference.unbind(2),
-                                xyz[rows].norm(dim=1).log1p()[:,None].expand_as(overlap)),2)
-        scores = torch.cat((point[rows,:1],point[near,0]),1)
-        return features, scores
-
-    def forward(self, features, scores):
-        logits = self.edge((features-self.center)/self.scale).squeeze(2)
-        weights = F.pad(logits,(1,0)).softmax(1)
-        return (weights*scores).sum(1)
-
-
 class GeometryTransfer(nn.Module):
     """Recover independent physical support coordinates from native features and raw returns."""
 
