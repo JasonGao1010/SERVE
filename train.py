@@ -1060,7 +1060,7 @@ class NativeR3(nn.Module):
         expected = inputs @ self.neighbor_weight + self.neighbor_bias
         return (target - expected).square().sum(1)
 
-    def score_encoded(self, sample, enc, *, evidence=None, decomposition=None):
+    def score_encoded(self, sample, enc, *, evidence=None, decomposition=None, appearance_quantiles=None):
         """Pool marginal appearance, geometry support and four-template compatibility per return."""
         xyz = sample["xyzi"][:, :3].detach().cpu().numpy()
         energy = enc["semantic"]
@@ -1093,7 +1093,11 @@ class NativeR3(nn.Module):
             smooth = self.neighborhood[0](raw / torch.as_tensor(scale, device=device), near, dist <= 1.0,
                                           order_weights=order[0])
             composed = self.neighborhood[1](smooth, near, dist <= 0.25, maximum=True, order_weights=order[1])
-        low, mid, high = torch.quantile(composed, composed.new_tensor([0.25, 0.5, 0.75]))
+        if appearance_quantiles is None:
+            appearance_quantiles = torch.quantile(composed, composed.new_tensor([0.25, 0.5, 0.75]))
+        low, mid, high = appearance_quantiles
+        if evidence is not None:
+            evidence["appearance_quantiles"] = appearance_quantiles
         if high - low <= 1e-12:
             raise ValueError("Degenerate scan scale")
         appearance = (composed - mid) / (high - low)

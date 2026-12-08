@@ -12,7 +12,7 @@ from train import p
 
 
 @torch.inference_mode()
-def run(output):
+def run(output, *, full_quantiles=False):
     if output.exists():
         raise FileExistsError(output)
     root = p.ROOT / "assets/runs"
@@ -45,11 +45,18 @@ def run(output):
             assert torch.equal(pred["logits"], full.logits)
             full_scores.append(pred["score"][original].cpu().numpy())
             pre_full.append(state["point_before_region"][original, 0].cpu().numpy())
+            quantiles = state["appearance_quantiles"]
             del state, pred
             scores, pre = [], []
             for crop, ix, _ in frame_rows:
                 state = {}
-                pred = model.predict(crop, evidence=state)
+                if full_quantiles:
+                    sample, enc = model.encode_measurements(crop,train.native_measurements(crop,np.arange(len(crop.ids))))
+                    pred = model.score_encoded(sample,enc,evidence=state,appearance_quantiles=quantiles)
+                    pred["slots"] = crop.ids
+                    assert torch.equal(state["appearance_quantiles"],quantiles)
+                else:
+                    pred = model.predict(crop, evidence=state)
                 np.testing.assert_array_equal(pred["slots"], crop.ids)
                 assert torch.equal(pred["logits"], crop.logits)
                 scores.append(pred["score"][ix].cpu().numpy())
@@ -69,4 +76,6 @@ def run(output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    run(parser.parse_args().output)
+    parser.add_argument("--full-quantiles",action="store_true")
+    args=parser.parse_args()
+    run(args.output,full_quantiles=args.full_quantiles)
