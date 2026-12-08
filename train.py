@@ -714,10 +714,14 @@ def shortlist_local(model, enc, context, ranges, ids, joint, error, physical, *,
         ]
     ).to(context.device)
     x = torch.cat((context, physical, ranges[:, None], torch.log1p(distances).float()), 1)
-    q = model.score_quantiles[3]
-    e = model.neighbor_quantiles
-    d = (joint - q[3]) / (q[2] - q[0])
-    residual = (error - e[3]) / (e[2] - e[0])
+    if hasattr(model, "evidence_location"):
+        d = model.standardize(joint, 3)
+        residual = model.standardize(error, 4)
+    else:
+        q = model.score_quantiles[3]
+        e = model.neighbor_quantiles
+        d = (joint - q[3]) / (q[2] - q[0])
+        residual = (error - e[3]) / (e[2] - e[0])
     z = torch.stack((torch.zeros_like(d), torch.zeros_like(d), d, residual), 1).float()
     scores, states = [], []
     for start in range(0, len(x), 4096):
@@ -958,8 +962,12 @@ class NativeR3(nn.Module):
         device = energy.device
         radius, geo, joint, ids = self.retrieve(enc)
         values = torch.stack((p.semantic_ambiguity(energy), radius, geo, joint), 1)
-        q = self.score_quantiles
-        raw = (((values[:, :2] - q[:2, 1]) / (q[:2, 2] - q[:2, 0])) * self.appearance_log_weight.exp()).sum(1)
+        if hasattr(self, "evidence_location"):
+            normalized = self.standardize(values[:, :2], slice(0, 2))
+        else:
+            q = self.score_quantiles
+            normalized = (values[:, :2] - q[:2, 1]) / (q[:2, 2] - q[:2, 0])
+        raw = (normalized * self.appearance_log_weight.exp()).sum(1)
         distance = np.linalg.norm(xyz.astype(np.float64), axis=1)
         near, dist = other_neighbors(xyz, 32)
         near, dist = near[:, :8], dist[:, :8]
@@ -974,7 +982,11 @@ class NativeR3(nn.Module):
             raise ValueError("Degenerate scan scale")
         appearance = (composed - mid) / (high - low)
         scale_support = enc["estimated_support"]
-        distance_support = self.excess(geo, q[2], 0, readout)
+        if hasattr(self, "evidence_location"):
+            z = self.standardize(geo, 2) * self.calibration_log_scale[0].to(geo).exp() + self.calibration_shift[0].to(geo)
+            distance_support = readout.calibrate(z, 3)
+        else:
+            distance_support = self.excess(geo, q[2], 0, readout)
         geom = torch.maximum(distance_support, scale_support)
         if readout is not None:
             mean = (distance_support + scale_support) * 0.5
@@ -1183,6 +1195,15 @@ class FunctionPreservingATG(NativeR3):
             nn.utils.parametrize.register_parametrization(memory, name, RelativeMetric(size))
             memory.parametrizations[name].original.requires_grad_(False)
 
+    def learn_evidence_scale(self):
+        q = torch.cat((self.score_quantiles, self.neighbor_quantiles[None]))
+        self.evidence_location = nn.Parameter(torch.cat((q[:2, 1], q[2:, 3])))
+        self.evidence_width = nn.Parameter(q[:, 2] - q[:, 0])
+        del self.score_quantiles, self.neighbor_quantiles
+
+    def standardize(self, observation, index):
+        return (observation - self.evidence_location[index]) / self.evidence_width[index].clamp_min(1.e-8)
+
     def metric_parameters(self):
         return ((self.appearance_memory, "metric"), (self.geometry_memory, "metric"),
                 (self.joint_memory, "transform"))
@@ -1276,6 +1297,8 @@ def restore_unified(model, state):
     """Migrate previous projections exactly; partially missing recent checkpoints remain invalid."""
     prefix = "shortlist.verifier."
     state = dict(state)
+    if "evidence_location" in state:
+        model.learn_evidence_scale()
     mode_id = state.get(prefix + "response_mode_id")
     if mode_id is not None:
         verifier = model.shortlist.verifier
@@ -1939,6 +1962,74 @@ def train_normal_relations(model, saved, destination, checkpoint, cohort, steps,
             gradient_clip=5.0,
         ),
     )
+
+
+def fit_joint(destination, checkpoint, steps, seed):
+    """Fit the deployed graph on aligned normal surfaces and actual normal score targets."""
+    if destination.exists() or steps < 0:
+        raise ValueError("Use a fresh output and a nonnegative update count")
+    parent = load_model(checkpoint)
+    model = load_model(checkpoint)
+    if model.shortlist.verifier.response_mode != INTRINSIC:
+        raise ValueError("Joint training requires the intrinsic response operator")
+    if not hasattr(model, "evidence_location"):
+        model.learn_evidence_scale()
+    destination.mkdir(parents=True)
+    origin = p.digest(checkpoint)
+    saved_steps = torch.load(checkpoint, map_location="cpu", weights_only=True)["steps"]
+    save_unified(model, destination / "initial.pt", seed, saved_steps, objective="joint", starting_checkpoint=origin)
+    if not steps:
+        return
+    optimizer = torch.optim.SGD(model.parameters(), lr=1.e-4)
+    fit = dict(normal_fit_groups(p.normal_populations()[0])[2])
+    starts = [i for i in fit if i < 207 and i+1 in fit and i+2 in fit]
+    host = p.FrozenHost()
+    initial = {k:v.detach().clone() for k,v in model.named_parameters()}
+    history = []
+    for step in range(steps):
+        rng = np.random.default_rng([seed, step, 1181])
+        frame = int(rng.choice(starts))
+        frames = range(frame, frame+3)
+        with torch.no_grad():
+            records = []
+            for f in frames:
+                raw = p.read_normal_record(fit[f])
+                records.append((raw, p.adapted_observations(host, raw["xyzi"], raw["slots"])))
+            raw, full = records[0]
+            center = full.xyz[rng.choice(p.normal_queries(frame,raw))] @ raw["pose"][:3,:3].T + raw["pose"][:3,3]
+            crops = [unified_crop(r,o,center) for r,o in records]
+            left,right = unified_correspondences(frames,crops,records)
+            obs,labels,inside = crops[0]
+            rows = np.flatnonzero(inside)
+            rows = np.sort(rng.choice(rows,min(256,len(rows)),replace=False))
+            target = parent.predict(obs)["score"]
+            peer = parent.predict(crops[1][0])["score"][right] if len(right) else None
+            patch = physical_patches(obs,rows)
+            distances = physical_targets(patch,patch.roll(1,0))
+            labels = torch.as_tensor(labels[rows],device=target.device)
+        e = {}
+        score = model.predict(obs,evidence=e)["score"]
+        if step == 0 and not torch.equal(score,target):
+            raise ValueError("Migrated scale changes first normal crop")
+        loss = F.smooth_l1_loss(score[rows],target[rows])
+        if peer is not None:
+            loss = loss + F.smooth_l1_loss(score[left],peer)
+        g = e["geometry"][rows]
+        valid = distances.isfinite()
+        if valid.any():
+            loss = loss + F.smooth_l1_loss((g-g.roll(1,0)).square().sum(1)[valid],distances[valid])
+        a = F.normalize(e["appearance"][rows],dim=1)
+        marked = (labels>=0) & (labels.roll(1)>=0)
+        if marked.any():
+            loss = loss + F.mse_loss((a*a.roll(1,0)).sum(1)[marked],(labels==labels.roll(1)).float()[marked])
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
+        optimizer.step()
+        history.append([frame,len(rows),len(left),float(loss.detach())])
+    save_unified(model,destination/"model.pt",seed,saved_steps+steps,objective="joint",starting_checkpoint=origin)
+    p.write_json(destination/"fit.json",dict(history=history, updates={k:float((v.detach()-initial[k]).norm())
+                 for k,v in model.named_parameters()}))
 
 
 def fit_unified(destination, seed, steps, seconds, checkpoint=None):
@@ -3149,7 +3240,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--export-pairs", action="store_true", help="Export aligned verifier inputs for fitted controls")
     train.add_argument("--cohort", type=Path, default=p.ROOT/"assets/runs/normal-tail/cohort.npz",
@@ -3205,14 +3296,18 @@ if __name__ == "__main__":
             objective = "relation"
         if objective is None and args.checkpoint is not None:
             saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-            if saved.get("objective") in ("normal-relation", "relation-initial"):
+            if saved.get("objective") == "joint":
+                objective = "joint"
+            elif saved.get("objective") in ("normal-relation", "relation-initial"):
                 objective = "relation"
             elif saved.get("steps", 0) > 0 and saved.get("objective") not in ("normal-compatibility", "anchored-compatibility"):
                 objective = "inherited"
             del saved
         if args.steps is None:
-            args.steps = 80 if objective == "relation" else 65536
-        if objective == "relation":
+            args.steps = 48 if objective == "joint" else (80 if objective == "relation" else 65536)
+        if objective == "joint":
+            fit_joint(args.destination,args.checkpoint or p.ROOT/"assets/runs/intrinsic-migrated/initial.pt",args.steps,args.seed)
+        elif objective == "relation":
             checkpoint = args.checkpoint or p.ROOT/"assets/runs/compatibility-anchored/model.pt"
             fit_relation(args.destination, checkpoint, args.cohort, args.steps, args.seed, args.sampling,
                          args.seconds, args.relation_mode, args.draw_seed)
