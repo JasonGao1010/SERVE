@@ -15,7 +15,7 @@ import train
 from train import p
 
 
-def measure(q,bank,basis,precision,tau2):
+def measure(q,bank,basis,precision,tau2, *, fourth=False):
     centers = bank @ basis
     w = np.broadcast_to(precision,centers.shape)
     linear = centers*w
@@ -27,7 +27,10 @@ def measure(q,bank,basis,precision,tau2):
         if np.min(d2)<-1.e-8:
             raise ValueError("Negative squared Mahalanobis distance")
         evidence = math.log(len(bank)) - logsumexp(-np.maximum(d2,0)/(2*tau2),axis=1)
-        results.append(np.column_stack((2*tau2*evidence,evidence+.5*bank.shape[1]*math.log(2*math.pi*tau2))))
+        columns = [2*tau2*evidence, evidence+.5*bank.shape[1]*math.log(2*math.pi*tau2)]
+        if fourth:
+            columns.append(np.maximum(np.partition(d2,3,axis=1)[:,3],0))
+        results.append(np.column_stack(columns))
     return np.concatenate(results).T
 
 
@@ -41,6 +44,7 @@ def assess(panel, scores, nll, threshold):
     return stats
 
 
+@torch.inference_mode()
 def main(output):
     if output.exists():
         raise FileExistsError(output)
@@ -60,16 +64,24 @@ def main(output):
                   frames={k:[f for f,_ in v] for k,v in groups.items()},template_counts=counts.tolist(),methods={})
     affine = model.view_affine.cpu().numpy()
     for name in ("fourth","isotropic","shared","local"):
-        scores,nll = {},{}
+        scores,ranked,nll = {},{},{}
         for panel,values in data.items():
             if name=="fourth":
                 radius2,nll[panel] = values["radius"]**2,None
             else:
-                square,nll[panel] = measure(values["q"],bank,basis,**shapes[name])
+                square,nll[panel],fourth = measure(values["q"],bank,basis,**shapes[name],fourth=True)
+                rank2 = fourth + values["delta2"]
+                if name=="isotropic":
+                    np.testing.assert_allclose(rank2,values["radius"]**2,rtol=1.e-11,atol=1.e-11)
+                ranked[panel] = np.sqrt(rank2+values["extra"])*affine[0]+affine[1]
                 radius2 = square + values["delta2"]
             scores[panel] = np.sqrt(radius2+values["extra"])*affine[0]+affine[1]
-        threshold = float(np.quantile(scores["scale"],.99,method="higher"))
-        result["methods"][name]=dict(q99=threshold,panels={k:assess(data[k],scores[k],nll[k],threshold) for k in ("probe","later")})
+        for label,values,nlls in ((name,scores,nll),(name+"_fourth",ranked,{})):
+            if not values:
+                continue
+            threshold = float(np.quantile(values["scale"],.99,method="higher"))
+            result["methods"][label]=dict(q99=threshold,panels={
+                k:assess(data[k],values[k],nlls.get(k),threshold) for k in ("probe","later")})
     result["wall_seconds"] = time.perf_counter()-started
     p.write_json(output,result)
 
