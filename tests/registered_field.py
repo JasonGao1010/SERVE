@@ -71,7 +71,11 @@ def run(parent, checkpoint, output):
                     continue
                 ix = np.searchsorted(obs.ids,data["slot"][mask])
                 assert np.array_equal(obs.ids[ix],data["slot"][mask])
-                q = train.reference_query(model,state,ix)
+                # Reconstruct the production GEMMs on the same full-scan blocks.
+                # Selecting rows before the float32 scene projection changes its reduction order.
+                full_query = torch.cat([train.reference_query(model,state,slice(start,start+8192))
+                                        for start in range(0,len(obs.ids),8192)])
+                q = full_query[ix]
                 mu,logvar,r,logits = cpu_head(q.float())
                 physical = cdist(mu.numpy(),bank,"sqeuclidean")/(2*bank.shape[1])+logvar.exp().numpy()[:,None]/2
                 cost = physical-r.sigmoid().numpy()[:,None]*(logits.softmax(1).numpy() @ logs.T)
@@ -82,7 +86,7 @@ def run(parent, checkpoint, output):
                 diff = (distances[:,0]-state["joint_distance"][ix].cpu()).abs().max().item()
                 result["max_distance_error"] = max(result["max_distance_error"],diff)
                 if diff>1.e-6:
-                    raise ValueError("Observed joint distance differs from selected template")
+                    raise ValueError(f"Observed distance error {diff} on frame {f}")
                 label = data["peer_label"][mask]
                 true_cost = cdist(data["peer_measured"][mask]/scale,bank,"sqeuclidean")/(2*bank.shape[1])
                 scores = assess(ids[j][ix],true_cost,logs[:,label.clip(0)].T,data["ordinary_weight"][mask],label)
