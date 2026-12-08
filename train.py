@@ -2123,7 +2123,7 @@ def collect_appearance_coordinates(model, host, frames):
     for frame,record in frames:
         raw = p.read_normal_record(record)
         obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
-        inp = train.native_measurements(obs,np.arange(len(obs.ids)))
+        inp = native_measurements(obs,np.arange(len(obs.ids)))
         _,enc = model.encode_measurements(obs,inp)
         rows = p.normal_queries(frame,raw)
         a,b = (enc[k][rows] for k in ("appearance","alternate_appearance"))
