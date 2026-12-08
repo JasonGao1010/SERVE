@@ -2207,8 +2207,43 @@ def fit_appearance_kernel(model, data, seed, mode="kernel"):
                 update_norms=[float((v.detach()-start).norm()) for v,start in zip(params,initial)])
 
 
+def enrollment_assignment(x,centers):
+    # Squared Euclidean assignment in the independent deployment's joint coordinates.
+    norm=np.square(centers).sum(1)
+    return np.concatenate([(norm-2*b@centers.T).argmin(1) for b in np.array_split(x,16)])
+
+
+def enrollment_medoids(x,initial):
+    chosen=initial.copy()
+    costs=[]
+    for step in range(9):
+        index=enrollment_assignment(x,x[chosen])
+        costs.append(float(np.square(x-x[chosen[index]]).sum(1).mean()))
+        if step==8:
+            break
+        for group in np.unique(index):
+            rows=np.flatnonzero(index==group)
+            # Within a cell the observed point nearest its mean minimizes total squared distance.
+            center=x[rows].mean(0)
+            chosen[group]=rows[np.square(x[rows]-center).sum(1).argmin()]
+    assert (np.diff(costs)<=1.e-9).all()
+    return chosen,costs
+
+
+def enrollment_profiles(x,physical,allowed,chosen,pooled):
+    means=physical[chosen].copy()
+    hist=allowed[chosen].copy()
+    if pooled:
+        index=enrollment_assignment(x,x[chosen])
+        for i in np.unique(index):
+            rows=index==i
+            means[i]=physical[rows].mean(0)
+            hist[i]=allowed[rows].sum(0)
+    return means,(hist+1/hist.shape[1])/(hist.sum(1,keepdims=True)+1)
+
+
 @torch.no_grad()
-def initialize_normal_field(seed, *, appearance_report=None):
+def initialize_normal_field(seed, *, appearance_report=None, pooled_medoids=False):
     """Enroll real, aligned marginal and joint references and estimate scales on disjoint frames."""
     p.seed_all(seed)
     host = p.FrozenHost()
@@ -2236,10 +2271,17 @@ def initialize_normal_field(seed, *, appearance_report=None):
                     appearance_report["frames"] = [i for i,_ in frames_for_kernel]
                     del samples
             # Select full-scan raw neighborhoods before encoding the enrollment returns.
-            rows = p.normal_queries(f,raw)[::64]
+            rows = p.normal_queries(f,raw)
+            if role or not pooled_medoids:
+                rows = rows[::64]
             x,patch,points = native_measurements(obs,rows)
             a,b,g,_,var = native_components(model,x,patch)
             joint = model.joint_features(a,g)
+            if role == 0 and pooled_medoids:
+                # Preserve the original 64-row forward on the anchors of each enrollment frame.
+                original_a,_,original_g,_,_ = native_components(model,x[::64],patch[::64])
+                a[::64],g[::64] = original_a,original_g
+                joint[::64] = model.joint_features(original_a,original_g)
             measured = torch.as_tensor(measured_support(obs.xyz)[rows],device=a.device)
             label = raw["allowed"][rows]
             if role == 0:
@@ -2251,15 +2293,28 @@ def initialize_normal_field(seed, *, appearance_report=None):
         if role == 0:
             a,g,j,physical,labels = [torch.cat(column) for column in zip(*observations)]
             v = model.shortlist.verifier
+            original = slice(None,None,64) if pooled_medoids else slice(None)
+            profile_scale = physical[original].std(0).clamp_min(.001)
+            bias = torch.cat((F.normalize(a[original]),F.normalize(g[original])),1).mean(0)
+            if pooled_medoids:
+                coordinates = j.double().cpu().numpy()
+                chosen,_ = enrollment_medoids(coordinates,np.arange(0,len(j),64))
+                means,prior = enrollment_profiles(coordinates,physical.double().cpu().numpy(),
+                                                 labels.double().cpu().numpy(),chosen,True)
+                a,g,j,labels = (tensor[chosen] for tensor in (a,g,j,labels))
+                physical = torch.as_tensor(means,device=a.device)
+                classes = torch.as_tensor(prior,device=a.device)
+            else:
+                classes = (labels.float()+1/model.classes)/(labels.sum(1,keepdim=True)+1)
             for bank,values in ((model.appearance_memory,F.normalize(a)),(model.geometry_memory,F.normalize(g))):
                 bank.bank.copy_(values)
                 bank.classes.copy_(torch.where(labels.any(1),labels.long().argmax(1),-1))
             model.joint_memory.bank.copy_(j)
             v.tokens.copy_(j)
             v.compatibility.profiles.copy_(physical)
-            v.compatibility.scale.copy_(physical.std(0).clamp_min(.001))
-            v.relation.classes.copy_((labels.float()+1/model.classes)/(labels.sum(1,keepdim=True)+1))
-            model.neighbor_bias.copy_(torch.cat((F.normalize(a),F.normalize(g)),1).mean(0))
+            v.compatibility.scale.copy_(profile_scale)
+            v.relation.classes.copy_(classes)
+            model.neighbor_bias.copy_(bias)
             diagnostics = []
     values = torch.cat(diagnostics).double()
     quantiles = torch.quantile(values,values.new_tensor([.25,.5,.75,.95]),dim=0).T
@@ -2441,7 +2496,7 @@ def reference_boundary(parent, evidence, rows):
 FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "normal-field", "registered-joint", "patch-joint")
 
 
-def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, field_optimizer=None):
+def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, field_optimizer=None, pooled_medoids=False):
     """Fit the deployed graph on measured normal surfaces with optional migration supervision."""
     if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Use a fresh output, nonnegative steps and positive finite seconds")
@@ -2485,7 +2540,12 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
     appearance_report = {} if appearance_kernel else None
     if appearance_kernel or saved.get("appearance_initialization") == "kernel":
         details["appearance_initialization"] = "kernel"
-    model = load_model(checkpoint) if checkpoint is not None else initialize_normal_field(seed, appearance_report=appearance_report)
+    if pooled_medoids and (not independent or checkpoint is not None):
+        raise ValueError("Pooled medoid enrollment requires fresh normal-only initialization")
+    if pooled_medoids or saved.get("enrollment") == "pooled-medoids":
+        details["enrollment"] = "pooled-medoids"
+    model = load_model(checkpoint) if checkpoint is not None else initialize_normal_field(
+        seed, appearance_report=appearance_report, pooled_medoids=pooled_medoids)
     if registered and (not hasattr(model,"outcome") or not hasattr(model.outcome,"unconditional_support")):
         raise ValueError("Registered joint refinement requires the all-bank absolute support selector")
     if model.shortlist.verifier.response_mode != INTRINSIC:
@@ -3845,6 +3905,7 @@ if __name__ == "__main__":
                        help="Use the whole normal bank for absolute support with registered explanation selection")
     train.add_argument("--field-optimizer", choices=("sgd", "adam"),
                        help="Optimizer for independent joint fitting; resume the stored optimizer by default")
+    train.add_argument("--pooled-medoids",action="store_true",help="Enroll shared representative normal identities and pooled member profiles")
     train.add_argument("--appearance-kernel", action="store_true",
                        help="Learn the appearance coordinate from normal cross-frame pairs before enrollment")
     train.add_argument("--export-pairs", action="store_true", help="Export aligned verifier inputs for fitted controls")
@@ -3908,6 +3969,10 @@ if __name__ == "__main__":
             elif saved.get("steps", 0) > 0 and saved.get("objective") not in ("normal-compatibility", "anchored-compatibility"):
                 objective = "inherited"
             del saved
+        if args.pooled_medoids:
+            if args.checkpoint is not None or objective not in (None,"normal-field"):
+                parser.error("--pooled-medoids requires fresh normal-field enrollment")
+            objective = "normal-field"
         if args.appearance_kernel:
             if args.checkpoint is not None or objective not in (None,"normal-field"):
                 parser.error("--appearance-kernel requires fresh normal-field enrollment")
@@ -3921,7 +3986,7 @@ if __name__ == "__main__":
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
-                      field_optimizer=args.field_optimizer)
+                      field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids)
         elif objective == "registered":
             fit_registered(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seconds,args.seed,
                            unconditional_support=args.unconditional_joint_support)

@@ -12,41 +12,6 @@ import train
 from train import p
 
 
-def assign(x,centers):
-    # Squared Euclidean assignment in the independent deployment's joint coordinates.
-    norm=np.square(centers).sum(1)
-    return np.concatenate([(norm-2*b@centers.T).argmin(1) for b in np.array_split(x,16)])
-
-
-def medoids(x,initial):
-    chosen=initial.copy()
-    costs=[]
-    for step in range(9):
-        index=assign(x,x[chosen])
-        costs.append(float(np.square(x-x[chosen[index]]).sum(1).mean()))
-        if step==8:
-            break
-        for group in np.unique(index):
-            rows=np.flatnonzero(index==group)
-            # Within a cell the observed point nearest its mean minimizes total squared distance.
-            center=x[rows].mean(0)
-            chosen[group]=rows[np.square(x[rows]-center).sum(1).argmin()]
-    assert (np.diff(costs)<=1.e-9).all()
-    return chosen,costs
-
-
-def profiles(x,physical,allowed,chosen,pooled):
-    means=physical[chosen].copy()
-    hist=allowed[chosen].copy()
-    if pooled:
-        index=assign(x,x[chosen])
-        for i in np.unique(index):
-            rows=index==i
-            means[i]=physical[rows].mean(0)
-            hist[i]=allowed[rows].sum(0)
-    return means,(hist+1/hist.shape[1])/(hist.sum(1,keepdims=True)+1)
-
-
 @torch.inference_mode()
 def run(out):
     if out.exists():
@@ -75,11 +40,11 @@ def run(out):
     x[old]=bank
     v=model.shortlist.verifier
     np.testing.assert_array_equal(physical[old],v.compatibility.profiles.cpu().numpy())
-    new,distortion=medoids(x,old)
+    new,distortion=train.enrollment_medoids(x,old)
     specs={}
     for name,chosen in dict(original=old,medoid=new).items():
         for pooled in (False,True):
-            mu,prior=profiles(x,physical,allowed,chosen,pooled)
+            mu,prior=train.enrollment_profiles(x,physical,allowed,chosen,pooled)
             specs[name+("_pooled" if pooled else "_single")]=(x[chosen],mu,prior)
     np.testing.assert_allclose(specs["original_single"][2],v.relation.classes.cpu().numpy(),atol=1.e-7)
     scale=v.compatibility.scale.cpu().numpy()
