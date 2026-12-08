@@ -2503,7 +2503,7 @@ def ray_training_observations(fit):
     return tuple(torch.from_numpy(np.concatenate(v)) for v in zip(*samples)),frames
 
 
-def fit_ray_density(data, seed, steps, *, mixture=True, seconds=float("inf"), head=None, resume=None):
+def fit_ray_density(data, seed, steps, *, mixture=True, seconds=float("inf"), head=None, resume=None, report=None):
     """Fit a conditional range law on CPU with identical draws for the distribution controls."""
     if steps<1 or seconds<=0:
         raise ValueError("Range-density fitting requires positive updates and time")
@@ -2516,6 +2516,9 @@ def fit_ray_density(data, seed, steps, *, mixture=True, seconds=float("inf"), he
         if head is None:
             head = RayDensity(x.mean((0,1)),x.std((0,1)).clamp_min(1.e-6))
         optimizer = torch.optim.Adam(head.parameters(),lr=.001)
+        if report is not None:
+            initial = {name:v.detach().clone() for name,v in head.named_parameters()}
+            gradients = {name:0. for name in initial}
         rng = np.random.default_rng(seed)
         if resume is not None:
             optimizer.load_state_dict(resume["optimizer"])
@@ -2529,8 +2532,16 @@ def fit_ray_density(data, seed, steps, *, mixture=True, seconds=float("inf"), he
             loss = nll.mean()
             optimizer.zero_grad()
             loss.backward()
+            if report is not None:
+                for name,v in head.named_parameters():
+                    if v.grad is not None:
+                        gradients[name] = max(gradients[name],float(v.grad.norm()))
             optimizer.step()
             losses.append(float(loss.detach()))
+        if report is not None:
+            report["max_gradient"] = gradients
+            report["parameter_updates"] = {name:float((v.detach()-initial[name]).norm())
+                                           for name,v in head.named_parameters()}
     finally:
         torch.set_num_threads(threads)
     return head,losses,dict(optimizer=optimizer.state_dict(),draws=rng.bit_generator.state)
@@ -2546,11 +2557,15 @@ def fit_ray_field(destination, checkpoint, steps, seed, seconds):
     if continuing and (saved.get("objective")!="ray-support" or saved["seed"]!=seed or "ray_state" not in saved):
         raise ValueError("Continuing the fitted ray law requires its original seed, draws and Adam state")
     fit,_,_ = p.normal_populations()
+    preparation = time.perf_counter()
     observed,frames = ray_training_observations(fit)
+    measured = dict(preparation_seconds=time.perf_counter()-preparation)
     started = time.perf_counter()
     density,losses,ray_state = fit_ray_density(observed,seed,steps,seconds=seconds,
-        head=model.ray_support.density if continuing else None,resume=saved.get("ray_state") if continuing else None)
+        head=model.ray_support.density if continuing else None,resume=saved.get("ray_state") if continuing else None,
+        report=measured)
     fit_time = time.perf_counter()-started
+    calibration = time.perf_counter()
     host = p.FrozenHost()
     scale = normal_fit_groups(fit)[1]
     scores,old,scale_frames = [],[],[]
@@ -2571,7 +2586,8 @@ def fit_ray_field(destination, checkpoint, steps, seed, seconds):
                  starting_checkpoint=p.digest(checkpoint),normal_initialization=saved.get("normal_initialization",False))
     p.write_json(destination/"fit.json",dict(frames=frames,scale_frames=scale_frames,examples=len(observed[0]),
                  updates=len(losses),exposures=len(losses)*256,fit_seconds=fit_time,
-                 nll=[float(np.mean(losses[i:i+256])) for i in range(0,len(losses),256)]))
+                 scale_seconds=time.perf_counter()-calibration,peak_cuda_bytes=torch.cuda.max_memory_allocated(),
+                 **measured,nll=[float(np.mean(losses[i:i+256])) for i in range(0,len(losses),256)]))
 
 
 def reference_query(model, evidence, rows):
