@@ -74,8 +74,79 @@ def main(output):
     p.write_json(output,result)
 
 
+@torch.inference_mode()
+def verify(checkpoint, output):
+    if output.exists():
+        raise FileExistsError(output)
+    parent, candidate = train.load_model(), train.load_model(checkpoint)
+    host = p.FrozenHost()
+    memory = candidate.appearance_memory
+    dist = memory.distribution
+    basis = dist.basis.cpu().numpy()
+    precision = (dist.log_precision-dist.log_precision.mean(1,keepdim=True)).exp().cpu().numpy()
+    variance = float(dist.log_variance.exp())
+    bank = memory.bank.cpu().numpy()
+    affine = candidate.view_affine.cpu().numpy()
+    fit,probe,_ = p.normal_populations()
+    _,scale,_ = train.normal_fit_groups(fit)
+    groups = dict(scale=[scale[i] for i in np.linspace(0,len(scale)-1,8,dtype=int)],
+                  probe=[(f,r) for f,r in probe if f in (219,249,279,309)],
+                  later=[(f,r) for f,r in probe if f in (319,329,339,349)])
+    result = dict(checkpoint=p.digest(checkpoint), observed=0, changed_scores=0, maximum_formula_error=0.,
+                  prediction_seconds=[0.,0.], panels={})
+    thresholds = None
+    for group,frames in groups.items():
+        rows_by_frame = []
+        for index,(frame,record) in enumerate(frames):
+            raw = p.read_normal_record(record)
+            obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
+            rows = p.normal_queries(frame,raw)
+            snapshots = {}
+            for n in ((0,1) if index%2==0 else (1,0)):
+                model = (parent,candidate)[n]
+                evidence = {}
+                torch.cuda.synchronize()
+                start = time.perf_counter()
+                out = model.predict(obs,evidence=evidence)
+                torch.cuda.synchronize()
+                result["prediction_seconds"][n] += time.perf_counter()-start
+                assert np.array_equal(out["slots"],obs.ids) and torch.equal(out["logits"],obs.logits)
+                assert torch.equal(out["semantic"],obs.logits.argmax(1))
+                snapshots[n] = (out["score"].cpu().numpy(),evidence["reference_ids"].cpu().numpy())
+                if n:
+                    q,delta = model.appearance_coordinates(evidence["appearance"][rows],evidence["alternate_appearance"][rows],memory)
+                    square,_ = measure(q.numpy(),bank,basis,precision,variance)
+                    expected = np.sqrt(square+delta.square().sum(1).numpy()+evidence["view_variance"][rows].cpu().numpy())*affine[0]+affine[1]
+                    actual = evidence["appearance_radius"][rows].cpu().numpy()
+                    error = float(np.max(np.abs(expected-actual)))
+                    if error > 1.e-8:
+                        raise ValueError("Deployment and independent template distribution disagree")
+                    result["maximum_formula_error"] = max(result["maximum_formula_error"],error)
+                del evidence,out
+            if not np.array_equal(snapshots[0][1],snapshots[1][1]):
+                raise ValueError("Changing appearance support changed joint retrieval")
+            result["observed"] += len(obs.ids)
+            result["changed_scores"] += int((snapshots[0][0]!=snapshots[1][0]).sum())
+            labels = raw["allowed"][rows]
+            rows_by_frame.append((snapshots[0][0][rows],snapshots[1][0][rows],np.where(labels.any(1),labels.argmax(1),-1),
+                                  obs.logits[rows].argmax(1).cpu().numpy()))
+        old,new,labels,semantic = map(np.concatenate,zip(*rows_by_frame))
+        if group=="scale":
+            thresholds = [float(np.quantile(x,.99,method="higher")) for x in (old,new)]
+            result["thresholds"] = thresholds
+        else:
+            data = dict(label=labels,semantic=semantic)
+            result["panels"][group] = [assess(data,x,None,t) for x,t in zip((old,new),thresholds)]
+    p.write_json(output,result)
+
+
 if __name__ == "__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output",type=Path)
+    parser.add_argument("--checkpoint",type=Path,help="Verify the complete fitted field against the accepted deployment")
+    args=parser.parse_args()
     with threadpool_limits(limits=4):
-        main(parser.parse_args().output)
+        if args.checkpoint:
+            verify(args.checkpoint,args.output)
+        else:
+            main(args.output)
