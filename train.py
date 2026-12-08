@@ -2152,11 +2152,11 @@ def fit_appearance_kernel(model, data, seed, mode="kernel"):
 
 
 @torch.no_grad()
-def initialize_normal_field(seed):
+def initialize_normal_field(seed, *, appearance_report=None):
     """Enroll real, aligned marginal and joint references and estimate scales on disjoint frames."""
     p.seed_all(seed)
     host = p.FrozenHost()
-    enrollment, scale_frames, _ = normal_fit_groups(p.normal_populations()[0])
+    enrollment, scale_frames, optimizer_frames = normal_fit_groups(p.normal_populations()[0])
     observations = []
     model = None
     for role, frames in enumerate((enrollment,scale_frames)):
@@ -2171,6 +2171,14 @@ def initialize_normal_field(seed):
                 model.range_scales.fill_(1.)
                 model.neighbor_weight.zero_()
                 model.neighbor_bias.zero_()
+                if appearance_report is not None:
+                    frames_for_kernel = [(i,r) for i,r in optimizer_frames if i < 210 and i % 10 in (3,6)]
+                    before = time.perf_counter()
+                    samples = normal_appearance_samples(host, frames_for_kernel)
+                    appearance_report["preparation_seconds"] = time.perf_counter()-before
+                    appearance_report.update(fit_appearance_kernel(model,samples,seed))
+                    appearance_report["frames"] = [i for i,_ in frames_for_kernel]
+                    del samples
             # Select full-scan raw neighborhoods before encoding the enrollment returns.
             rows = p.normal_queries(f,raw)[::64]
             x,patch,points = native_measurements(obs,rows)
@@ -2228,7 +2236,7 @@ def reference_boundary(parent, evidence, rows):
 FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "normal-field")
 
 
-def fit_joint(destination, checkpoint, steps, seed, objective, seconds):
+def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False):
     """Fit the deployed graph on measured normal surfaces with optional migration supervision."""
     if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Use a fresh output, nonnegative steps and positive finite seconds")
@@ -2266,7 +2274,12 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds):
                    field_teacher=str(teacher_path) if teacher_path else None,
                    field_teacher_digest=p.digest(teacher) if teacher else None)
     parent = load_model(teacher) if teacher is not None else None
-    model = load_model(checkpoint) if checkpoint is not None else initialize_normal_field(seed)
+    if appearance_kernel and (not independent or checkpoint is not None):
+        raise ValueError("Appearance pretraining precedes fresh normal-only enrollment")
+    appearance_report = {} if appearance_kernel else None
+    if appearance_kernel or saved.get("appearance_initialization") == "kernel":
+        details["appearance_initialization"] = "kernel"
+    model = load_model(checkpoint) if checkpoint is not None else initialize_normal_field(seed, appearance_report=appearance_report)
     if model.shortlist.verifier.response_mode != INTRINSIC:
         raise ValueError("Joint training requires the intrinsic response operator")
     if not hasattr(model, "evidence_location"):
@@ -2278,6 +2291,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds):
             raise ValueError("Distance-coordinate migration requires a zero raw residual")
         model.register_buffer("bank_coordinates", torch.tensor(True))
     destination.mkdir(parents=True)
+    if appearance_report is not None:
+        p.write_json(destination/"appearance-fit.json", appearance_report)
     saved_steps = saved.get("steps",0)
     save_unified(model,destination/"initial.pt",seed,saved_steps,field_draws=completed,**details)
     if not steps:
@@ -3573,6 +3588,8 @@ if __name__ == "__main__":
     train.add_argument("--seed", type=int, default=SEED)
     train.add_argument("--objective", choices=("metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
+    train.add_argument("--appearance-kernel", action="store_true",
+                       help="Learn the appearance coordinate from normal cross-frame pairs before enrollment")
     train.add_argument("--export-pairs", action="store_true", help="Export aligned verifier inputs for fitted controls")
     train.add_argument("--cohort", type=Path, default=p.ROOT/"assets/runs/normal-tail/cohort.npz",
                        help="Full-scan normal relation observations for the relation objective")
@@ -3634,11 +3651,15 @@ if __name__ == "__main__":
             elif saved.get("steps", 0) > 0 and saved.get("objective") not in ("normal-compatibility", "anchored-compatibility"):
                 objective = "inherited"
             del saved
+        if args.appearance_kernel:
+            if args.checkpoint is not None or objective not in (None,"normal-field"):
+                parser.error("--appearance-kernel requires fresh normal-field enrollment")
+            objective = "normal-field"
         if args.steps is None:
             args.steps = 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
-            fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds)
+            fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel)
         elif objective == "relation":
             checkpoint = args.checkpoint or p.ROOT/"assets/runs/compatibility-anchored/model.pt"
             fit_relation(args.destination, checkpoint, args.cohort, args.steps, args.seed, args.sampling,
