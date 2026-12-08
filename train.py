@@ -2160,7 +2160,7 @@ def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent
         model.learn_evidence_scale()
     if pooled:
         model.learn_pooling()
-    if metric and not hasattr(model, "bank_coordinates"):
+    if (metric or (independent and checkpoint is None)) and not hasattr(model, "bank_coordinates"):
         if any(parameter.count_nonzero() for parameter in model.expansion["joint_residual"].parameters()):
             raise ValueError("Distance-coordinate migration requires a zero raw residual")
         model.register_buffer("bank_coordinates", torch.tensor(True))
@@ -2204,9 +2204,10 @@ def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent
             peer = parent.predict(crops[1][0])["score"][right] if parent is not None and len(right) and not explain else None
             if len(right) and pooled:
                 physical_peer = torch.as_tensor(measured_support(crops[1][0].xyz)[right],device=obs.features.device)
-            patch = physical_patches(obs,rows)
-            distances = physical_targets(patch,patch.roll(1,0))
-            labels = torch.as_tensor(labels[rows],device=obs.features.device)
+            if not explain:
+                patch = physical_patches(obs,rows)
+                patch_distances = physical_targets(patch,patch.roll(1,0))
+                labels = torch.as_tensor(labels[rows],device=obs.features.device)
         e = {}
         score = model.predict(obs,evidence=e)["score"]
         if target is not None and step == 0 and not torch.allclose(score,target,rtol=0,atol=2.e-5 if pooled else 0):
@@ -2229,14 +2230,15 @@ def fit_joint(destination, checkpoint, steps, seed, *, pooled=False, independent
                 loss = loss + F.smooth_l1_loss(score[left],-agreement.amax(1).clamp_min(1.e-6).log())
         if peer is not None:
             loss = loss + F.smooth_l1_loss(score[left],peer)
-        g = e["geometry"][rows]
-        valid = distances.isfinite()
-        if valid.any() and not explain:
-            loss = loss + F.smooth_l1_loss((g-g.roll(1,0)).square().sum(1)[valid],distances[valid])
-        a = F.normalize(e["appearance"][rows],dim=1)
-        marked = (labels>=0) & (labels.roll(1)>=0)
-        if marked.any() and not explain:
-            loss = loss + F.mse_loss((a*a.roll(1,0)).sum(1)[marked],(labels==labels.roll(1)).float()[marked])
+        if not explain:
+            g = e["geometry"][rows]
+            valid = patch_distances.isfinite()
+            if valid.any():
+                loss = loss + F.smooth_l1_loss((g-g.roll(1,0)).square().sum(1)[valid],patch_distances[valid])
+            a = F.normalize(e["appearance"][rows],dim=1)
+            marked = (labels>=0) & (labels.roll(1)>=0)
+            if marked.any():
+                loss = loss + F.mse_loss((a*a.roll(1,0)).sum(1)[marked],(labels==labels.roll(1)).float()[marked])
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
