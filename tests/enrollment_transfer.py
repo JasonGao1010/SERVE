@@ -20,6 +20,9 @@ def run(control,candidate,output):
     np.testing.assert_allclose(scale,models[1].shortlist.verifier.compatibility.scale.cpu().numpy(),atol=2.e-6,rtol=0)
     fit,probe,_=p.normal_populations()
     records=dict(fit+probe)
+    exposed=set()
+    for role in train.normal_fit_groups(fit)[:2]:
+        exposed.update(role[i][0] for i in np.linspace(0,len(role)-1,8,dtype=int))
     host=p.FrozenHost()
     result=dict(checkpoints=[p.digest(path) for path in (control,candidate)],panels={},advance=True)
     for folder in ("normal-tail","normal-tail-later"):
@@ -28,7 +31,7 @@ def run(control,candidate,output):
         classes=[defaultdict(list),defaultdict(list)]
         used=[]
         for f in np.unique(d["frame"]):
-            if f==289:
+            if exposed.intersection((f,f-1,f-2)):
                 continue
             mask=d["frame"]==f
             used.append(int(f))
@@ -53,6 +56,7 @@ def run(control,candidate,output):
                 values[i].append([float((np.log(4)-logsumexp(-err,axis=1)).mean()),float(loss.mean())])
                 for k in np.unique(y[mapped]):
                     classes[i][int(k)].extend(loss[y[mapped]==k].tolist())
+        assert len(used)==(8 if folder=="normal-tail" else 4)
         scores=[list(np.mean(v,axis=0))+[float(np.mean([np.mean(vals) for vals in by_class.values()]))]
                 for v,by_class in zip(values,classes)]
         result["panels"][folder]=dict(frames=used,physical_micro_macro=scores)
