@@ -14,23 +14,7 @@ import prepare as p
 import train
 
 
-def panel(folder, split, records):
-    with np.load(folder / "cohort.npz") as data:
-        rows = (data["split"] == split) & data["ordinary"] & data["peer_valid"]
-        values = {k: data[k][rows] for k in ("frame", "slot", "peer_slot", "measured", "peer_measured",
-                                             "ordinary_weight", "peer_label")}
-    for frame in np.unique(values["frame"]):
-        mask = values["frame"] == frame
-        for shift, slots, target in ((0, "slot", "measured"), (-1, "peer_slot", "peer_measured")):
-            raw = p.read_normal_record(records[frame + shift])
-            ids = values[slots][mask]
-            indices = np.searchsorted(raw["slots"], ids)
-            if not np.array_equal(raw["slots"][indices], ids) or not raw["normal"][indices].all():
-                raise ValueError("Registered observations lost their normal original slots")
-            actual = train.measured_support(raw["xyzi"][:, :3])[indices]
-            if not np.array_equal(actual, values[target][mask]):
-                raise ValueError("Cached physical measurement differs from current raw geometry")
-    return values
+from train import registered_panel as panel
 
 
 def conditional_peers(source, query, frame):

@@ -364,6 +364,38 @@ class NormalMemory(nn.Module):
         self.register_buffer("classes", torch.empty(512, dtype=torch.long))
 
 
+class OutcomeHead(nn.Module):
+    def __init__(self,mean,scale,dimensions,classes):
+        super().__init__()
+        self.register_buffer("center",torch.as_tensor(mean,dtype=torch.float32))
+        self.register_buffer("scale",torch.as_tensor(scale,dtype=torch.float32))
+        self.width = dimensions
+        self.network = nn.Sequential(nn.Linear(len(mean),64),nn.LayerNorm(64),nn.GELU(),nn.Linear(64,dimensions+2+classes))
+
+    def forward(self,x):
+        out = self.network((x-self.center)/self.scale)
+        return out[:,:self.width],out[:,self.width].clamp(-12,12),out[:,self.width+1],out[:,self.width+2:]
+
+
+    def select(self,query,memory,verifier):
+        """Forecast repeat compatibility for selection and return observed distances for scoring."""
+        device = self.center.device
+        mu,logvar,available,logits = self(query.to(device=device,dtype=torch.float32))
+        physical = verifier.compatibility
+        bank = physical.profiles.double()/physical.scale.double()
+        # Twice the cross term and the squared bank norm suffice for ranking.
+        # The predictive variance and squared predicted mean are common to every identity.
+        d = bank.shape[1]
+        cost = (bank.square().sum(1)/2-mu.double() @ bank.T)/d
+        cost = cost - available.sigmoid().double()[:,None]*(logits.softmax(1).double() @ verifier.relation.classes.double().log().T)
+        ids = torch.argsort(cost,dim=1,stable=True)[:,:4]
+        # Resolve exact observed-distance ties by enrollment identity.
+        ids = ids.sort(1).values.cpu()
+        distance = (query[:,None]-memory.bank.cpu()[ids]).norm(dim=2)
+        order = distance.argsort(dim=1,stable=True)
+        return ids.gather(1,order).to(device),distance.gather(1,order).to(device)
+
+
 class JointMemory(nn.Module):
     def __init__(self):
         super().__init__()
@@ -989,11 +1021,19 @@ class NativeR3(nn.Module):
             geo, _ = self.marginal(g, self.geometry_memory)
             delta = enc["joint_residual"][start:start + len(a)] if "joint_residual" in enc else None
             metric = hasattr(self, "bank_coordinates")
-            selected = self.joint_memory(self.joint_features(a,g,None if metric else delta),
-                                         all_distances=with_distances,residual=delta if metric else None)
-            joint,ids = selected[:2]
-            if with_distances:
-                distances.append(selected[2])
+            features = self.joint_features(a,g,None if metric else delta)
+            residual = delta if metric else None
+            if hasattr(self,"outcome"):
+                query = self.joint_memory.coordinates(features,residual)
+                ids,observed = self.outcome.select(query,self.joint_memory,self.shortlist.verifier)
+                joint = observed[:,0]
+                if with_distances:
+                    distances.append(observed)
+            else:
+                selected = self.joint_memory(features,all_distances=with_distances,residual=residual)
+                joint,ids = selected[:2]
+                if with_distances:
+                    distances.append(selected[2])
             start += len(a)
             parts.append(
                 torch.stack(
@@ -1406,6 +1446,8 @@ def restore_unified(model, state):
     """Migrate previous projections exactly; partially missing recent checkpoints remain invalid."""
     prefix = "shortlist.verifier."
     state = dict(state)
+    if "outcome.center" in state:
+        model.outcome = OutcomeHead(state["outcome.center"],state["outcome.scale"],8,model.classes)
     if "bank_coordinates" in state:
         model.register_buffer("bank_coordinates", state["bank_coordinates"].clone())
     if "evidence_location" in state:
@@ -2223,6 +2265,135 @@ def reference_query(model, evidence, rows):
     features = model.joint_features(evidence["appearance"][rows], evidence["geometry"][rows],
                                     None if metric else residual)
     return model.joint_memory.coordinates(features,residual if metric else None)
+
+
+def registered_panel(folder, split, records):
+    with np.load(folder / "cohort.npz") as data:
+        rows = (data["split"] == split) & data["ordinary"] & data["peer_valid"]
+        values = {k: data[k][rows] for k in ("frame", "slot", "peer_slot", "measured", "peer_measured",
+                                             "ordinary_weight", "peer_label")}
+    for frame in np.unique(values["frame"]):
+        mask = values["frame"] == frame
+        for shift, slots, target in ((0, "slot", "measured"), (-1, "peer_slot", "peer_measured")):
+            raw = p.read_normal_record(records[frame + shift])
+            ids = values[slots][mask]
+            indices = np.searchsorted(raw["slots"], ids)
+            if not np.array_equal(raw["slots"][indices], ids) or not raw["normal"][indices].all():
+                raise ValueError("Registered observations lost their normal original slots")
+            actual = measured_support(raw["xyzi"][:, :3])[indices]
+            if not np.array_equal(actual, values[target][mask]):
+                raise ValueError("Cached physical measurement differs from current raw geometry")
+    return values
+
+
+@torch.inference_mode()
+def registered_queries(model, host, data, records):
+    queries = np.empty((len(data["frame"]),model.joint_memory.bank.shape[1]))
+    selected = np.empty((len(queries),4),dtype=np.int64)
+    for frame in np.unique(data["frame"]):
+        mask = data["frame"]==frame
+        raw = p.read_normal_record(records[frame])
+        peer = p.read_normal_record(records[frame-1])
+        peer_rows = np.searchsorted(peer["slots"],data["peer_slot"][mask])
+        y = peer["allowed"][peer_rows]
+        if not np.array_equal(np.where(y.any(1),y.argmax(1),-1),data["peer_label"][mask]):
+            raise ValueError("Registered peer class and original-slot annotation differ")
+        obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
+        rows = np.searchsorted(obs.ids,data["slot"][mask])
+        if not np.array_equal(obs.ids[rows],data["slot"][mask]):
+            raise ValueError("Source joint coordinates lost their original slots")
+        _,enc = model.encode_measurements(obs,native_measurements(obs,np.arange(len(obs.ids))))
+        queries[mask] = reference_query(model,enc,rows).numpy()
+        sub = {k:v[rows] for k,v in enc.items() if k in (
+            "semantic","appearance","alternate_appearance","geometry","view_variance","joint_residual")}
+        selected[mask] = model.retrieve(sub)[3].cpu().numpy()
+    return queries, selected
+
+
+def fit_outcomes(x,physical,labels,weights,classes,seed,*,head=None,resume=None,steps=512,seconds=float("inf")):
+    torch.manual_seed(seed)
+    d = physical.shape[1]
+    center = np.average(x,axis=0,weights=weights)
+    scale = np.sqrt(np.average((x-center)**2,axis=0,weights=weights)).clip(1.e-8)
+    if head is None:
+        head = OutcomeHead(center,scale,d,classes)
+        mapped = labels>=0
+        mean = np.average(physical,axis=0,weights=weights)
+        variance = np.average(((physical-mean)**2).mean(1),weights=weights)
+        mass = np.average(mapped,weights=weights)
+        prior = np.bincount(labels[mapped],weights=weights[mapped]*len(x),minlength=classes)+.5
+        bias = np.r_[mean,np.log(variance),np.log(mass/(1-mass)),np.log(prior/prior.sum())]
+        with torch.no_grad():
+            head.network[-1].weight.zero_()
+            head.network[-1].bias.copy_(torch.from_numpy(bias))
+    x,physical = (torch.as_tensor(v,dtype=torch.float32) for v in (x,physical))
+    labels = torch.as_tensor(labels,dtype=torch.long)
+    rng = np.random.default_rng(seed)
+    opt = torch.optim.Adam(head.parameters(),lr=.001)
+    if resume is not None:
+        opt.load_state_dict(resume["optimizer"])
+        rng.bit_generator.state = resume["rng"]
+    initial = {k:v.detach().clone() for k,v in head.named_parameters()}
+    gradients = {k:0. for k in initial}
+    started = time.perf_counter()
+    history = []
+    for _ in range(steps):
+        if history and time.perf_counter()-started>=seconds:
+            break
+        rows = rng.choice(len(x),256,replace=True,p=weights)
+        mu,logvar,available,logits = head(x[rows])
+        y = labels[rows]
+        valid = y>=0
+        error = (physical[rows]-mu).square().mean(1)
+        nll = .5*(error*(-logvar).exp()+logvar)
+        indicator = F.binary_cross_entropy_with_logits(available,valid.float())
+        categorical = F.cross_entropy(logits,y,ignore_index=-1,reduction="sum")/len(y)
+        loss = nll.mean()+indicator+categorical
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        for k,v in head.named_parameters():
+            gradients[k] = max(gradients[k],float(v.grad.norm()))
+        opt.step()
+        history.append([float(v.detach()) for v in (nll.mean(),indicator,categorical)])
+    updates = {k:float((v.detach()-initial[k]).norm()) for k,v in head.named_parameters()}
+    return head,history,dict(optimizer=opt.state_dict(),rng=rng.bit_generator.state),dict(
+        seconds=time.perf_counter()-started, max_gradient=gradients,updates=updates)
+
+
+def fit_registered(destination,checkpoint,steps,seconds,seed):
+    """Train the repeat-outcome selector against raw-verified optimizer observations."""
+    if destination.exists() or steps<1 or not math.isfinite(seconds) or seconds<=0:
+        raise ValueError("Use a fresh output and a positive training budget")
+    saved = torch.load(checkpoint,map_location="cpu",weights_only=True)
+    model = load_model(checkpoint)
+    continuing = hasattr(model,"outcome")
+    if continuing and saved["seed"]!=seed:
+        raise ValueError("Resume a registered fit with its original draw seed")
+    started = time.perf_counter()
+    fit_records = p.normal_populations()[0]
+    records = dict(fit_records)
+    data = registered_panel(p.ROOT/"assets/runs/normal-tail",1,records)
+    if not set(data["frame"]).issubset(dict(normal_fit_groups(fit_records)[2])):
+        raise ValueError("Registered fit requires normal optimizer rows")
+    x,_ = registered_queries(model,p.FrozenHost(),data,records)
+    weights = data["ordinary_weight"].astype(float)
+    for f in np.unique(data["frame"]):
+        mask = data["frame"]==f
+        weights[mask] /= weights[mask].sum()
+    weights /= weights.sum()
+    scale = model.shortlist.verifier.compatibility.scale.cpu().numpy().astype(float)
+    prep = time.perf_counter()-started
+    head,history,state,report = fit_outcomes(x,data["peer_measured"]/scale,data["peer_label"],weights,
+        model.classes,seed,head=model.outcome.cpu() if continuing else None,resume=saved.get("registered_state"),
+        steps=steps,seconds=seconds)
+    model.outcome = head.to(model.neighbor_weight.device)
+    destination.mkdir(parents=True)
+    save_unified(model,destination/"model.pt",seed,saved["steps"]+len(history),objective="registered",
+                 starting_checkpoint=p.digest(checkpoint),normal_initialization=saved.get("normal_initialization",False),
+                 registered_updates=saved.get("registered_updates",0)+len(history),registered_state=state)
+    p.write_json(destination/"fit.json",dict(**report,history=history,seed=seed,preparation_seconds=prep,
+                fit_pairs=len(x),frames=np.unique(data["frame"]).tolist(),exposures=256*len(history),
+                peak_cuda_bytes=torch.cuda.max_memory_allocated()))
 
 
 def reference_boundary(parent, evidence, rows):
@@ -3603,7 +3774,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("registered", "metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--field-optimizer", choices=("sgd", "adam"),
                        help="Optimizer for independent joint fitting; resume the stored optimizer by default")
@@ -3663,7 +3834,7 @@ if __name__ == "__main__":
             objective = "relation"
         if objective is None and args.checkpoint is not None:
             saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-            if saved.get("objective") in FIELD_OBJECTIVES:
+            if saved.get("objective") in (*FIELD_OBJECTIVES,"registered"):
                 objective = saved["objective"]
             elif saved.get("objective") in ("normal-relation", "relation-initial"):
                 objective = "relation"
@@ -3677,11 +3848,13 @@ if __name__ == "__main__":
         if args.field_optimizer is not None and objective != "normal-field":
             parser.error("--field-optimizer requires --objective normal-field")
         if args.steps is None:
-            args.steps = 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
+            args.steps = 512 if objective=="registered" else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
                       field_optimizer=args.field_optimizer)
+        elif objective == "registered":
+            fit_registered(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seconds,args.seed)
         elif objective == "relation":
             checkpoint = args.checkpoint or p.ROOT/"assets/runs/compatibility-anchored/model.pt"
             fit_relation(args.destination, checkpoint, args.cohort, args.steps, args.seed, args.sampling,

@@ -14,28 +14,7 @@ import train
 from train import p
 
 
-@torch.inference_mode()
-def source_queries(model, host, data, records):
-    queries = np.empty((len(data["frame"]),model.joint_memory.bank.shape[1]))
-    selected = np.empty((len(queries),4),dtype=np.int64)
-    for frame in np.unique(data["frame"]):
-        mask = data["frame"]==frame
-        raw = p.read_normal_record(records[frame])
-        peer = p.read_normal_record(records[frame-1])
-        peer_rows = np.searchsorted(peer["slots"],data["peer_slot"][mask])
-        y = peer["allowed"][peer_rows]
-        if not np.array_equal(np.where(y.any(1),y.argmax(1),-1),data["peer_label"][mask]):
-            raise ValueError("Registered peer class and original-slot annotation differ")
-        obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
-        rows = np.searchsorted(obs.ids,data["slot"][mask])
-        if not np.array_equal(obs.ids[rows],data["slot"][mask]):
-            raise ValueError("Source joint coordinates lost their original slots")
-        _,enc = model.encode_measurements(obs,train.native_measurements(obs,np.arange(len(obs.ids))))
-        queries[mask] = train.reference_query(model,enc,rows).numpy()
-        sub = {k:v[rows] for k,v in enc.items() if k in (
-            "semantic","appearance","alternate_appearance","geometry","view_variance","joint_residual")}
-        selected[mask] = model.retrieve(sub)[3].cpu().numpy()
-    return queries, selected
+from train import registered_queries as source_queries
 
 
 def assess(ids, cost, log_probability, weights, label):
