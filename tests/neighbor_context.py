@@ -28,19 +28,25 @@ def collect(model, host, frames):
         z = model.standardize(residual, 4)
         allowed = raw["allowed"][rows]
         mapped = allowed.any(1)
-        wrong = mapped & ~allowed[np.arange(len(rows)), obs.logits[rows].argmax(1).cpu().numpy()]
+        host_class = obs.logits[rows].argmax(1).cpu().numpy()
+        wrong = mapped & ~allowed[np.arange(len(rows)), host_class]
         term = parts["local_terms"][rows, 1]
         samples.append((frame, design.cpu().numpy(), target.cpu().numpy(), z.cpu().numpy(),
-                        term.cpu().numpy(), wrong, ~mapped, residual.cpu().numpy()))
+                        term.cpu().numpy(), wrong, ~mapped, residual.cpu().numpy(), host_class))
     return samples
 
 
 def summarize(samples, weight, bias, mean):
     result = []
-    for frame, x, y, z, term, wrong, unmapped, original in samples:
+    for frame, x, y, z, term, wrong, unmapped, original, host_class in samples:
         rng = np.random.default_rng(206 + frame)
         conditional = x @ weight + bias
-        predictions = (mean, conditional, conditional[rng.permutation(len(x))])
+        shuffled = conditional[rng.permutation(len(x))]
+        within_class = np.arange(len(x))
+        for label in np.unique(host_class):
+            ids = np.flatnonzero(host_class == label)
+            within_class[ids] = rng.permutation(ids)
+        predictions = (mean, conditional, shuffled, conditional[within_class])
         squared = np.column_stack([original, *[((y - yp)**2).sum(1) for yp in predictions]])
         masks = dict(all=np.ones(len(x), bool), wrong=wrong, unmapped=unmapped)
         groups = {k:dict(count=int(m.sum()), squared_sum=squared[m].sum(0).tolist())
@@ -68,7 +74,7 @@ def run(checkpoint, output):
     bias = mean-center @ weight
     del x,y,samples
     result = dict(checkpoint=p.digest(checkpoint), rank=int(rank), groups={}, frames={k:[f for f,_ in v] for k,v in groups.items()},
-                  order=["original","intercept","context","shuffled"])
+                  order=["original","intercept","context","shuffled","within_host_class_shuffled"])
     for group in ("scale","probe","later"):
         samples = collect(model,host,groups[group])
         result["groups"][group] = summarize(samples,weight,bias,mean)
