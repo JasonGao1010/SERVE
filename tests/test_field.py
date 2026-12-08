@@ -8,6 +8,18 @@ import train
 
 
 class FieldTests(unittest.TestCase):
+    def test_metric_residual_is_in_bank_units(self):
+        memory = train.JointMemory()
+        with torch.no_grad():
+            memory.scale.fill_(.005)
+            memory.transform.mul_(8.)
+        feature = torch.zeros(2,128)
+        displacement = torch.ones_like(feature,requires_grad=True)
+        result = memory.coordinates(feature,displacement)
+        torch.testing.assert_close(result,displacement.double())
+        result.sum().backward()
+        torch.testing.assert_close(displacement.grad,torch.ones_like(displacement))
+
     def test_order_state_inherits_mixed_pool_and_preserves_constant_after_updates(self):
         model = train.FunctionPreservingATG(8,3)
         with torch.no_grad():

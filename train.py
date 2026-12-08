@@ -373,10 +373,12 @@ class JointMemory(nn.Module):
         self.register_buffer("center", torch.zeros(128, dtype=torch.float64))
         self.register_buffer("scale", torch.ones(128, dtype=torch.float64))
 
+    def coordinates(self, features, residual=None):
+        query = ((features.double().cpu() - self.center.cpu()) / self.scale.cpu()) @ self.transform.cpu()
+        return query if residual is None else query + residual.double().cpu()
+
     def forward(self, features, *, all_distances=False, residual=None):
-        x = ((features.double().cpu() - self.center.cpu()) / self.scale.cpu()) @ self.transform.cpu()
-        if residual is not None:
-            x = x + residual.double().cpu()
+        x = self.coordinates(features,residual)
         bank = self.bank.cpu()
         indices = reference_indices(x,bank,4,self.search_threads)
         if all_distances:
@@ -765,8 +767,10 @@ def shortlist_local(model, enc, context, ranges, ids, joint, error, physical, *,
     """Verify the four current joint templates with separate appearance and physical queries."""
     if distances is None:
         memory = model.joint_memory
-        features = model.joint_features(enc["appearance"], enc["geometry"], enc.get("joint_residual")).double().cpu()
-        query = ((features - memory.center.cpu()) / memory.scale.cpu()) @ memory.transform.cpu()
+        delta = enc.get("joint_residual")
+        metric = hasattr(model, "bank_coordinates")
+        features = model.joint_features(enc["appearance"],enc["geometry"],None if metric else delta)
+        query = memory.coordinates(features,delta if metric else None)
         distances = torch.cat(
             [
                 (x[:, None] - memory.bank.cpu()[j.cpu()]).norm(dim=2)
@@ -2130,9 +2134,7 @@ def reference_query(model, evidence, rows):
     metric = hasattr(model, "bank_coordinates")
     features = model.joint_features(evidence["appearance"][rows], evidence["geometry"][rows],
                                     None if metric else residual)
-    memory = model.joint_memory
-    query = ((features.double().cpu() - memory.center.cpu()) / memory.scale.cpu()) @ memory.transform.cpu()
-    return query + residual.double().cpu() if metric else query
+    return model.joint_memory.coordinates(features,residual if metric else None)
 
 
 def reference_boundary(parent, evidence, rows):
