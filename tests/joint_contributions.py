@@ -16,7 +16,8 @@ def role(name):
         return "appearance"
     if name.startswith(("geometry", "expansion.geometry", "expansion.support")):
         return "geometry"
-    if name.startswith(("joint_memory", "template_", "bank_projection", "shared_scene")):
+    if name.startswith(("joint_memory", "template_", "bank_projection", "shared_scene",
+                        "marginal_summaries", "joint_template_projection", "joint_identity", "joint_pool")):
         return "templates"
     if name.startswith(("hierarchy", "role", "interaction", "expansion.joint", "blind_", "query_delta", "key_delta")):
         return "interaction"
