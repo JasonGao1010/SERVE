@@ -27,6 +27,23 @@ def factors(fit):
     return scale, result
 
 
+def matched_candidates(xyz,label):
+    ranges = np.linalg.norm(xyz, axis=1)
+    contests = []
+    sources = []
+    for i in np.flatnonzero(label>=0):
+        eligible = (label==label[i]) & (np.floor(ranges/5)==np.floor(ranges[i]/5))
+        eligible &= np.linalg.norm(xyz-xyz[i], axis=1)>1.4
+        inds = np.flatnonzero(eligible)
+        if len(inds)>=7:
+            near = inds[np.argsort(np.abs(ranges[inds]-ranges[i]), kind="stable")[:7]]
+            contests.append(np.r_[i, near])
+            sources.append(i)
+    if not sources:
+        raise ValueError("No matched physical retrieval sets in held frame")
+    return np.asarray(sources),np.asarray(contests)
+
+
 def evaluate(data, records, scale, fits):
     a, b = [data[k].astype(float)/scale for k in ("measured", "peer_measured")]
     out = {k: [] for k in fits}
@@ -36,22 +53,10 @@ def evaluate(data, records, scale, fits):
         rows = np.searchsorted(peer["slots"], data["peer_slot"][take])
         np.testing.assert_array_equal(peer["slots"][rows], data["peer_slot"][take])
         xyz = peer["xyzi"][rows, :3]
-        ranges = np.linalg.norm(xyz, axis=1)
         label = data["peer_label"][take]
         allowed = peer["allowed"][rows]
         np.testing.assert_array_equal(label, np.where(allowed.any(1), allowed.argmax(1), -1))
-        contests = []
-        sources = []
-        for i in np.flatnonzero(label>=0):
-            eligible = (label==label[i]) & (np.floor(ranges/5)==np.floor(ranges[i]/5))
-            eligible &= np.linalg.norm(xyz-xyz[i], axis=1)>1.4
-            inds = np.flatnonzero(eligible)
-            if len(inds)>=7:
-                near = inds[np.argsort(np.abs(ranges[inds]-ranges[i]), kind="stable")[:7]]
-                contests.append(np.r_[i, near])
-                sources.append(i)
-        if not sources:
-            raise ValueError("No matched physical retrieval sets in held frame")
+        sources,contests = matched_candidates(xyz,label)
         w = data["ordinary_weight"][take]
         for k, chol in fits.items():
             za, zb = [solve_triangular(chol, x[take].T, lower=True).T for x in (a,b)]
