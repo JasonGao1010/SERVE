@@ -1547,10 +1547,12 @@ class FunctionPreservingATG(NativeR3):
         return model.to(reference.input_mean.device).train(reference.training)
 
     @torch.no_grad()
-    def learn_direct_summaries(self):
-        """Replace two query-independent template pools by their actual sufficient vectors."""
-        _, pooled = self.template_tokens()
-        self.marginal_summaries = nn.Parameter(pooled[:2].detach().clone())
+    def learn_direct_summaries(self, summaries=None):
+        """Initialize the two sufficient vectors from live pools or a serialized reduced field."""
+        if summaries is None:
+            _, pooled = self.template_tokens()
+            summaries = pooled[:2]
+        self.marginal_summaries = nn.Parameter(summaries.detach().clone())
         self.joint_template_projection = self.bank_projection[2]
         self.joint_identity = nn.Parameter(self.template_identity[2].detach().clone())
         self.joint_pool = nn.Parameter(self.template_pool[2].detach().clone())
@@ -1655,7 +1657,10 @@ def restore_unified(model, state):
     prefix = "shortlist.verifier."
     state = dict(state)
     if "marginal_summaries" in state:
-        model.learn_direct_summaries()
+        summaries = state["marginal_summaries"]
+        if summaries.shape != (2,model.width):
+            raise ValueError("Expected one appearance and one geometry summary")
+        model.learn_direct_summaries(summaries)
     if "embedding.weight" in state:
         install_native_projection(model,state["embedding.weight"])
     if "ray_support.knots" in state:
