@@ -15,13 +15,13 @@ def run(output):
         raise FileExistsError(output)
     root = p.ROOT/"assets/runs"
     calibration=json.loads((root/"metric-field/scan-calibration.json").read_text())
-    assert calibration["checkpoint"]==p.digest(train.DEFAULT_CHECKPOINT)
+    assert calibration["checkpoint"]==p.digest(train.V1_CHECKPOINT)
     c=calibration["fit_constants"]
     fit,probe,_=p.normal_populations()
     records=dict(fit+probe)
     train_frames=[f for f,_ in train.normal_fit_groups(fit)[2] if f<210 and f%10 in (3,6)]
     assert calibration["fit"]==train_frames
-    model=train.load_model(train.DEFAULT_CHECKPOINT)
+    model=train.load_model(train.V1_CHECKPOINT)
     host=p.FrozenHost()
     result=dict(checkpoint=calibration["checkpoint"],panels={})
     for name in ("normal-tail","normal-tail-later"):

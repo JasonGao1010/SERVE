@@ -176,7 +176,7 @@ def run(output,direct=False):
     enrollment,scale,optimizer=train.normal_fit_groups(fit)
     excluded={role[i][0] for role in (enrollment,scale) for i in np.linspace(0,len(role)-1,8,dtype=int)}
     root=p.ROOT/"assets/runs"
-    model,host=train.load_model(train.DEFAULT_CHECKPOINT),p.FrozenHost()
+    model,host=train.load_model(train.V1_CHECKPOINT),p.FrozenHost()
     data=collect(model,host,root/"normal-tail",1,records,set())
     assert set(data["frame"]).issubset(dict(optimizer))
     bank=model.appearance_memory.bank.detach().cpu().numpy()
@@ -187,7 +187,7 @@ def run(output,direct=False):
         shuffled,_=fitted(data,True)
         predictors=dict(repeat=normal,shuffle=shuffled)
     moved=int((peer_order(data,True)!=np.arange(len(data["frame"]))).sum())
-    out=dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),fit=len(data["frame"]),moved=moved,panels={})
+    out=dict(checkpoint=p.digest(train.V1_CHECKPOINT),fit=len(data["frame"]),moved=moved,panels={})
     for folder in ("normal-tail","normal-tail-later"):
         held=collect(model,host,root/folder,2,records,excluded)
         out["panels"][folder]=(order_assessment if direct else assess)(held,bank,predictors)

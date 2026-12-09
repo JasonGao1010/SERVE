@@ -12,11 +12,11 @@ from region_viewpoint import overlap, train, p
 def run(output):
     if output.exists():
         raise FileExistsError(output)
-    model,host=train.load_model(train.DEFAULT_CHECKPOINT),p.FrozenHost()
+    model,host=train.load_model(train.V1_CHECKPOINT),p.FrozenHost()
     fit,probe,_=p.normal_populations()
     excluded={role[i][0] for role in train.normal_fit_groups(fit)[:2]
               for i in np.linspace(0,len(role)-1,8,dtype=int)}
-    result=dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),panels={})
+    result=dict(checkpoint=p.digest(train.V1_CHECKPOINT),panels={})
     for name,frames in (("early",range(219,310,10)),("later",range(319,350,10))):
         panel=[]
         for f in frames:

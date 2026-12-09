@@ -79,7 +79,32 @@ def metrics(probs,data):
     return dict(frames=frames,**{k:float(np.mean([v[k] for v in frames])) for k in ("loss","hits")})
 
 
-def run(checkpoint,output):
+def within_scores(prob,data):
+    ids=data["src"]
+    observed=(ids[:,:,None]==data["peer"][:,None,:]).any(2)
+    mass=(np.take_along_axis(prob,ids,axis=1))
+    inside=mass.sum(1)
+    rate=observed.mean(1)
+    conditional=mass/inside[:,None].clip(1.e-300)
+    log_inside=-np.sum(observed*np.log(conditional.clip(1.e-300)),axis=1)/4
+    event=-(rate*np.log(inside.clip(1.e-300,1))+(1-rate)*np.log((1-inside).clip(1.e-300,1)))
+    all_loss=-np.log(np.take_along_axis(prob,data["peer"],axis=1).clip(1.e-300)).mean(1)
+    outside_loss=all_loss-event-log_inside
+    assert outside_loss.min()>-1.e-8
+    hit=observed[np.arange(len(ids)),conditional.argmax(1)]
+    per=[]
+    for f in np.unique(data["frame"]):
+        sel=data["frame"]==f
+        w=data["weight"][sel]
+        valid=rate[sel]>0
+        per.append(dict(frame=int(f),overlap=int(valid.sum()),inside_loss=float(np.average(log_inside[sel],weights=w)/
+                        np.average(rate[sel],weights=w)),hit=float(np.average(hit[sel][valid],weights=w[valid])),
+                        membership=float(np.average(event[sel],weights=w)),inside=float(np.average(log_inside[sel],weights=w)),
+                        outside=float(np.average(outside_loss[sel],weights=w))))
+    return dict(frames=per,**{k:float(np.mean([v[k] for v in per])) for k in ("inside_loss","hit","membership","inside","outside")})
+
+
+def run(checkpoint,output,within=False):
     if output.exists():
         raise FileExistsError(output)
     root=p.ROOT/"assets/runs"
@@ -108,9 +133,12 @@ def run(checkpoint,output):
     shuffled=target[perm]
     block=data["frame"]//10
     held={k:np.empty_like(base) for k in ("prior","transition","shuffled")}
+    local={k:np.empty_like(base) for k in held} if within else {}
     for f in np.unique(block):
         take=block==f
         for k,v in alternatives(data,~take,data,take,shuffled).items():
+            if within:
+                local[k][take]=np.take_along_axis(v,data["src"][take],axis=1)
             held[k][take]=np.take_along_axis(v,target[take],axis=1)
     def mix_coefficient(alt):
         def loss(a):
@@ -121,16 +149,47 @@ def run(checkpoint,output):
     alpha={k:mix_coefficient(v) for k,v in held.items()}
     out=dict(checkpoint=p.digest(checkpoint),fit=len(w),displaced=int((perm!=np.arange(len(w))).sum()),
              temperature=float(t),alpha=alpha,panels={})
+    if within:
+        source_dist=np.take_along_axis(distance,data["src"],axis=1)
+        observed=(data["src"][:,:,None]==target[:,None,:]).any(2)
+        def restricted_loss(logits):
+            logp=logits-logsumexp(logits,axis=1,keepdims=True)
+            return -np.sum(w[:,None]*observed*logp)/np.sum(w[:,None]*observed)
+        fit_local=minimize_scalar(lambda logt:restricted_loss(-source_dist/np.exp(logt)),bounds=(-12,12),method="bounded")
+        assert fit_local.success and abs(fit_local.x)<11.99
+        local_t=np.exp(fit_local.x)
+        geo=np.take_along_axis(softmax(-distance/local_t,axis=1),data["src"],axis=1)
+        coefficients={}
+        for k,alt in local.items():
+            def loss(a):
+                return restricted_loss(np.log(((1-a)*geo+a*alt).clip(1.e-300)))
+            opt=minimize_scalar(loss,bounds=(0,1),method="bounded")
+            assert opt.success
+            coefficients[k]=float(min((0.,opt.x,1.),key=loss))
+        out.update(local_t=float(local_t),within_alpha=coefficients,fit_inside_members=int(observed.sum()),within={})
     for folder in ("normal-tail","normal-tail-later"):
         d=collect(model,host,root/folder,2,records,exclude)
         assert max(data["frame"])<min(d["frame"])-2
         prob=softmax(-d["distance"]/t,axis=1)
         s=dict(geometry=metrics(prob,d))
-        for k,v in alternatives(data,slice(None),d,slice(None),shuffled).items():
+        alt=alternatives(data,slice(None),d,slice(None),shuffled)
+        for k,v in alt.items():
             s[k]=metrics((1-alpha[k])*prob+alpha[k]*v,d)
+        if within:
+            global_decomp={"geometry":within_scores(prob,d)}
+            local_base=softmax(-d["distance"]/local_t,axis=1)
+            conditional={"geometry":within_scores(local_base,d)}
+            for k,v in alt.items():
+                global_decomp[k]=within_scores((1-alpha[k])*prob+alpha[k]*v,d)
+                conditional[k]=within_scores((1-coefficients[k])*local_base+coefficients[k]*v,d)
+            out["within"][folder]=dict(original=global_decomp,conditional=conditional)
         out["panels"][folder]=s
     out["advance"]=all(all(s["transition"]["loss"]<s[n]["loss"] and s["transition"]["hits"]>=s[n]["hits"]
                           for n in ("geometry","prior","shuffled")) for s in out["panels"].values())
+    if within:
+        out["advance_within"]=all(all(s["transition"]["inside_loss"]<s[n]["inside_loss"] and
+                         s["transition"]["hit"]>=s[n]["hit"] for n in ("geometry","prior","shuffled"))
+                         for panel in out["within"].values() for s in [panel["conditional"]])
     p.write_json(output,out)
 
 
@@ -138,5 +197,6 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint",type=Path)
     parser.add_argument("output",type=Path)
+    parser.add_argument("--within",action="store_true")
     args=parser.parse_args()
-    run(args.checkpoint,args.output)
+    run(args.checkpoint,args.output,args.within)

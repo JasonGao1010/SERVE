@@ -49,7 +49,7 @@ def radii(d,bank):
 def run(output):
     if output.exists():
         raise FileExistsError(output)
-    model,host=train.load_model(train.DEFAULT_CHECKPOINT),p.FrozenHost()
+    model,host=train.load_model(train.V1_CHECKPOINT),p.FrozenHost()
     bank=model.appearance_memory.bank.cpu().detach().numpy()
     fit_roles,probe,_=p.normal_populations()
     _,scale,optimizer=train.normal_fit_groups(fit_roles)
@@ -59,7 +59,7 @@ def run(output):
                  later=[(f,r) for f,r in probe if f in (319,329,339,349)])
     start=time.perf_counter()
     data={k:collect_appearance_coordinates(model,host,records) for k,records in subsets.items()}
-    result=dict(parent=p.digest(train.DEFAULT_CHECKPOINT),preparation=time.perf_counter()-start,
+    result=dict(parent=p.digest(train.V1_CHECKPOINT),preparation=time.perf_counter()-start,
                 seed=206,optimizer_points=len(data["fit"]["q"]),arms={})
     masks={}
     for name in ("early","later"):

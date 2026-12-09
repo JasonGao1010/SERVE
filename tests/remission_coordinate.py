@@ -94,7 +94,7 @@ def run(output):
     enrollment,scale,optimizer=train.normal_fit_groups(fit)
     exposed={role[i][0] for role in (enrollment,scale) for i in np.linspace(0,len(role)-1,8,dtype=int)}
     models,_,_,_=remission_models(optimizer)
-    model,host=train.load_model(train.DEFAULT_CHECKPOINT),p.FrozenHost()
+    model,host=train.load_model(train.V1_CHECKPOINT),p.FrozenHost()
     data=sample(model,host,records,root/"normal-tail",1,models[-1],set())
     assert set(data["frame"]).issubset(dict(optimizer))
     y=data["target"]
@@ -117,7 +117,7 @@ def run(output):
         # A fixed .01 penalty on standardized coefficients, with an unpenalized intercept.
         weight=np.linalg.solve(z.T@z+.01*len(z)*np.eye(z.shape[1]),z.T@(target-target.mean()))
         predictors[mode]=(center,scale,weight)
-    result=dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),n=len(y),shuffled=int((perm!=np.arange(len(y))).sum()),
+    result=dict(checkpoint=p.digest(train.V1_CHECKPOINT),n=len(y),shuffled=int((perm!=np.arange(len(y))).sum()),
                 panels={},advance=True)
     for folder in ("normal-tail","normal-tail-later"):
         held=sample(model,host,records,root/folder,2,models[-1],exposed)

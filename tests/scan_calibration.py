@@ -25,10 +25,10 @@ def run(output):
     training = [(f,r) for f,r in train.normal_fit_groups(fit)[2] if f<210 and f%10 in (3,6)]
     probe = [(f,r) for f,r in probe if f>=219]
     assert len(training)==30 and [f for f,_ in probe]==list(range(219,350,10))
-    model = train.load_model(train.DEFAULT_CHECKPOINT)
+    model = train.load_model(train.V1_CHECKPOINT)
     host = p.FrozenHost()
     features, targets = [], []
-    result = dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT), fit=[f for f,_ in training], held={})
+    result = dict(checkpoint=p.digest(train.V1_CHECKPOINT), fit=[f for f,_ in training], held={})
     for records in (training, probe):
         for f,r in records:
             raw = p.read_normal_record(r)

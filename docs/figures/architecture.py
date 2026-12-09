@@ -1,4 +1,4 @@
-"""Data flow of the pooled A/T/G candidate, from PointObservations to unchanged point slots."""
+"""Data flow of the accepted direct-summary A/T/G field, from PointObservations to unchanged point slots."""
 from pathlib import Path
 
 import matplotlib
@@ -23,11 +23,11 @@ box(5,7.30,8.9,"Point-aligned observations","Frozen host features and logits, me
 for x in (2,8):
     arrow(x,6.85,x,6.30)
 box(2,5.85,2.75,"Appearance","Embedding and host uncertainty","#e3effd")
-box(5,5.85,2.65,"Normal templates","Enrolled parameters in A/G/joint spaces","#f8ecd6")
+box(5,5.85,2.65,"Normal templates","Three enrolled reference banks","#f8ecd6")
 box(8,5.85,2.8,"Geometry","Patch features and raw cell statistics","#e5f1e8")
 for x in (2,5,8):
     arrow(x,5.39,x,4.95)
-box(5,4.48,8.9,"Shared A/T/G interaction","A/G interact with stored templates; four joint references supply distances and keys","#eeeaf5")
+box(5,4.48,8.9,"Shared A/T/G interaction","Two learned marginal summaries and one pooled joint token condition retrieval of four joint keys","#eeeaf5")
 arrow(2.4,4.02,2.4,3.54)
 arrow(7.4,4.02,7.4,3.54)
 box(2.6,3.08,4.25,"Absolute observation support","Marginal distances, scan scale and spatial rank weights","#e3effd")

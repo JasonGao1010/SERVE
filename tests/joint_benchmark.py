@@ -9,6 +9,8 @@ from response_comparison import paired_scores, measure, p
 def compare(run, matched=None):
     root = run.parent
     paths = {"historical":"unified-init-dev","intrinsic":"intrinsic-migrated-dev","field":run.name}
+    if run.name not in ("metric-field-dev","direct-field-dev"):
+        paths["v1.0"]="metric-field-dev"
     if matched is not None:
         paths = {"matched":matched,"field":run.name}
     ap,hits,ids,_,n,_ = paired_scores(root,paths)

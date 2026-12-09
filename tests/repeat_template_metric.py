@@ -41,7 +41,7 @@ def run(output):
     if output.exists():
         raise FileExistsError(output)
     root = p.ROOT/"assets/runs"
-    model = train.load_model(train.DEFAULT_CHECKPOINT)
+    model = train.load_model(train.V1_CHECKPOINT)
     profile = model.shortlist.verifier.compatibility
     bank = profile.profiles.cpu().numpy().astype(float)
     fit, probe, _ = p.normal_populations()

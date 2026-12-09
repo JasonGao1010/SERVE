@@ -75,7 +75,7 @@ def run(out, seed):
     root = p.ROOT/"assets/runs"
     fit, probe, _ = p.normal_populations()
     records = dict(fit+probe)
-    model = train.load_model(train.DEFAULT_CHECKPOINT)
+    model = train.load_model(train.V1_CHECKPOINT)
     host = p.FrozenHost()
     data = samples(model,host,records,root/"normal-tail",1)
     x, values, target = (data[k] for k in ("x","values","target"))
@@ -96,7 +96,7 @@ def run(out, seed):
         opt.zero_grad()
         loss.backward()
         opt.step()
-    result = dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),seed=seed,fit_count=len(x),alpha=float(alpha),panels={})
+    result = dict(checkpoint=p.digest(train.V1_CHECKPOINT),seed=seed,fit_count=len(x),alpha=float(alpha),panels={})
     for name in ("normal-tail","normal-tail-later"):
         d = samples(model,host,records,root/name,2)
         values = d["values"]

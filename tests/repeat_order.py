@@ -31,13 +31,13 @@ def run(output):
     records=dict(fit+probe)
     enroll,scale,optimizer=train.normal_fit_groups(fit)
     excluded={role[i][0] for role in (enroll,scale) for i in np.linspace(0,len(role)-1,8,dtype=int)}
-    model,host=train.load_model(train.DEFAULT_CHECKPOINT),p.FrozenHost()
+    model,host=train.load_model(train.V1_CHECKPOINT),p.FrozenHost()
     bank=model.appearance_memory.bank.cpu().detach().numpy()
     data=collect(model,host,root/"normal-tail",1,records,set())
     assert set(data["frame"]).issubset(dict(optimizer))
     shuffle=peer_order(data,True)
     peer_dist=cdist(data["v"],bank,"sqeuclidean")
-    out=dict(parent=p.digest(train.DEFAULT_CHECKPOINT),fit=len(shuffle),panels={})
+    out=dict(parent=p.digest(train.V1_CHECKPOINT),fit=len(shuffle),panels={})
     for folder in ("normal-tail","normal-tail-later"):
         held=collect(model,host,root/folder,2,records,excluded)
         match=conditional_peers(data["u"],held["u"],data["frame"])

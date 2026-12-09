@@ -96,7 +96,7 @@ def fit_predictors(data,bank,encode):
 def run(output,learn=False):
     if output.exists():
         raise FileExistsError(output)
-    model,host=train.load_model(train.DEFAULT_CHECKPOINT),p.FrozenHost()
+    model,host=train.load_model(train.V1_CHECKPOINT),p.FrozenHost()
     fit_frames,probe,_=p.normal_populations()
     enrollment,scale,optimizer=train.normal_fit_groups(fit_frames)
     excluded={role[i][0] for role in (enrollment,scale) for i in np.linspace(0,len(role)-1,8,dtype=int)}
@@ -105,7 +105,7 @@ def run(output,learn=False):
     data=collect_appearance_coordinates(model,host,frames,displacement=True,shared=learn)
     proj,metric,rank,energy,encode,decode=fit(bank,data["delta"])
     models=fit_predictors(data,bank,encode) if learn else {}
-    out=dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),n=len(data["delta"]),rank=rank,
+    out=dict(checkpoint=p.digest(train.V1_CHECKPOINT),n=len(data["delta"]),rank=rank,
              cumulative_energy=energy.tolist(),panels={})
     for name,frames in (("early",range(219,310,10)),("later",range(319,350,10))):
         selected=[(i,dict(probe)[i]) for i in frames if not excluded.intersection((i,i-1,i-2))]

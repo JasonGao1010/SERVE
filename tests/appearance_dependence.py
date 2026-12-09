@@ -52,7 +52,7 @@ class EmpiricalDependence:
 def run(output,table=False):
     if output.exists():
         raise FileExistsError(output)
-    model,host=train.load_model(train.DEFAULT_CHECKPOINT),p.FrozenHost()
+    model,host=train.load_model(train.V1_CHECKPOINT),p.FrozenHost()
     fit,probe,_=p.normal_populations()
     _,scale,optimizer=train.normal_fit_groups(fit)
     groups=dict(fit=[(f,r) for f,r in optimizer if f<210 and f%10 in (3,6)],
@@ -81,7 +81,7 @@ def run(output,table=False):
     for z,pred in zip(zt,expected["joint"]):
         truth=quad(lambda x:np.exp(-.5*x*x)/np.sqrt(2*np.pi)*ndtr((rho*x-z[1])/np.sqrt(1-rho*rho)),z[0],np.inf)[0]
         np.testing.assert_allclose(pred,truth,rtol=1.e-9,atol=1.e-13)
-    out=dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),fit=len(reference),rho=rho,
+    out=dict(checkpoint=p.digest(train.V1_CHECKPOINT),fit=len(reference),rho=rho,
              joint_probabilities={k:v.tolist() for k,v in expected.items()},panels={})
     for name in ("scale","early","later"):
         d=data[name]

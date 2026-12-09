@@ -28,7 +28,7 @@ def fourth_squared(queries, frames, device):
 def run(output):
     if output.exists():
         raise FileExistsError(output)
-    model,host=train.load_model(train.DEFAULT_CHECKPOINT),p.FrozenHost()
+    model,host=train.load_model(train.V1_CHECKPOINT),p.FrozenHost()
     fit,probe,_=p.normal_populations()
     _,scale,optimizer=train.normal_fit_groups(fit)
     train_frames=[(f,r) for f,r in optimizer if f<210 and f%10 in (3,6)]
@@ -56,7 +56,7 @@ def run(output):
             for suffix,dist in (("ordinary",plain),("replicated",rep)):
                 values[panel][size+"_"+suffix]=np.sqrt(dist+d["delta2"]+d["extra"])
     cutoffs={k:float(np.quantile(x,.99,method="higher")) for k,x in values["scale"].items()}
-    report=dict(parent=p.digest(train.DEFAULT_CHECKPOINT),frames=[f for f,r in train_frames],cutoffs=cutoffs,panels={})
+    report=dict(parent=p.digest(train.V1_CHECKPOINT),frames=[f for f,r in train_frames],cutoffs=cutoffs,panels={})
     for name in ("early","later"):
         d=panels[name]
         floor=np.sqrt(d["delta2"]+d["extra"])

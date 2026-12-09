@@ -163,7 +163,7 @@ def report(data,loss,excess,cutoff,bounds,metric):
 def run(output,quantiles=False):
     if output.exists():
         raise FileExistsError(output)
-    model,host=train.load_model(train.DEFAULT_CHECKPOINT),p.FrozenHost()
+    model,host=train.load_model(train.V1_CHECKPOINT),p.FrozenHost()
     fit,probe,_=p.normal_populations()
     enrollment,scale,optimizer=train.normal_fit_groups(fit)
     scale_frames=[scale[i] for i in np.linspace(0,len(scale)-1,8,dtype=int)]
@@ -174,7 +174,7 @@ def run(output,quantiles=False):
     for panel,frames in (("early",range(219,310,10)),("later",range(319,350,10))):
         held[panel]=collect(model,host,[(i,dict(probe)[i]) for i in frames if not exposed.intersection((i,i-1,i-2))],False)
     bounds=np.quantile(training["x"][:,-1],[.25,.5,.75])
-    result=dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),fit=len(training["y"]),
+    result=dict(checkpoint=p.digest(train.V1_CHECKPOINT),fit=len(training["y"]),
                 calibration=len(calibration["y"]),spacing_bounds=bounds.tolist(),seeds={},advance=True)
     metric="pinball99" if quantiles else "nll"
     for seed in (206,207):

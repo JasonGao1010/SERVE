@@ -12,12 +12,12 @@ from region_viewpoint import overlap,peer_coordinates,train,p
 def run(output):
     if output.exists():
         raise FileExistsError(output)
-    model,host=train.load_model(train.DEFAULT_CHECKPOINT),p.FrozenHost()
+    model,host=train.load_model(train.V1_CHECKPOINT),p.FrozenHost()
     fit,probe,_=p.normal_populations()
     records=dict(fit+probe)
     exposed={role[i][0] for role in train.normal_fit_groups(fit)[:2]
              for i in np.linspace(0,len(role)-1,8,dtype=int)}
-    result=dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),panels={})
+    result=dict(checkpoint=p.digest(train.V1_CHECKPOINT),panels={})
     for folder in ("normal-tail","normal-tail-later"):
         data=train.registered_panel(p.ROOT/"assets/runs"/folder,2,records)
         panel=[]

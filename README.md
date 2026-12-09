@@ -2,11 +2,11 @@
 
 SERVE assigns an anomaly score to each observed LiDAR return and preserves the frozen semantic host's logits, class prediction and original slot. The active model in `train.py` is `FunctionPreservingATG`. Training, evaluation and prediction use the same appearance, template and geometry model.
 
-The accepted Unified A/T/G v1.0 at `assets/runs/metric-field/model.pt` reached **48.31049% AP** and preserved all 134 / 160 / 219 scan-instance identities of the intrinsic reference. The jointly trained field receives native host observations through the same interface. It uses one learned relation representation to condition the marginal, verifier and regional readout. Its normal-only enrollment, migration recipe, measured module contributions and operating-point comparisons are in the [joint training report](docs/joint-training.md).
+The accepted Unified A/T/G field with direct template summaries at `assets/runs/direct-field/model.pt` reached **48.31048% AP**. It retained every alarm point and all 134 / 160 / 219 scan-instance identities of v1.0 at the three fixed budgets, with 72,960 fewer parameters. The original v1.0 benchmark remains at `assets/runs/metric-field/model.pt` (48.31049% AP). The jointly trained field receives native host observations through the same interface. It uses one learned relation representation to condition the marginal, verifier and regional readout. Its normal-only enrollment, migration recipe, measured module contributions and operating-point comparisons are in the [joint training report](docs/joint-training.md).
 
 ## Model
 
-The frozen STU-adapted LitePT host provides point-aligned features and logits. Two learned hierarchies summarize appearance and raw-return geometry at the point and in 0.35 m and 1.4 m cells. Each hierarchy updates its own marginal coordinates. Shared attention combines the two streams with pooled appearance, geometry and joint template tokens to update the joint retrieval coordinate.
+The frozen STU-adapted LitePT host provides point-aligned features and logits. Two learned hierarchies summarize appearance and raw-return geometry at the point and in 0.35 m and 1.4 m cells. Each hierarchy updates its own marginal coordinates. Shared attention combines the two streams with two directly learned marginal summary tokens and a pooled joint template token to update the joint retrieval coordinate.
 
 Three banks contain 512 normal references each. The appearance branch uses two learned coordinates from the same native observation and combines their fourth-neighbor radius with semantic ambiguity, then applies range correction, ordered neighborhood pooling and scan normalization. The geometry branch combines the nearest-reference distance with a learned physical-support estimate. Its inherited coordinate uses both native host features and measured returns.
 
@@ -14,7 +14,7 @@ The joint branch retrieves four ordered reference identities. A surrounding-cell
 
 ## Available checkpoint and evidence
 
-Prediction, `load_model()` and `train.py evaluate` default to `assets/runs/metric-field/model.pt`. The official evaluator takes an explicit checkpoint. The 793,617-parameter accepted model used 48 joint updates on 12,288 normal centers and 4,602 registered pairs. It reached 98.78682% AUROC and 5.84028% FPR95 and recovered 3,771 / 5,316 / 7,260 anomaly points at the three false-alarm ceilings.
+Prediction, `load_model()` and `train.py evaluate` default to `assets/runs/direct-field/model.pt`. The official evaluator takes an explicit checkpoint. The 720,657-parameter accepted model used 48 joint updates on 12,288 normal centers and 4,602 registered pairs. It reached 98.78682% AUROC and 5.84029% FPR95 and recovered 3,771 / 5,316 / 7,260 anomaly points at the three false-alarm ceilings.
 
 At source revision `589188a`, the historical zero-update checkpoint reproduced **48.0015% pooled AP**, **98.7898% AUROC** and **5.8106% FPR95** on fixed Dev-192. All 22,825,494 observed point scores and all 91,301,976 ordered joint identities matched the historical implementation. Alarm and cutoff-tie identities matched at all three fixed false-positive budgets. The local evaluation is in `assets/runs/unified-init-dev/result.json`, with the direct comparison in `parity.json` in the same directory. The formal selection parent is recorded separately. [Experiment ledger](results.tsv)
 
@@ -37,13 +37,13 @@ python train.py predict SCAN.bin OUTPUT.scores --native-output OUTPUT.npz
 
 ## Initialize, train and evaluate
 
-The frozen host is `assets/host.pt`. Historical migration uses the fitted connected-surface source in `assets/appearance-source.pt`. The independent `--objective normal-field` path enrolls new templates and initializes from normal scans. Its coordinates, reference banks and calibration parameters are part of the initialization. The STU data root defaults to `~/Data/STU` and can be set with `STU_ROOT`. The fixed manifests live in `data/`.
+The frozen host is `assets/host.pt`. Historical migration uses the fitted connected-surface source in `assets/appearance-source.pt`. The independent `--objective normal-field --direct-summaries` path enrolls new templates and initializes from normal scans. Its coordinates, reference banks and calibration parameters are part of the initialization. The STU data root defaults to `~/Data/STU` and can be set with `STU_ROOT`. The fixed manifests live in `data/`.
 
 Reproduce the accepted migrated fit in fresh directories and compare it with v1.0.
 
 ```bash
-run=assets/runs/metric-reproduction
-python train.py train "$run" --objective metric --steps 48 --seed 206
+run=assets/runs/direct-reproduction
+python train.py train "$run" --objective metric --direct-summaries --steps 48 --seed 206
 python prepare.py evaluate "${run}-dev" --checkpoint "$run/model.pt" --parent assets/runs/metric-field-dev
 ```
 

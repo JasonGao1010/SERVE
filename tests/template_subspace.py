@@ -58,7 +58,7 @@ def run(output):
     if output.exists():
         raise FileExistsError(output)
     root = p.ROOT/"assets/runs"
-    model, host = train.load_model(train.DEFAULT_CHECKPOINT), p.FrozenHost()
+    model, host = train.load_model(train.V1_CHECKPOINT), p.FrozenHost()
     fit, probe, _ = p.normal_populations()
     records = dict(fit+probe)
     enroll, scale, optimizer = train.normal_fit_groups(fit)
@@ -72,7 +72,7 @@ def run(output):
     fitted = {k: estimate(v,target,common) for k,v,target,common in (
         ("span", true, data["v"], False), ("isotropic", true, data["v"], True),
         ("rotated", rotated, data["v"], False), ("shuffle", true, data["v"][index], False))}
-    report = dict(parent=p.digest(train.DEFAULT_CHECKPOINT), pairs=len(index),
+    report = dict(parent=p.digest(train.V1_CHECKPOINT), pairs=len(index),
                   moved=int((index!=np.arange(len(index))).sum()), fit=fitted, panels={})
     for folder in ("normal-tail","normal-tail-later"):
         held = collect(model,host,root/folder,2,records,excluded)

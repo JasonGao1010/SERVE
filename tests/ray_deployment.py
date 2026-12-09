@@ -14,8 +14,8 @@ def run(candidate_path,control_path,output):
     if output.exists():
         raise FileExistsError(output)
     control=json.loads(control_path.read_text())
-    assert control["advance"] and control["checkpoint"]==p.digest(train.DEFAULT_CHECKPOINT)
-    parent=train.load_model(train.DEFAULT_CHECKPOINT)
+    assert control["advance"] and control["checkpoint"]==p.digest(train.V1_CHECKPOINT)
+    parent=train.load_model(train.V1_CHECKPOINT)
     model=train.load_model(candidate_path)
     parent_state=parent.state_dict()
     state=model.state_dict()

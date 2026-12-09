@@ -16,7 +16,7 @@ Use LiDAR only. Official STU binary labels define inliers and anomalies for norm
 
 ## Accepted deployment
 
-The accepted architecture checkpoint is `assets/runs/metric-field/model.pt`. Its evaluation is `assets/runs/metric-field-dev/result.json` (48.31049% AP). Protect its 134 strict scan-instance identities. Compare each complete candidate with the latest accepted checkpoint, Intrinsic (48.30587%) and historical deployment (48.00149%). Report identity exchanges at every budget. Preserve the centered four-template response as a control for changes to absolute support or retrieval. Retain material AP versus strict-instance tradeoffs as research candidates pending independent evidence and an explicit decision.
+The accepted direct-summary field is `assets/runs/direct-field/model.pt`. Its evaluation is `assets/runs/direct-field-dev/result.json` (48.31048% AP). Keep v1.0 at `assets/runs/metric-field/model.pt` as the fixed architecture baseline (48.31049% AP). Protect its 134 strict scan-instance identities. Compare each complete candidate with the latest accepted checkpoint, Intrinsic (48.30587%) and historical deployment (48.00149%). Report identity exchanges at every budget. Preserve the centered four-template response as a control for changes to absolute support or retrieval. Retain material AP versus strict-instance tradeoffs as research candidates pending independent evidence and an explicit decision.
 
 ## Historical category-support mechanism
 

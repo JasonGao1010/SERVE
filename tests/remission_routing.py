@@ -56,14 +56,14 @@ def run(output):
     enrollment,scale,optimizer=train.normal_fit_groups(fit)
     exposed={role[i][0] for role in (enrollment,scale) for i in np.linspace(0,len(role)-1,8,dtype=int)}
     models,_,_,_=remission_models(optimizer)
-    model,host=train.load_model(train.DEFAULT_CHECKPOINT),p.FrozenHost()
+    model,host=train.load_model(train.V1_CHECKPOINT),p.FrozenHost()
     root=p.ROOT/"assets/runs"
     def get(folder,split,exclude):
         return sample(model,host,records,root/folder,split,models[-1],exclude,routing=True)
     source=get("normal-tail",1,set())
     assert set(source["frame"]).issubset(dict(optimizer))
     mean,var=peer_marginals(source,len(model.joint_memory.bank))
-    result=dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),fit=len(source["ids"]),panels={})
+    result=dict(checkpoint=p.digest(train.V1_CHECKPOINT),fit=len(source["ids"]),panels={})
     for folder in ("normal-tail","normal-tail-later"):
         result["panels"][folder]=evaluate(get(folder,2,exposed),mean,var,model.shortlist.verifier)
     result["advance"]=all(v["passed"] for v in result["panels"].values())

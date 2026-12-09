@@ -100,7 +100,7 @@ def assess(panel, scores, nll, threshold):
 def main(output):
     if output.exists():
         raise FileExistsError(output)
-    model,host = train.load_model(),p.FrozenHost()
+    model,host = train.load_model(train.V1_CHECKPOINT),p.FrozenHost()
     bank = model.appearance_memory.bank.detach().cpu().numpy()
     fit,probe,_ = p.normal_populations()
     _,scale,optimizer = train.normal_fit_groups(fit)
@@ -112,7 +112,7 @@ def main(output):
     data = {name:collect_appearance_coordinates(model,host,frames) for name,frames in groups.items()}
     preparation = time.perf_counter()-started
     basis,counts,shapes = fit_appearance_shapes(bank,data.pop("fit"))
-    result = dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),preparation_seconds=preparation,
+    result = dict(checkpoint=p.digest(train.V1_CHECKPOINT),preparation_seconds=preparation,
                   frames={k:[f for f,_ in v] for k,v in groups.items()},template_counts=counts.tolist(),methods={})
     affine = model.view_affine.cpu().numpy()
     for name in ("fourth","isotropic","shared","local"):

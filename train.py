@@ -22,7 +22,8 @@ from scipy.spatial.distance import cdist
 import prepare as p
 from prepare import GRID_SIZE, SEED
 
-DEFAULT_CHECKPOINT = p.ROOT / "assets/runs/metric-field/model.pt"
+V1_CHECKPOINT = p.ROOT / "assets/runs/metric-field/model.pt"
+DEFAULT_CHECKPOINT = p.ROOT / "assets/runs/direct-field/model.pt"
 APPEARANCE_SOURCE = p.ROOT / "assets/appearance-source.pt"
 APPEARANCE_SOURCE_SHA = "d7e523eca37570d3ed4e103fe74e72d10e69badaf0480aec725e25b0e8cc9c33"
 
@@ -2857,7 +2858,7 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
     if continuing and saved["seed"] != seed:
         raise ValueError("A continuation requires its original normal draw seed")
     completed = 0
-    teacher = None if independent else DEFAULT_CHECKPOINT if registered else checkpoint
+    teacher = None if independent else V1_CHECKPOINT if registered else checkpoint
     if continuing:
         if "field_draws" in saved:
             completed = saved["field_draws"]

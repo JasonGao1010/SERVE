@@ -20,13 +20,13 @@ def run(output,head_path):
     head=RayDensity(state["center"],state["scale"])
     head.load_state_dict(state)
     root=p.ROOT/"assets/runs"
-    model=train.load_model(train.DEFAULT_CHECKPOINT)
+    model=train.load_model(train.V1_CHECKPOINT)
     host=p.FrozenHost()
     fit,probe,_=p.normal_populations()
     records=dict(fit+probe)
     scale=train.normal_fit_groups(fit)[1]
     scale_ids=[scale[i][0] for i in np.linspace(0,len(scale)-1,8,dtype=int)]
-    result=dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),ray=p.digest(head_path),scale_frames=scale_ids,
+    result=dict(checkpoint=p.digest(train.V1_CHECKPOINT),ray=p.digest(head_path),scale_frames=scale_ids,
                 panels={},seen=0,score_changed=0)
     def read(f):
         raw=p.read_normal_record(records[f])
