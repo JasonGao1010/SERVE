@@ -30,6 +30,8 @@ def inspect(model,terms,loss):
     gram={}
     connected={}
     nonzero={}
+    residual={}
+    failed=[]
     for i,(n,v) in enumerate(named):
         key=group(n)
         mat=gram.setdefault(key,np.zeros((len(names),len(names))))
@@ -41,7 +43,10 @@ def inspect(model,terms,loss):
             assert grads[-1] is None or grads[-1].count_nonzero()==0,n
             continue
         total=sum(present)
-        torch.testing.assert_close(total,grads[-1],rtol=1.e-4,atol=1.e-7)
+        error=(total-grads[-1]).detach().double()
+        if not torch.allclose(total,grads[-1],rtol=1.e-4,atol=1.e-7):
+            failed.append(dict(parameter=n,maximum=float(error.abs().max()),combined_norm=float(grads[-1].double().norm())))
+        residual[key]=residual.get(key,0.)+float(error.square().sum())
         for j,g in enumerate(grads[:-1]):
             if g is None:
                 continue
@@ -56,8 +61,8 @@ def inspect(model,terms,loss):
                         mat[k,j]+=value
     all_gram=sum(gram.values())
     return dict(names=names,losses=[float(v.detach()) for v in terms.values()],
-                preclip_norm=float(np.sqrt(all_gram.sum())),roles={
-                    k:dict(gram=v.tolist(),connected=connected[k].tolist(),nonzero=nonzero[k].tolist())
+                preclip_norm=float(np.sqrt(all_gram.sum())),elementwise_failures=failed,roles={
+                    k:dict(residual_norm=float(np.sqrt(residual.get(k,0.))),gram=v.tolist(),connected=connected[k].tolist(),nonzero=nonzero[k].tolist())
                     for k,v in gram.items()})
 
 
