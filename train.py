@@ -2821,7 +2821,7 @@ def reference_boundary(parent, evidence, rows):
     return ids, gap, ((selected[:, 4:] - selected[:, :4]) / gap).sigmoid()
 
 
-FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "normal-field", "registered-joint", "patch-joint")
+FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "gap-metric", "normal-field", "registered-joint", "patch-joint")
 
 
 def peer_mark_cost(profile,classes,measured,ids,allowed=None):
@@ -2843,8 +2843,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
     independent = objective == "normal-field"
     pooled = objective != "joint"
     registered = objective in ("registered-joint", "patch-joint")
-    explain = registered or objective in ("explain", "metric")
-    metric = objective == "metric"
+    metric = objective in ("metric", "gap-metric")
+    explain = registered or objective == "explain" or metric
     if observe_metric_terms is not None and not metric:
         raise ValueError("Loss attribution is defined for the complete metric fit")
     saved = torch.load(checkpoint,map_location="cpu",weights_only=True) if checkpoint else {}
@@ -3018,7 +3018,14 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
             query = reference_query(model,e,rows)
             distances = (query[:,None] - model.joint_memory.bank.cpu()[teacher_ids]).norm(dim=2)
             logits = (distances[:,4:] - distances[:,:4]) / gap
-            boundary = F.binary_cross_entropy_with_logits(logits,probability).to(loss.device)
+            if objective=="gap-metric":
+                # Relative teacher odds use a local gap as temperature. Weighting by that
+                # same gap cancels inverse-gap leverage in distance-coordinate gradients.
+                per_row = F.binary_cross_entropy_with_logits(logits,probability,reduction="none").mean(1)
+                width = gap.flatten()
+                boundary = (per_row * (width/width.mean())).mean().to(loss.device)
+            else:
+                boundary = F.binary_cross_entropy_with_logits(logits,probability).to(loss.device)
             loss = loss + boundary
             if terms is not None:
                 terms["retrieval_boundary"] = boundary
@@ -4279,7 +4286,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("ray-support", "registered", "registered-joint", "patch-joint", "metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("ray-support", "registered", "registered-joint", "patch-joint", "metric", "gap-metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--unconditional-joint-support",action="store_true",
                        help="Use the whole normal bank for absolute support with registered explanation selection")
