@@ -179,7 +179,7 @@ class RegionStatistics(torch.autograd.Function):
         return derivative.to(score), None, None
 
 
-def region_structure(xyz, semantic):
+def region_structure(xyz, semantic, *, grid_xyz=None):
     """Identify fixed native-semantic surface components and measure their extents.
 
     A voxel belongs to one native class. Touching occupied voxels of that class
@@ -189,7 +189,8 @@ def region_structure(xyz, semantic):
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
 
-    cells = np.floor(xyz / 0.3).astype(np.int64)
+    # Membership can be measured in a second sensor grid while physical extents stay in source axes.
+    cells = np.floor((xyz if grid_xyz is None else grid_xyz) / 0.3).astype(np.int64)
     cells -= cells.min(0) - 1
     shape = tuple(cells.max(0) + 2)
     stride = int(np.prod(shape))
