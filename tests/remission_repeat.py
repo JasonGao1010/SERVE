@@ -91,7 +91,29 @@ def remission_models(optimizer):
     return predictors,widths,len(x),len(training)
 
 
-def run(output,local=False):
+def viewpoint(source,peer,xyz,poses):
+    # Poses are sensor-to-world. Rotate sightlines to the common world axes before comparing.
+    world=[x @ pose[:3,:3].T+pose[:3,3] for x,pose in zip(xyz,poses)]
+    rays=[(x/np.linalg.norm(x,axis=1,keepdims=True)) @ pose[:3,:3].T for x,pose in zip(xyz,poses)]
+    angle=np.rad2deg(np.arctan2(np.linalg.norm(np.cross(*rays),axis=1),np.sum(rays[0]*rays[1],axis=1)))
+    separation=np.linalg.norm(world[0]-world[1],axis=1)
+    if separation.max()>.15001:
+        raise ValueError("Correspondence exceeds registered spatial tolerance")
+    same_xyz=(xyz[0]==xyz[1]).all(1)
+    same_value=source[:,0]==peer[:,0]
+    masks={"different_xyz_and_remission":~same_xyz & ~same_value,
+           "larger_view_change":angle>np.median(angle),
+           "larger_world_separation":separation>np.median(separation)}
+    strata={}
+    for name,take in masks.items():
+        strata[name]=dict(n=int(take.sum()),rank=float(rank_vector(source[take,-1])@rank_vector(peer[take,-1])))
+    return dict(translation=float(np.linalg.norm(poses[0][:3,3]-poses[1][:3,3])),
+                world_distance_median=float(np.median(separation)),angle_median=float(np.median(angle)),
+                same_xyz=int(same_xyz.sum()),same_remission=int(same_value.sum()),
+                same_xyzi=int((same_xyz&same_value).sum()),strata=strata)
+
+
+def run(output,local=False,view=False):
     if output.exists():
         raise FileExistsError(output)
     base=p.ROOT/"assets/runs"
@@ -109,11 +131,15 @@ def run(output,local=False):
                 continue
             mask=data["frame"]==frame
             marks=[]
+            xyz,poses=[],[]
             for f,slots in ((frame,data["slot"][mask]),(frame-1,data["peer_slot"][mask])):
                 raw=p.read_normal_record(records[f])
                 rows=np.searchsorted(raw["slots"],slots)
                 np.testing.assert_array_equal(raw["slots"][rows],slots)
                 assert raw["normal"][rows].all()
+                if view:
+                    xyz.append(raw["xyzi"][rows,:3].astype(float))
+                    poses.append(raw["pose"])
                 design,value,ranges=observations(raw,rows)
                 marks.append(np.column_stack([value]+[value-predict(design[:,:k])
                     for k,predict in zip(widths,predictors)]))
@@ -134,6 +160,8 @@ def run(output,local=False):
                 null.append(float(a[:,2]@b[order,2]))
             summaries.append(dict(frame=int(frame),pairs=len(keep),used=int(keep.sum()),
                 mse=np.square(source[:,1:]).mean(0).tolist(),rank=true.tolist(),permuted=null))
+            if view:
+                summaries[-1]["viewpoint"]=viewpoint(source,peer,xyz,poses)
             if local:
                 summaries[-1]["nearby"]=local_control(raw,rows,source,peer,predictors[-1])
         mse=np.mean([s["mse"] for s in summaries],axis=0)
@@ -156,5 +184,6 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output",type=Path)
     parser.add_argument("--local",action="store_true")
+    parser.add_argument("--viewpoint",action="store_true")
     args=parser.parse_args()
-    run(args.output,args.local)
+    run(args.output,args.local,args.viewpoint)
