@@ -1641,6 +1641,58 @@ def angular_basis(features):
     return basis[:,-48:]
 
 
+class AppearanceMoments(nn.Module):
+    """One observed appearance plus a learned conditional center displacement and trace variance."""
+
+    def __init__(self,location,scale,shift_scale,spread_scale):
+        super().__init__()
+        self.register_buffer("location",location)
+        self.register_buffer("scale",scale)
+        self.register_buffer("shift_scale",shift_scale)
+        self.register_buffer("spread_scale",spread_scale)
+        self.decoder=nn.Sequential(nn.Linear(len(location),48),nn.SiLU(),nn.Linear(48,49))
+        nn.init.zeros_(self.decoder[-1].weight)
+        nn.init.zeros_(self.decoder[-1].bias)
+
+    def forward(self,x,source):
+        value=self.decoder((x-self.location)/self.scale)
+        mean=source+value[:,:48].double()*self.shift_scale
+        spread=F.softplus(value[:,48].double())*self.spread_scale/math.log(2)
+        return mean,spread
+
+
+def fit_appearance_moments(x,source,parent_mean,parent_spread,bank,*,seed,steps,balanced):
+    """Distill distances to real normal references; the four serving neighbors receive half the loss."""
+    p.seed_all(seed)
+    head=AppearanceMoments(x.mean(0),x.std(0).clamp_min(1.e-6),
+                           (parent_mean-source).square().mean(0).sqrt().clamp_min(1.e-8),
+                           parent_spread.mean().clamp_min(1.e-8)).to(x.device)
+    optimizer=torch.optim.Adam(head.parameters(),lr=.002)
+    rng=np.random.default_rng(seed)
+    bank_norm=bank.square().sum(1)
+    def radii(mean,spread):
+        squared=mean.square().sum(1,keepdim=True)+bank_norm-2*mean@bank.T
+        return (squared.clamp_min(0)+spread[:,None]).clamp_min(1.e-12).sqrt()
+    losses=[]
+    for _ in range(steps):
+        rows=torch.as_tensor(rng.integers(len(x),size=256),device=x.device)
+        target=radii(parent_mean[rows],parent_spread[rows])
+        mean,spread=head(x[rows],source[rows])
+        error=(radii(mean,spread)-target).abs()
+        if balanced:
+            ids=torch.argsort(target,dim=1,stable=True)[:,:4]
+            near=error.gather(1,ids).sum(1)
+            loss=.5*(near/4+(error.sum(1)-near)/(len(bank)-4)).mean()
+        else:
+            loss=error.mean()
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(head.parameters(),1.,error_if_nonfinite=True)
+        optimizer.step()
+        losses.append(float(loss.detach()))
+    return head.eval(),losses
+
+
 def use_single_appearance(model):
     """Remove the modeled alternate view; absolute A uses the measured source and its original bank."""
     if model.alternate is None:
