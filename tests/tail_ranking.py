@@ -95,9 +95,21 @@ def compare(reference, candidate, output):
     movement = precision[1] - precision[0]
     if not np.isclose(100 * movement.mean(), difference[0], rtol=0, atol=1.e-9):
         raise ValueError("Paired pointwise AP changes do not sum to the official difference")
+    # Partition the same positive identities by their comparator alarm budget.
+    # Precision is still pooled over the entire evaluation for every return.
+    positive_bucket = sum((anomalies[0] > reports[0]["ceilings"][str(d)]["threshold"]).astype(np.int8)
+                          for d in (100, 1000, 10000))
+    contributions = {}
+    for j, name in enumerate(("below_1pct_ceiling", "1pct_to_0.1pct", "0.1pct_to_0.01pct", "top_0.01pct")):
+        delta = movement[positive_bucket == j]
+        contributions[name] = dict(positives=len(delta), contribution_pp=float(100*delta.sum()/m),
+                                   precision_increased=int((delta>0).sum()), precision_decreased=int((delta<0).sum()))
+    if not np.isclose(sum(g["contribution_pp"] for g in contributions.values()),difference[0],atol=1.e-9,rtol=0):
+        raise ValueError("Positive strata do not recover the paired AP change")
     p.write_json(output, dict(reference_score_sha256=reports[0]["score_sha256"],
                              candidate_score_sha256=reports[1]["score_sha256"],
                              eligible=len(labels), positives=m, baseline_tail=groups, fixed_cutoffs=fixed_cutoffs,
+                             baseline_positive_strata=contributions,
                              ap_change_pp=difference[0], paired_interval_pp=np.quantile(difference[1:], [.025, .975]).tolist(),
                              positive_precision_increased=int((movement > 0).sum()),
                              positive_precision_decreased=int((movement < 0).sum()),
