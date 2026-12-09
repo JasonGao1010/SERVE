@@ -9,13 +9,33 @@ from remission_repeat import observations,remission_models
 from template_enrollment import train,p
 
 
-def sample(model,host,records,folder,split,predict,exposed):
+def sample(model,host,records,folder,split,predict,exposed,*,routing=False):
     data=train.registered_panel(folder,split,records)
     keep=np.array([not exposed.intersection((f,f-1,f-2)) for f in data["frame"]])
     data={k:v[keep] for k,v in data.items()}
-    query,ids=train.registered_queries(model,host,data,records)
-    marks=np.empty((len(query),2))
-    bins=np.empty(len(query),dtype=int)
+    n=len(data["frame"])
+    if routing:
+        import torch
+        ids=np.empty((n,4),dtype=int)
+        weights=np.empty((n,4))
+        with torch.inference_mode():
+            for frame in np.unique(data["frame"]):
+                take=data["frame"]==frame
+                raw=p.read_normal_record(records[frame])
+                obs=p.adapted_observations(host,raw["xyzi"],raw["slots"])
+                rows=np.searchsorted(obs.ids,data["slot"][take])
+                np.testing.assert_array_equal(obs.ids[rows],data["slot"][take])
+                evidence={}
+                model.predict(obs,evidence=evidence)
+                ids[take]=evidence["reference_ids"][rows].cpu().numpy()
+                weights[take]=evidence["compatibility"]["attention"][rows].cpu().numpy()
+        np.testing.assert_allclose(weights.sum(1),1.,atol=2.e-7)
+        evidence_data=dict(weights=weights,physical=data["peer_measured"],label=data["peer_label"])
+    else:
+        query,ids=train.registered_queries(model,host,data,records)
+        evidence_data=dict(query=query)
+    marks=np.empty((n,2))
+    bins=np.empty(n,dtype=int)
     for frame in np.unique(data["frame"]):
         mask=data["frame"]==frame
         for side,key in enumerate(("slot","peer_slot")):
@@ -26,7 +46,7 @@ def sample(model,host,records,folder,split,predict,exposed):
             marks[mask,side]=y-predict(x)
             if side:
                 bins[mask]=(r//5).astype(int)
-    return dict(query=query,ids=ids,source=marks[:,:1],target=marks[:,1],frame=data["frame"],
+    return dict(**evidence_data,ids=ids,source=marks[:,:1],target=marks[:,1],frame=data["frame"],
                 groups=np.column_stack((data["frame"],data["peer_label"],bins)))
 
 
