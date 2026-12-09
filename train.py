@@ -3111,7 +3111,7 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
                 physical_peer = torch.as_tensor(measured_support(observed_peer.xyz)[peer_rows],device=obs.features.device)
                 allowed = raw_peer["allowed"][peer_rows]
                 peer_label = torch.as_tensor(np.where(allowed.any(1),allowed.argmax(1),-1),device=obs.features.device)
-            elif len(right) and (peer_mark or reliability):
+            elif len(right) and (peer_mark or bounded):
                 peer_raw,peer_obs=records[1]
                 slots=crops[1][0].ids[right]
                 peer_rows=np.searchsorted(peer_obs.ids,slots)
