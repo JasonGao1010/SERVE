@@ -2935,7 +2935,7 @@ def reference_boundary(parent, evidence, rows):
     return ids, gap, ((selected[:, 4:] - selected[:, :4]) / gap).sigmoid()
 
 
-FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "gap-metric", "norm-metric", "normal-field", "registered-joint", "patch-joint")
+FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "gap-metric", "norm-metric", "semantic-reliability", "normal-field", "registered-joint", "patch-joint")
 
 
 def peer_mark_cost(profile,classes,measured,ids,allowed=None):
@@ -2957,7 +2957,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
     independent = objective == "normal-field"
     pooled = objective != "joint"
     registered = objective in ("registered-joint", "patch-joint")
-    metric = objective in ("metric", "gap-metric", "norm-metric")
+    reliability = objective == "semantic-reliability"
+    metric = objective in ("metric", "gap-metric", "norm-metric") or reliability
     explain = registered or objective == "explain" or metric
     if observe_metric_terms is not None and not metric:
         raise ValueError("Loss attribution is defined for the complete metric fit")
@@ -3030,8 +3031,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
         if any(parameter.count_nonzero() for parameter in model.expansion["joint_residual"].parameters()):
             raise ValueError("Distance-coordinate migration requires a zero raw residual")
         model.register_buffer("bank_coordinates", torch.tensor(True))
-    field_optimizer = field_optimizer or saved.get("field_optimizer", "adam" if registered else "sgd")
-    if field_optimizer not in ("sgd", "adam") or (field_optimizer == "adam" and not (independent or registered)):
+    field_optimizer = field_optimizer or saved.get("field_optimizer", "adam" if registered or reliability else "sgd")
+    if field_optimizer not in ("sgd", "adam") or (field_optimizer == "adam" and not (independent or registered or reliability)):
         raise ValueError("Adaptive field fitting requires independent or registered joint training")
     if field_optimizer == "adam":
         details["field_optimizer"] = "adam"
@@ -3057,6 +3058,7 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
     initial = {k:v.detach().clone() for k,v in model.named_parameters()}
     max_gradient = {k:0. for k in initial}
     history = []
+    semantic_history = []
     for step in range(completed,completed+steps):
         if history and time.perf_counter()-started >= seconds:
             break
@@ -3108,7 +3110,7 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
                 physical_peer = torch.as_tensor(measured_support(observed_peer.xyz)[peer_rows],device=obs.features.device)
                 allowed = raw_peer["allowed"][peer_rows]
                 peer_label = torch.as_tensor(np.where(allowed.any(1),allowed.argmax(1),-1),device=obs.features.device)
-            elif len(right) and peer_mark:
+            elif len(right) and (peer_mark or reliability):
                 peer_raw,peer_obs=records[1]
                 slots=crops[1][0].ids[right]
                 peer_rows=np.searchsorted(peer_obs.ids,slots)
@@ -3127,6 +3129,30 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
         if target is not None and not registered and not continuing and not history and not torch.allclose(score,target,rtol=0,atol=2.e-5 if pooled else 0):
             raise ValueError("Migrated scale changes first normal crop")
         loss = F.smooth_l1_loss(score[rows],target[rows]) if target is not None else score.new_zeros(())
+        if reliability:
+            slots = obs.ids[rows]
+            pos = np.searchsorted(raw["slots"],slots)
+            if not np.array_equal(raw["slots"][pos],slots) or not raw["normal"][pos].all():
+                raise ValueError("Semantic reliability requires verified normal source slots")
+            allowed = torch.as_tensor(raw["allowed"][pos],device=score.device)
+            def semantic_loss(indices,mask):
+                # A higher score softens the categorical law. Marginalize the
+                # class likelihood over all fine-to-native admissible classes.
+                use = mask.any(1)
+                scaled = obs.logits[indices][use] * torch.exp(-0.5*torch.asinh(score[indices][use]))[:,None]
+                logp = scaled.log_softmax(1)
+                return -logp.masked_fill(~mask[use],-torch.inf).logsumexp(1).mean()
+            semantic_losses = []
+            if allowed.any():
+                semantic_losses.append(semantic_loss(rows,allowed))
+            peer_count = 0
+            if len(left):
+                peer_count = int(allowed_peer.any(1).sum())
+                if peer_count:
+                    semantic_losses.append(semantic_loss(left,allowed_peer))
+            semantic = torch.stack(semantic_losses).mean() if semantic_losses else score.new_zeros(())
+            loss = loss + semantic
+            semantic_history.append([int(allowed.any(1).sum()),peer_count,float(semantic.detach())])
         terms = {"score_anchor":loss} if observe_metric_terms is not None else None
         if metric:
             query = reference_query(model,e,rows)
@@ -3153,6 +3179,14 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
                     boundary = ordinary * factor
             else:
                 boundary = F.binary_cross_entropy_with_logits(logits,probability).to(loss.device)
+            if reliability:
+                # Bound this teacher term before combining it with independent
+                # supervision. A small teacher gap cannot consume the whole clip.
+                active = [v for v in model.parameters() if v.requires_grad]
+                gradients = torch.autograd.grad(boundary,active,allow_unused=True,retain_graph=True)
+                norm = torch.stack([g.detach().double().norm().to(loss.device) for g in gradients if g is not None]).norm()
+                boundary = boundary / norm.clamp_min(1.)
+                semantic_history[-1].append(float(norm))
             loss = loss + boundary
             if terms is not None:
                 terms["retrieval_boundary"] = boundary
@@ -3201,6 +3235,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
     if field_optimizer == "adam":
         details["optimizer_state"] = optimizer.state_dict()
     save_unified(model,destination/"model.pt",seed,saved_steps+len(history),field_draws=completed+len(history),**details)
+    if reliability:
+        p.write_json(destination/"semantic-supervision.json",semantic_history)
     p.write_json(destination/"fit.json",dict(history=history,max_gradient=max_gradient,seconds=time.perf_counter()-started,
                  peak_cuda_bytes=torch.cuda.max_memory_allocated(), updates={k:float((v.detach()-initial[k]).norm())
                  for k,v in model.named_parameters()}))
@@ -4413,7 +4449,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("semantic-law", "semantic-point", "ray-support", "registered", "registered-joint", "patch-joint", "metric", "gap-metric", "norm-metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("semantic-law", "semantic-point", "ray-support", "registered", "registered-joint", "patch-joint", "metric", "gap-metric", "norm-metric", "semantic-reliability", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--unconditional-joint-support",action="store_true",
                        help="Use the whole normal bank for absolute support with registered explanation selection")
@@ -4508,7 +4544,7 @@ if __name__ == "__main__":
         if args.steps is None:
             args.steps = 3072 if objective=="ray-support" else 512 if objective in ("registered","semantic-law","semantic-point") else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
         if objective in FIELD_OBJECTIVES:
-            parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
+            parent = args.checkpoint or (None if objective=="normal-field" else DEFAULT_CHECKPOINT if objective=="semantic-reliability" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
                       field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids,compact_native=args.compact_native,peer_mark=args.peer_mark,direct_summaries=args.direct_summaries)
         elif objective in ("semantic-law","semantic-point"):
