@@ -16,7 +16,7 @@ from train import p
 
 
 @torch.inference_mode()
-def collect_appearance_coordinates(model, host, frames):
+def collect_appearance_coordinates(model, host, frames, *, displacement=False):
     values = []
     memory = model.appearance_memory
     for frame,record in frames:
@@ -36,6 +36,8 @@ def collect_appearance_coordinates(model, host, frames):
                            extra=enc["view_variance"][rows].double().cpu().numpy(), frame=np.full(len(q),frame),
                            slot=obs.ids[rows], label=np.where(y.any(1),y.argmax(1),-1),
                            semantic=obs.logits[rows].argmax(1).cpu().numpy()))
+        if displacement:
+            values[-1]["delta"]=delta.numpy()
     return {k:np.concatenate([v[k] for v in values]) for k in values[0]}
 
 
