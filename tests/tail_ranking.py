@@ -37,12 +37,15 @@ def compare(reference, candidate, output):
         scores.append(np.load(directory / "scores.npy", mmap_mode="r"))
     if not all(len(rows) == len(scans) for rows in signatures):
         raise ValueError("Incomplete per-scan signatures")
-    labels = []
+    labels, instance_ids = [], []
     for i, raw in enumerate(scans):
         if (signatures[0][i][1:] != signatures[1][i][1:] or
                 hashlib.sha256(np.ascontiguousarray(raw["slots"])).hexdigest() != signatures[0][i][2]):
             raise ValueError(f"Slot or semantic mismatch at scan {i}")
-        labels.append(raw["targets"][raw["targets"] >= 0])
+        eligible = raw["targets"] >= 0
+        labels.append(raw["targets"][eligible])
+        local = raw["instance"][raw["targets"] == 1].astype(np.int64)
+        instance_ids.append(np.where(local > 0, (i+1)*65536 + local, 0))
     offsets = np.r_[0, np.cumsum([len(x) for x in labels])]
     labels = np.concatenate(labels)
     if any(x.shape != labels.shape for x in scores):
@@ -51,6 +54,22 @@ def compare(reference, candidate, output):
     normals = [x[~pos] for x in scores]
     anomalies = [x[pos] for x in scores]
     n, m = len(normals[0]), len(anomalies[0])
+    # Minimum allowed number of normal alarms to include an instance's best
+    # positive return. Any normal tied with that return must also be alarmed.
+    instance, reverse = np.unique(np.concatenate(instance_ids),return_inverse=True)
+    peak_budgets = {}
+    for name, a, b, report in zip(("reference","candidate"),anomalies,normals,reports):
+        peak = np.full(len(instance),-np.inf,dtype=a.dtype)
+        np.maximum.at(peak,reverse,a)
+        budget = len(b) - np.searchsorted(np.sort(b),peak,side="left")
+        for denom, ceiling in report["ceilings"].items():
+            if int(((budget<=n//int(denom)) & (instance>0)).sum())!=ceiling["instances"]:
+                raise ValueError("Instance peak alarm budgets disagree with official detections")
+        peak_budgets[name] = budget
+    strict = n//10000
+    changed = (instance>0) & ((peak_budgets["reference"]<=strict)!=(peak_budgets["candidate"]<=strict))
+    strict_exchange_budgets = {str(i):[int(a),int(b)] for i,a,b in
+                               zip(instance[changed],peak_budgets["reference"][changed],peak_budgets["candidate"][changed])}
     precision = []
     for report, a, b in zip(reports, anomalies, normals):
         prec, wins = positive_ranks(a, b)
@@ -110,6 +129,7 @@ def compare(reference, candidate, output):
                              candidate_score_sha256=reports[1]["score_sha256"],
                              eligible=len(labels), positives=m, baseline_tail=groups, fixed_cutoffs=fixed_cutoffs,
                              baseline_positive_strata=contributions,
+                             strict_exchange_budgets=strict_exchange_budgets,
                              ap_change_pp=difference[0], paired_interval_pp=np.quantile(difference[1:], [.025, .975]).tolist(),
                              positive_precision_increased=int((movement > 0).sum()),
                              positive_precision_decreased=int((movement < 0).sum()),
