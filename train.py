@@ -2821,7 +2821,7 @@ def reference_boundary(parent, evidence, rows):
     return ids, gap, ((selected[:, 4:] - selected[:, :4]) / gap).sigmoid()
 
 
-FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "gap-metric", "normal-field", "registered-joint", "patch-joint")
+FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "gap-metric", "norm-metric", "normal-field", "registered-joint", "patch-joint")
 
 
 def peer_mark_cost(profile,classes,measured,ids,allowed=None):
@@ -2843,7 +2843,7 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
     independent = objective == "normal-field"
     pooled = objective != "joint"
     registered = objective in ("registered-joint", "patch-joint")
-    metric = objective in ("metric", "gap-metric")
+    metric = objective in ("metric", "gap-metric", "norm-metric")
     explain = registered or objective == "explain" or metric
     if observe_metric_terms is not None and not metric:
         raise ValueError("Loss attribution is defined for the complete metric fit")
@@ -3018,12 +3018,25 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
             query = reference_query(model,e,rows)
             distances = (query[:,None] - model.joint_memory.bank.cpu()[teacher_ids]).norm(dim=2)
             logits = (distances[:,4:] - distances[:,:4]) / gap
-            if objective=="gap-metric":
+            if objective in ("gap-metric","norm-metric"):
                 # Relative teacher odds use a local gap as temperature. Weighting by that
                 # same gap cancels inverse-gap leverage in distance-coordinate gradients.
                 per_row = F.binary_cross_entropy_with_logits(logits,probability,reduction="none").mean(1)
                 width = gap.flatten()
                 boundary = (per_row * (width/width.mean())).mean().to(loss.device)
+                if objective=="norm-metric":
+                    # Control for magnitude in parameter space, retaining the original
+                    # direction. Both derivatives use this control's identical current state.
+                    ordinary = per_row.mean().to(loss.device)
+                    active = [v for v in model.parameters() if v.requires_grad]
+                    def boundary_norm(value):
+                        grad = torch.autograd.grad(value,active,allow_unused=True,retain_graph=True)
+                        return sum(v.detach().double().square().sum().item() for v in grad if v is not None)**.5
+                    old_norm,new_norm = boundary_norm(ordinary),boundary_norm(boundary)
+                    if old_norm==0 and new_norm!=0:
+                        raise ValueError("Nonzero weighted boundary has no unweighted gradient direction")
+                    factor = new_norm/old_norm if old_norm else 1.
+                    boundary = ordinary * factor
             else:
                 boundary = F.binary_cross_entropy_with_logits(logits,probability).to(loss.device)
             loss = loss + boundary
@@ -4286,7 +4299,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("ray-support", "registered", "registered-joint", "patch-joint", "metric", "gap-metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("ray-support", "registered", "registered-joint", "patch-joint", "metric", "gap-metric", "norm-metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--unconditional-joint-support",action="store_true",
                        help="Use the whole normal bank for absolute support with registered explanation selection")
