@@ -2836,7 +2836,7 @@ def peer_mark_cost(profile,classes,measured,ids,allowed=None):
     return math.log(ids.shape[1])-torch.logsumexp(log_mass,dim=1)
 
 
-def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, field_optimizer=None, pooled_medoids=False, compact_native=False,peer_mark=None,direct_summaries=False):
+def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, field_optimizer=None, pooled_medoids=False, compact_native=False,peer_mark=None,direct_summaries=False,observe_metric_terms=None):
     """Fit the deployed graph on measured normal surfaces with optional migration supervision."""
     if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Use a fresh output, nonnegative steps and positive finite seconds")
@@ -2845,6 +2845,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
     registered = objective in ("registered-joint", "patch-joint")
     explain = registered or objective in ("explain", "metric")
     metric = objective == "metric"
+    if observe_metric_terms is not None and not metric:
+        raise ValueError("Loss attribution is defined for the complete metric fit")
     saved = torch.load(checkpoint,map_location="cpu",weights_only=True) if checkpoint else {}
     previous_mark=saved.get("peer_mark")
     if previous_mark is not None and peer_mark not in (None,previous_mark):
@@ -3011,11 +3013,15 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
         if target is not None and not registered and not continuing and not history and not torch.allclose(score,target,rtol=0,atol=2.e-5 if pooled else 0):
             raise ValueError("Migrated scale changes first normal crop")
         loss = F.smooth_l1_loss(score[rows],target[rows]) if target is not None else score.new_zeros(())
+        terms = {"score_anchor":loss} if observe_metric_terms is not None else None
         if metric:
             query = reference_query(model,e,rows)
             distances = (query[:,None] - model.joint_memory.bank.cpu()[teacher_ids]).norm(dim=2)
             logits = (distances[:,4:] - distances[:,:4]) / gap
-            loss = loss + F.binary_cross_entropy_with_logits(logits,probability).to(loss.device)
+            boundary = F.binary_cross_entropy_with_logits(logits,probability).to(loss.device)
+            loss = loss + boundary
+            if terms is not None:
+                terms["retrieval_boundary"] = boundary
         if len(left) and pooled:
             profile = model.shortlist.verifier.compatibility
             ids = e["reference_ids"][left]
@@ -3025,7 +3031,10 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
                 loss = loss + sum(outcome_losses(model.outcome(query),physical_peer/profile.scale,peer_label))
             v = model.shortlist.verifier
             prediction = v.relation.logits(e["compatibility"]["surprise"][left])
-            loss = loss + F.binary_cross_entropy_with_logits(prediction,agreement)
+            physical_loss = F.binary_cross_entropy_with_logits(prediction,agreement)
+            loss = loss + physical_loss
+            if terms is not None:
+                terms["peer_agreement"] = physical_loss
             if target is None:
                 # Supervise the deployed scalar from an independently observed normal peer.
                 if peer_mark:
@@ -3045,6 +3054,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
             marked = (labels>=0) & (labels.roll(1)>=0)
             if marked.any():
                 loss = loss + F.mse_loss((a*a.roll(1,0)).sum(1)[marked],(labels==labels.roll(1)).float()[marked])
+        if terms is not None:
+            observe_metric_terms(model,step,terms,loss)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
