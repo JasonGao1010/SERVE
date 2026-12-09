@@ -1180,7 +1180,15 @@ class NativeR3(nn.Module):
         start = 0
         for a,g in zip(enc["appearance"].split(8192),enc["geometry"].split(8192)):
             block=slice(start,start+len(a))
-            if self.alternate is None:
+            if hasattr(self,"appearance_moments"):
+                memory=self.appearance_memory
+                source=F.normalize(a.double(),dim=1)@memory.metric
+                x=torch.cat((source.float(),-enc["semantic"][block],enc["physical"][block]),dim=1)
+                mean,spread=self.appearance_moments(x,source)
+                mean,bank=mean.cpu(),memory.bank.cpu()
+                selected=reference_indices(mean,bank,4,memory.search_threads)
+                radius=((mean-bank[selected[:,-1]]).square().sum(1)+spread.cpu()).sqrt()
+            elif self.alternate is None:
                 radius,_=self.marginal(a,self.appearance_memory)
             else:
                 radius,_=self.marginal(a,self.appearance_memory,enc["alternate_appearance"][block])
@@ -1229,11 +1237,16 @@ class NativeR3(nn.Module):
 
     def score_encoded(self, sample, enc, *, evidence=None, decomposition=None, appearance_quantiles=None):
         """Pool marginal appearance, geometry support and four-template compatibility per return."""
-        xyz = sample["xyzi"][:, :3].detach().cpu().numpy()
-        energy = enc["semantic"]
-        device = energy.device
-        selected = self.retrieve(enc,with_distances=hasattr(self,"rank_attention"))
-        radius,geo,joint,ids = selected[:4]
+        selected=self.retrieve(enc,with_distances=hasattr(self,"rank_attention"))
+        return self.score_retrieved(sample,enc,selected,evidence=evidence,decomposition=decomposition,
+                                    appearance_quantiles=appearance_quantiles)
+
+    def score_retrieved(self,sample,enc,selected,*,evidence=None,decomposition=None,appearance_quantiles=None):
+        """Pool observations after their marginal radii and ordered joint references have been computed."""
+        xyz=sample["xyzi"][:,:3].detach().cpu().numpy()
+        energy=enc["semantic"]
+        device=energy.device
+        radius,geo,joint,ids=selected[:4]
         values = torch.stack((p.semantic_ambiguity(energy), radius, geo, joint), 1)
         if hasattr(self, "evidence_location"):
             normalized = self.standardize(values[:, :2], slice(0, 2))
@@ -1641,6 +1654,36 @@ def angular_basis(features):
     return basis[:,-48:]
 
 
+@torch.inference_mode()
+def appearance_observations(model, host, frames, *, displacement=False, shared=False):
+    values = []
+    memory = model.appearance_memory
+    for frame,record in frames:
+        raw = p.read_normal_record(record)
+        obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
+        inp = native_measurements(obs,np.arange(len(obs.ids)))
+        _,enc = model.encode_measurements(obs,inp)
+        rows = p.normal_queries(frame,raw)
+        a,b = (enc[k][rows] for k in ("appearance","alternate_appearance"))
+        radius,ids = model.marginal(a,memory,b)
+        q, delta = model.appearance_coordinates(a,b,memory)
+        delta2 = delta.square().sum(1)
+        picked = torch.linalg.vector_norm(q-memory.bank.cpu()[ids[:,-1]],dim=1)
+        torch.testing.assert_close(radius.square(),picked.square()+delta2,rtol=1.e-12,atol=1.e-12)
+        y = raw["allowed"][rows]
+        values.append(dict(q=q.numpy(), nearest=ids[:,0].numpy(), radius=radius.numpy(), delta2=delta2.numpy(),
+                           extra=enc["view_variance"][rows].double().cpu().numpy(), frame=np.full(len(q),frame),
+                           slot=obs.ids[rows], label=np.where(y.any(1),y.argmax(1),-1),
+                           semantic=obs.logits[rows].argmax(1).cpu().numpy()))
+        if displacement:
+            values[-1]["delta"]=delta.numpy()
+        if shared:
+            values[-1]["source_inputs"]=torch.cat((obs.logits[rows],enc["physical"][rows]),1).cpu().numpy()
+            values[-1]["shared"]=enc["atg"][rows].flatten(1).cpu().numpy()
+    return {k:np.concatenate([v[k] for v in values]) for k in values[0]}
+
+
+
 class AppearanceMoments(nn.Module):
     """One observed appearance plus a learned conditional center displacement and trace variance."""
 
@@ -1693,6 +1736,42 @@ def fit_appearance_moments(x,source,parent_mean,parent_spread,bank,*,seed,steps,
     return head.eval(),losses
 
 
+def fit_local_moments(destination,parent,fit_folder,seed,steps):
+    """Fit from real optimizer returns or reuse the matched local fit, then export only its live inputs."""
+    if destination.exists() or steps<=0:
+        raise ValueError("Expected a fresh destination and positive moment training exposure")
+    model=load_model(parent)
+    if model.alternate is None:
+        raise ValueError("Moment distillation requires a fitted two-view teacher")
+    if fit_folder:
+        report=json.loads((fit_folder/"probe.json").read_text())
+        if report["parent"]!=p.digest(parent) or report["seed"]!=seed or steps!=3072:
+            raise ValueError("Prefitted local head must match the selected teacher, seed and exposure")
+        state=torch.load(fit_folder/"local.pt",map_location="cpu",weights_only=True)
+    else:
+        _,_,optimizer=normal_fit_groups(p.normal_populations()[0])
+        frames=[(i,r) for i,r in optimizer if i<210 and i%10 in (3,6)]
+        d=appearance_observations(model,p.FrozenHost(),frames,displacement=True,shared=True)
+        source=d["q"]+d["delta"]
+        x=np.column_stack((source,d["source_inputs"],np.zeros_like(d["shared"]))).astype(np.float32)
+        values=[torch.as_tensor(a,device=model.view_affine.device) for a in
+                (x,source,d["q"],d["delta2"]+d["extra"])]
+        head,_=fit_appearance_moments(*values,model.appearance_memory.bank.detach(),seed=seed,steps=steps,balanced=True)
+        state={k:v.detach().cpu() for k,v in head.state_dict().items()}
+    width=48+model.classes+8
+    if state["location"].numel()!=width+2*model.width or state["location"][width:].any():
+        raise ValueError("Expected the matched local-only head with zeroed shared inputs")
+    for k in ("location","scale"):
+        state[k]=state[k][:width].clone()
+    state["decoder.0.weight"]=state["decoder.0.weight"][:,:width].contiguous()
+    head=AppearanceMoments(*(state[k] for k in ("location","scale","shift_scale","spread_scale")))
+    head.load_state_dict(state)
+    use_single_appearance(model)
+    model.appearance_moments=head.to(model.view_affine.device)
+    destination.mkdir(parents=True)
+    save_unified(model,destination/"model.pt",seed,steps,objective="appearance-moments",starting_checkpoint=p.digest(parent))
+
+
 def use_single_appearance(model):
     """Remove the modeled alternate view; absolute A uses the measured source and its original bank."""
     if model.alternate is None:
@@ -1709,6 +1788,9 @@ def restore_unified(model, state):
     state = dict(state)
     if "single_appearance" in state:
         use_single_appearance(model)
+    if "appearance_moments.location" in state:
+        model.appearance_moments=AppearanceMoments(*(state["appearance_moments."+k]
+            for k in ("location","scale","shift_scale","spread_scale")))
     if "embedding.weight" in state:
         install_native_projection(model,state["embedding.weight"])
     if "ray_support.knots" in state:
@@ -2752,7 +2834,7 @@ def registered_queries(model, host, data, records):
     for mask,enc,rows in registered_encodings(model,host,data,records):
         queries[mask] = reference_query(model,enc,rows).numpy()
         sub = {k:v[rows] for k,v in enc.items() if k in (
-            "semantic","appearance","alternate_appearance","geometry","view_variance","joint_residual")}
+            "semantic","physical","appearance","alternate_appearance","geometry","view_variance","joint_residual")}
         selected[mask] = model.retrieve(sub)[3].cpu().numpy()
     return queries, selected
 
@@ -4311,12 +4393,13 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("single-appearance","ray-support", "registered", "registered-joint", "patch-joint", "metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("appearance-moments","single-appearance","ray-support", "registered", "registered-joint", "patch-joint", "metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--unconditional-joint-support",action="store_true",
                        help="Use the whole normal bank for absolute support with registered explanation selection")
     train.add_argument("--field-optimizer", choices=("sgd", "adam"),
                        help="Optimizer for independent joint fitting; resume the stored optimizer by default")
+    train.add_argument("--moment-fit",type=Path,help="Reuse the matching trained local head from the normal moment comparison")
     train.add_argument("--peer-mark",choices=("physical","joint"),
                        help="Supervise the independent field score with a full-scan peer mixture cost")
     train.add_argument("--compact-native",action="store_true",help="Initialize the 48-coordinate A map by native cosine energy on the pooled enrollment")
@@ -4396,16 +4479,20 @@ if __name__ == "__main__":
             objective = "normal-field"
         if args.unconditional_joint_support and objective!="registered":
             parser.error("--unconditional-joint-support requires a registered selector")
+        if args.moment_fit is not None and objective!="appearance-moments":
+            parser.error("--moment-fit requires appearance-moments training")
         if args.peer_mark is not None and objective!="normal-field":
             parser.error("--peer-mark requires normal-field training")
         if args.field_optimizer is not None and objective not in ("normal-field","registered-joint","patch-joint"):
             parser.error("--field-optimizer requires independent or registered joint fitting")
         if args.steps is None:
-            args.steps = 0 if objective=="single-appearance" else 3072 if objective=="ray-support" else 512 if objective=="registered" else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
+            args.steps = 0 if objective=="single-appearance" else 3072 if objective in ("ray-support","appearance-moments") else 512 if objective=="registered" else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
                       field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids,compact_native=args.compact_native,peer_mark=args.peer_mark)
+        elif objective=="appearance-moments":
+            fit_local_moments(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.moment_fit,args.seed,args.steps)
         elif objective=="single-appearance":
             if args.steps!=0:
                 parser.error("Single-appearance export is an isolated zero-update architectural comparison")

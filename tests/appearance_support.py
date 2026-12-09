@@ -15,34 +15,7 @@ import train
 from train import p
 
 
-@torch.inference_mode()
-def collect_appearance_coordinates(model, host, frames, *, displacement=False, shared=False):
-    values = []
-    memory = model.appearance_memory
-    for frame,record in frames:
-        raw = p.read_normal_record(record)
-        obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
-        inp = train.native_measurements(obs,np.arange(len(obs.ids)))
-        _,enc = model.encode_measurements(obs,inp)
-        rows = p.normal_queries(frame,raw)
-        a,b = (enc[k][rows] for k in ("appearance","alternate_appearance"))
-        radius,ids = model.marginal(a,memory,b)
-        q, delta = model.appearance_coordinates(a,b,memory)
-        delta2 = delta.square().sum(1)
-        picked = torch.linalg.vector_norm(q-memory.bank.cpu()[ids[:,-1]],dim=1)
-        torch.testing.assert_close(radius.square(),picked.square()+delta2,rtol=1.e-12,atol=1.e-12)
-        y = raw["allowed"][rows]
-        values.append(dict(q=q.numpy(), nearest=ids[:,0].numpy(), radius=radius.numpy(), delta2=delta2.numpy(),
-                           extra=enc["view_variance"][rows].double().cpu().numpy(), frame=np.full(len(q),frame),
-                           slot=obs.ids[rows], label=np.where(y.any(1),y.argmax(1),-1),
-                           semantic=obs.logits[rows].argmax(1).cpu().numpy()))
-        if displacement:
-            values[-1]["delta"]=delta.numpy()
-        if shared:
-            values[-1]["source_inputs"]=torch.cat((obs.logits[rows],enc["physical"][rows]),1).cpu().numpy()
-            values[-1]["shared"]=enc["atg"][rows].flatten(1).cpu().numpy()
-    return {k:np.concatenate([v[k] for v in values]) for k in values[0]}
-
+from train import appearance_observations as collect_appearance_coordinates
 
 def fit_appearance_shapes(bank, observations):
     q,ids = observations["q"],observations["nearest"]
