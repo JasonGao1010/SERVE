@@ -77,14 +77,7 @@ def local_control(raw,rows,source,peer,predict):
                 mae=np.abs(source[valid,-1,None]-target).mean(0).tolist())
 
 
-def run(output,local=False):
-    if output.exists():
-        raise FileExistsError(output)
-    base=p.ROOT/"assets/runs"
-    fit_frames,probe,_=p.normal_populations()
-    records=dict(fit_frames+probe)
-    enrollment,scale,optimizer=train.normal_fit_groups(fit_frames)
-    exposed={role[i][0] for role in (enrollment,scale) for i in np.linspace(0,len(role)-1,8,dtype=int)}
+def remission_models(optimizer):
     training=[]
     for f,r in optimizer:
         if f>=210 or f%10 not in (3,6):
@@ -95,7 +88,19 @@ def run(output,local=False):
     x,y,_=[np.concatenate(c) for c in zip(*training)]
     widths=[x.shape[1]-2,x.shape[1]]
     predictors=[fit(x[:,:k],y) for k in widths]
-    result=dict(fit_returns=len(x),fit_frames=len(training),panels={},advance=True)
+    return predictors,widths,len(x),len(training)
+
+
+def run(output,local=False):
+    if output.exists():
+        raise FileExistsError(output)
+    base=p.ROOT/"assets/runs"
+    fit_frames,probe,_=p.normal_populations()
+    records=dict(fit_frames+probe)
+    enrollment,scale,optimizer=train.normal_fit_groups(fit_frames)
+    exposed={role[i][0] for role in (enrollment,scale) for i in np.linspace(0,len(role)-1,8,dtype=int)}
+    predictors,widths,nrows,nframes=remission_models(optimizer)
+    result=dict(fit_returns=nrows,fit_frames=nframes,panels={},advance=True)
     for name in ("normal-tail","normal-tail-later"):
         data=train.registered_panel(base/name,2,records)
         summaries=[]
@@ -137,6 +142,13 @@ def run(output,local=False):
         q=float(np.quantile(null,.95))
         result["panels"][name]=dict(frames=summaries,mse=mse.tolist(),rank=rank.tolist(),null95=q)
         result["advance"] &= bool(mse[1]<mse[0] and rank[2]>q)
+    if local:
+        result["localized"]=True
+        for v in result["panels"].values():
+            for key in ("rank","mae"):
+                mean=np.mean([f["nearby"][key] for f in v["frames"]],axis=0)
+                v["nearby_"+key]=mean.tolist()
+                result["localized"] &= bool((mean[0]>mean[1:]).all() if key=="rank" else (mean[0]<mean[1:]).all())
     p.write_json(output,result)
 
 
