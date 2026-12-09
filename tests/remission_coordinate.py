@@ -3,6 +3,7 @@ import argparse
 from pathlib import Path
 
 import numpy as np
+from scipy.special import logsumexp
 
 from remission_repeat import observations,remission_models
 from template_enrollment import train,p
@@ -12,7 +13,7 @@ def sample(model,host,records,folder,split,predict,exposed):
     data=train.registered_panel(folder,split,records)
     keep=np.array([not exposed.intersection((f,f-1,f-2)) for f in data["frame"]])
     data={k:v[keep] for k,v in data.items()}
-    query,_=train.registered_queries(model,host,data,records)
+    query,ids=train.registered_queries(model,host,data,records)
     marks=np.empty((len(query),2))
     bins=np.empty(len(query),dtype=int)
     for frame in np.unique(data["frame"]):
@@ -25,7 +26,7 @@ def sample(model,host,records,folder,split,predict,exposed):
             marks[mask,side]=y-predict(x)
             if side:
                 bins[mask]=(r//5).astype(int)
-    return dict(query=query,source=marks[:,:1],target=marks[:,1],frame=data["frame"],
+    return dict(query=query,ids=ids,source=marks[:,:1],target=marks[:,1],frame=data["frame"],
                 groups=np.column_stack((data["frame"],data["peer_label"],bins)))
 
 
@@ -35,6 +36,33 @@ def design(data,mode):
     if mode=="query":
         return data["query"]
     return np.column_stack((data["query"],data["source"]))
+
+
+def conditional_remission(data,ids,n_templates):
+    # Uniform shortlist enrollment gives one observation of total weight per registered pair.
+    x=data["source"][:,0]
+    y=data["target"]
+    moments=np.column_stack((np.ones(len(x)),x,y,x*x,x*y,y*y))
+    prior=moments.mean(0)
+    sums=np.tile(16*prior,(n_templates,1))
+    for col in ids.T:
+        np.add.at(sums,col,moments/ids.shape[1])
+    def parameters(s):
+        _,mx,my,xx,xy,yy=(s/s[:,:1]).T
+        slope=(xy-mx*my)/(xx-mx*mx)
+        variance=yy-my*my-slope*(xy-mx*my)
+        if not (variance>0).all():
+            raise ValueError("Nonpositive conditional remission variance")
+        return my-slope*mx,slope,variance
+    return parameters(sums),parameters(prior[None])
+
+
+def remission_nll(data,parameters,global_model=False):
+    ids=np.zeros_like(data["ids"][:,:1]) if global_model else data["ids"]
+    intercept,slope,var=(a[ids] for a in parameters)
+    error=data["target"][:,None]-intercept-slope*data["source"]
+    cost=.5*(np.log(2*np.pi*var)+error**2/var)
+    return np.log(ids.shape[1])-logsumexp(-cost,axis=1)
 
 
 def run(output):
@@ -56,6 +84,9 @@ def run(output):
     for group in np.unique(index):
         rows=rng.permutation(np.flatnonzero(index==group))
         perm[rows]=np.roll(rows,1)
+    count=len(model.joint_memory.bank)
+    aligned,global_parameters=conditional_remission(data,data["ids"],count)
+    shuffled,_=conditional_remission(data,data["ids"][perm],count)
     predictors={}
     for mode in ("source","query","joint","shuffled_joint"):
         x=design(data,mode)
@@ -78,7 +109,13 @@ def run(output):
             take=held["frame"]==f
             frames[str(f)]={k:float(np.square(v[take]-held["target"][take]).mean()) for k,v in prediction.items()}
         mse={k:float(np.mean([f[k] for f in frames.values()])) for k in prediction}
-        result["panels"][folder]=dict(mse=mse,frames=frames)
+        nll={}
+        for key,parameters in (("global",global_parameters),("aligned",aligned),("shuffled",shuffled)):
+            values=remission_nll(held,parameters,key=="global")
+            nll[key]=[float(values[held["frame"]==f].mean()) for f in np.unique(held["frame"])]
+        result["panels"][folder]=dict(mse=mse,frames=frames,template_nll=nll)
+        passed=np.mean(nll["aligned"])<min(np.mean(nll["global"]),np.mean(nll["shuffled"]))
+        result["template_advance"]=result.get("template_advance",True) and bool(passed)
         result["advance"] &= mse["joint"]<min(mse["query"],mse["shuffled_joint"])
     p.write_json(output,result)
 
