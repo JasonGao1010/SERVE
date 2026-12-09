@@ -1,0 +1,115 @@
+"""Test whether withheld native remission has a local residual that repeats across real observations."""
+import argparse
+from pathlib import Path
+
+import numpy as np
+from scipy.spatial import cKDTree
+from scipy.stats import rankdata
+
+from template_enrollment import train,p
+
+
+def observations(raw, rows):
+    xyzi=raw["xyzi"].astype(float)
+    xyz=xyzi[:,:3]
+    values=np.log1p(xyzi[:,3])
+    if not np.isfinite(values).all():
+        raise ValueError("Undefined remission transform")
+    ranges=np.linalg.norm(xyz[rows],axis=1)
+    # XYZ neighbors can condition on the measured center range; only remission is withheld.
+    _,near=cKDTree(xyz).query(xyz[rows],k=9,workers=1)
+    valid=near!=rows[:,None]
+    near=np.take_along_axis(near,np.argsort(~valid,axis=1,kind="stable")[:,:8],axis=1)
+    assert not (near==rows[:,None]).any()
+    offsets=xyz[near]-xyz[rows,None]
+    centered=offsets-offsets.mean(1,keepdims=True)
+    eigen,vectors=np.linalg.eigh(centered.transpose(0,2,1)@centered/8)
+    unit=xyz[rows]/ranges[:,None]
+    incidence=np.abs((vectors[:,:,0]*unit).sum(1))
+    spread=np.sqrt(np.maximum(eigen,0))
+    log_r=np.log(ranges)
+    acquisition=np.column_stack((log_r,log_r**2,unit[:,2],unit[:,2]**2,incidence,spread))
+    neighbors=values[near]
+    median=np.median(neighbors,axis=1)
+    local=np.column_stack((acquisition,median,np.median(np.abs(neighbors-median[:,None]),axis=1)))
+    return local,values[rows],ranges
+
+
+def fit(x,y):
+    mean=x.mean(0)
+    scale=x.std(0).clip(1.e-8)
+    weight=np.linalg.lstsq((x-mean)/scale,y-y.mean(),rcond=None)[0]
+    return lambda z: y.mean()+((z-mean)/scale)@weight
+
+
+def rank_vector(x):
+    ranks=rankdata(x)
+    ranks-=ranks.mean()
+    return ranks/np.linalg.norm(ranks)
+
+
+def run(output):
+    if output.exists():
+        raise FileExistsError(output)
+    base=p.ROOT/"assets/runs"
+    fit_frames,probe,_=p.normal_populations()
+    records=dict(fit_frames+probe)
+    enrollment,scale,optimizer=train.normal_fit_groups(fit_frames)
+    exposed={role[i][0] for role in (enrollment,scale) for i in np.linspace(0,len(role)-1,8,dtype=int)}
+    training=[]
+    for f,r in optimizer:
+        if f>=210 or f%10 not in (3,6):
+            continue
+        raw=p.read_normal_record(r)
+        draw=np.random.default_rng([206,f,4191]).choice(np.flatnonzero(raw["normal"]),1024,replace=False)
+        training.append(observations(raw,np.sort(draw)))
+    x,y,_=[np.concatenate(c) for c in zip(*training)]
+    widths=[x.shape[1]-2,x.shape[1]]
+    predictors=[fit(x[:,:k],y) for k in widths]
+    result=dict(fit_returns=len(x),fit_frames=len(training),panels={},advance=True)
+    for name in ("normal-tail","normal-tail-later"):
+        data=train.registered_panel(base/name,2,records)
+        summaries=[]
+        for frame in np.unique(data["frame"]):
+            if exposed.intersection((frame,frame-1,frame-2)):
+                continue
+            mask=data["frame"]==frame
+            marks=[]
+            for f,slots in ((frame,data["slot"][mask]),(frame-1,data["peer_slot"][mask])):
+                raw=p.read_normal_record(records[f])
+                rows=np.searchsorted(raw["slots"],slots)
+                np.testing.assert_array_equal(raw["slots"][rows],slots)
+                assert raw["normal"][rows].all()
+                design,value,ranges=observations(raw,rows)
+                marks.append(np.column_stack([value]+[value-predict(design[:,:k])
+                    for k,predict in zip(widths,predictors)]))
+            source,peer=marks
+            groups=np.column_stack((data["peer_label"][mask],ranges//5))
+            _,idx,counts=np.unique(groups,axis=0,return_inverse=True,return_counts=True)
+            keep=counts[idx]>=2
+            groups=[np.flatnonzero(idx[keep]==i) for i in np.unique(idx[keep])]
+            a,b=(np.column_stack([rank_vector(v[keep,j]) for j in range(3)]) for v in marks)
+            true=(a*b).sum(0)
+            rng=np.random.default_rng([206,int(frame),821])
+            null=[]
+            for _ in range(128):
+                order=np.arange(len(a))
+                for ix in groups:
+                    cycle=rng.permutation(ix)
+                    order[cycle]=np.roll(cycle,1)
+                null.append(float(a[:,2]@b[order,2]))
+            summaries.append(dict(frame=int(frame),pairs=len(keep),used=int(keep.sum()),
+                mse=np.square(source[:,1:]).mean(0).tolist(),rank=true.tolist(),permuted=null))
+        mse=np.mean([s["mse"] for s in summaries],axis=0)
+        rank=np.mean([s["rank"] for s in summaries],axis=0)
+        null=np.mean([s["permuted"] for s in summaries],axis=0)
+        q=float(np.quantile(null,.95))
+        result["panels"][name]=dict(frames=summaries,mse=mse.tolist(),rank=rank.tolist(),null95=q)
+        result["advance"] &= bool(mse[1]<mse[0] and rank[2]>q)
+    p.write_json(output,result)
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output",type=Path)
+    run(parser.parse_args().output)
