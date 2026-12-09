@@ -22,6 +22,25 @@ def panel(path, split, context):
     return torch.tensor(x).float(), torch.tensor(y).float(), frame, mapped
 
 
+def evaluate(predict, held):
+    reports = {}
+    with torch.no_grad():
+        for name, (points, obs, frames, mapped) in held.items():
+            logp = predict(points)
+            ce = -(obs * logp).sum(1).numpy()
+            brier = (obs - logp.exp()).square().sum(1).numpy()
+            rows = {}
+            for group, selected in (("all", np.ones_like(mapped)), ("mapped", mapped), ("unmapped", ~mapped)):
+                values = []
+                for frame in np.unique(frames[selected]):
+                    take = selected & (frames == frame)
+                    values.append(dict(frame=int(frame), count=int(take.sum()),
+                                       ce=float(ce[take].mean()), brier=float(brier[take].mean())))
+                rows[group] = values
+            reports[name] = rows
+    return reports
+
+
 def run(root, context):
     x, y, fit_frames, _ = panel(root / "normal-tail", 1, context)
     mean, scale = x.mean(0), x.std(0).clamp_min(1e-6)
@@ -45,21 +64,7 @@ def run(root, context):
             opt.zero_grad()
             loss.backward()
             opt.step()
-        reports = {}
-        with torch.no_grad():
-            for name, (points, obs, frames, mapped) in held.items():
-                logp = predict(points)
-                ce = -(obs * logp).sum(1).numpy()
-                brier = (obs - logp.exp()).square().sum(1).numpy()
-                rows = {}
-                for group, selected in (("all", np.ones_like(mapped)), ("mapped", mapped), ("unmapped", ~mapped)):
-                    values = []
-                    for frame in np.unique(frames[selected]):
-                        take = selected & (frames == frame)
-                        values.append(dict(frame=int(frame), count=int(take.sum()),
-                                           ce=float(ce[take].mean()), brier=float(brier[take].mean())))
-                    rows[group] = values
-                reports[name] = rows
+        reports = evaluate(predict, held)
         name = "geometry" if full else "range"
         result[name + ("_context" if context else "")] = reports
     return result
