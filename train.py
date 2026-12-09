@@ -2893,8 +2893,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
     model = load_model(checkpoint) if checkpoint is not None else initialize_normal_field(
         seed, appearance_report=appearance_report, pooled_medoids=pooled_medoids, compact_native=compact_native)
     if direct_summaries and not hasattr(model,"marginal_summaries"):
-        if "optimizer_state" in saved:
-            raise ValueError("Folding a running Adam fit requires migrating its optimizer state")
+        if continuing and saved.get("field_optimizer")=="adam" and "optimizer_state" in saved:
+            raise ValueError("Folding a running Adam field requires migrating its optimizer state")
         model.learn_direct_summaries()
     if registered and (not hasattr(model,"outcome") or not hasattr(model.outcome,"unconditional_support")):
         raise ValueError("Registered joint refinement requires the all-bank absolute support selector")
