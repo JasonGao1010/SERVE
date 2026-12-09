@@ -70,6 +70,30 @@ class ConditionalLaw(torch.nn.Module):
         return nll,excess
 
 
+class TailQuantiles(ConditionalLaw):
+    """Two positive-ordered conditional quantiles identify the location and width of the upper tail."""
+
+    def __init__(self,x,y):
+        super().__init__(x,y)
+        self.head[-1]=torch.nn.Linear(16,2)
+        torch.nn.init.zeros_(self.head[-1].weight)
+        with torch.no_grad():
+            lo,hi=y.quantile(torch.tensor([.90,.99]))
+            gap=(hi-lo)/self.width
+            # Stable inverse softplus, starting at the empirical unconditional tail.
+            self.head[-1].bias.copy_(torch.stack(((lo-self.location)/self.width,gap+torch.log(-torch.expm1(-gap)))))
+        self.register_buffer("levels",torch.tensor([.90,.99]))
+
+    def forward(self,x,y):
+        loc,gap=self.head((x-self.center)/self.scale).unbind(1)
+        lo=self.location+self.width*loc
+        span=self.width*(F.softplus(gap)+1.e-4)
+        residual=y[:,None]-torch.stack((lo,lo+span),1)
+        pinball=torch.maximum(self.levels*residual,(self.levels-1)*residual)
+        loss=(pinball/(self.width*self.levels*(1-self.levels))).mean(1)
+        return loss,(y-lo)/span
+
+
 def tensors(data,mode,shuffle=False):
     x=data["x"].copy()
     if mode=="inherited":
@@ -86,10 +110,10 @@ def tensors(data,mode,shuffle=False):
     return tuple(torch.as_tensor(a,dtype=torch.float32) for a in (x,data["y"]/scale,np.log(scale)))
 
 
-def learned(data,mode,seed):
+def learned(data,mode,seed,quantiles):
     x,y,_=tensors(data,mode,mode=="shuffle")
     torch.manual_seed(seed)
-    law=ConditionalLaw(x,y)
+    law=(TailQuantiles if quantiles else ConditionalLaw)(x,y)
     opt=torch.optim.Adam(law.parameters(),lr=.002)
     rng=np.random.default_rng(seed)
     for _ in range(2048):
@@ -109,21 +133,34 @@ def score(law,data,mode):
     return (nll+jac).numpy(),excess.numpy()
 
 
-def report(data,loss,excess,cutoff,bounds):
+@torch.no_grad()
+def tail_threshold(law,data,mode,cutoff):
+    x,y,log_scale=tensors(data,mode)
+    # The score is affine in the observed value when the acquisition context is fixed.
+    _,zero=law(x,torch.zeros_like(y))
+    _,one=law(x,torch.ones_like(y))
+    span=(one-zero).reciprocal()
+    assert torch.isfinite(span).all() and (span>0).all()
+    raw_threshold=((cutoff-zero)*span*log_scale.exp()).numpy()
+    residual=data["y"]-raw_threshold
+    return np.maximum(.99*residual,-.01*residual)
+
+
+def report(data,loss,excess,cutoff,bounds,metric):
     alarm=excess>cutoff
     groups=np.digitize(data["x"][:,-1],bounds)
     frames=[]
     for f in np.unique(data["frame"]):
         take=data["frame"]==f
         rates=[float(alarm[take&(groups==i)].mean()) for i in range(4)]
-        frames.append(dict(frame=int(f),nll=float(loss[take].mean()),rates=rates))
-    return dict(frames=frames,nll=float(np.mean([x["nll"] for x in frames])),
+        frames.append({"frame":int(f),metric:float(loss[take].mean()),"rates":rates})
+    return dict(frames=frames,**{metric:float(np.mean([x[metric] for x in frames]))},
                 error=float(np.abs(np.asarray([x["rates"] for x in frames])-.01).mean()),
                 alarms={k:[int(take.sum()),int(alarm[take].sum())] for k,take in
                         (("all",np.ones(len(alarm),bool)),("wrong",data["wrong"]),("unmapped",data["unmapped"]))})
 
 
-def run(output):
+def run(output,quantiles=False):
     if output.exists():
         raise FileExistsError(output)
     model,host=train.load_model(train.DEFAULT_CHECKPOINT),p.FrozenHost()
@@ -139,17 +176,23 @@ def run(output):
     bounds=np.quantile(training["x"][:,-1],[.25,.5,.75])
     result=dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),fit=len(training["y"]),
                 calibration=len(calibration["y"]),spacing_bounds=bounds.tolist(),seeds={},advance=True)
+    metric="pinball99" if quantiles else "nll"
     for seed in (206,207):
         modes={}
         for mode in ("inherited","range","acquisition","shuffle"):
-            law=learned(training,mode,seed)
+            law=learned(training,mode,seed,quantiles)
             _,cal=score(law,calibration,mode)
             cut=float(np.quantile(cal,.99,method="higher"))
-            modes[mode]={k:report(v,*score(law,v,mode),cut,bounds) for k,v in held.items()}
+            modes[mode]={}
+            for key,values in held.items():
+                loss,excess=score(law,values,mode)
+                if quantiles:
+                    loss=tail_threshold(law,values,mode,cut)
+                modes[mode][key]=report(values,loss,excess,cut,bounds,metric)
             modes[mode]["cutoff"]=cut
         for panel in held:
             actual=modes["acquisition"][panel]
-            result["advance"] &= actual["nll"]<min(modes[k][panel]["nll"] for k in ("inherited","range","shuffle"))
+            result["advance"] &= actual[metric]<min(modes[k][panel][metric] for k in ("inherited","range","shuffle"))
             result["advance"] &= actual["error"]<min(modes[k][panel]["error"] for k in ("inherited","range"))
         result["seeds"][seed]=modes
     p.write_json(output,result)
@@ -158,4 +201,6 @@ def run(output):
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output",type=Path)
-    run(parser.parse_args().output)
+    parser.add_argument("--quantiles",action="store_true")
+    args=parser.parse_args()
+    run(args.output,args.quantiles)
