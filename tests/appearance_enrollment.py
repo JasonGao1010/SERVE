@@ -48,9 +48,7 @@ def run(output,compact=False):
               for k in ("native","pca","registered","shuffled")}
     if compact:
         # Preserve native cosine geometry under a rank-48 bottleneck with equal return weight.
-        normalized=unit(all_native)
-        _,vectors=np.linalg.eigh(normalized.T@normalized/len(normalized))
-        maps["angular_pca"]=(np.zeros(native.shape[1]),vectors[:,-48:])
+        maps["angular_pca"]=(np.zeros(native.shape[1]),train.angular_basis(all_native))
         maps["centered_native"]=(maps["pca"][0],np.eye(native.shape[1]))
         maps["unwhitened"]=(maps["pca"][0],unit(maps["pca"][1].T).T)
     banks={k:torch.from_numpy(unit((native-mean)@basis)) for k,(mean,basis) in maps.items()}

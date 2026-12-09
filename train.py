@@ -128,14 +128,18 @@ def native_measurements(obs, rows):
 
 def native_components(model, x, patch, extensions=None):
     width = model.native_width
-    detail = model.detail(x[:, width : width + 7])
-    a = model.embedding(torch.cat((x[:, :width], detail), 1))
+    if model.detail is None:
+        a = F.normalize(model.embedding(x[:,:width]),dim=1)
+    else:
+        detail = model.detail(x[:, width : width + 7])
+        a = model.embedding(torch.cat((x[:, :width], detail), 1))
     logits = x[:, width + 7 : width + 7 + model.classes]
     physical = x[:, width + 7 + model.classes : width + 15 + model.classes]
     b, v = model.other_view(a, logits, physical, None if extensions is None else extensions["variance"])
     g, s = model.geometry_transfer(torch.cat((x[:, :width], physical), 1), patch,
                                    None if extensions is None else extensions["geometry"])
-    a, b = a + model.appearance_adapter(a), b + model.appearance_adapter(b)
+    if model.appearance_adapter is not None:
+        a, b = a + model.appearance_adapter(a), b + model.appearance_adapter(b)
     if extensions is not None:
         a = a + extensions["appearance"]
         b = b + extensions["alternate"]
@@ -1607,10 +1611,31 @@ class FunctionPreservingATG(NativeR3):
         return q_delta, k_delta, shared
 
 
+def install_native_projection(model,weight):
+    """One trainable native-to-A coordinate map replaces the random detail embedding and adapter."""
+    projection = nn.Linear(model.native_width,48,bias=False,device=model.view_affine.device)
+    with torch.no_grad():
+        projection.weight.copy_(weight)
+    model.embedding = projection
+    model.detail = None
+    model.appearance_adapter = None
+
+
+def angular_basis(features):
+    # Equal return weights in the cosine metric: preserve as much uncentered unit-vector
+    # energy as a 48-dimensional orthogonal projection can retain on the enrollment scans.
+    x = np.asarray(features,dtype=np.float64)
+    x = x/np.maximum(np.linalg.norm(x,axis=1,keepdims=True),1.e-12)
+    _,basis = np.linalg.eigh(x.T@x/len(x))
+    return basis[:,-48:]
+
+
 def restore_unified(model, state):
     """Migrate previous projections exactly; partially missing recent checkpoints remain invalid."""
     prefix = "shortlist.verifier."
     state = dict(state)
+    if "embedding.weight" in state:
+        install_native_projection(model,state["embedding.weight"])
     if "ray_support.knots" in state:
         density = RayDensity(state["ray_support.density.center"],state["ray_support.density.scale"])
         model.ray_support = RaySupport(density,state["ray_support.knots"],state["ray_support.values"])
@@ -2405,12 +2430,13 @@ def enrollment_profiles(x,physical,allowed,chosen,pooled):
 
 
 @torch.no_grad()
-def initialize_normal_field(seed, *, appearance_report=None, pooled_medoids=False):
+def initialize_normal_field(seed, *, appearance_report=None, pooled_medoids=False, compact_native=False):
     """Enroll real, aligned marginal and joint references and estimate scales on disjoint frames."""
     p.seed_all(seed)
     host = p.FrozenHost()
     enrollment, scale_frames, optimizer_frames = normal_fit_groups(p.normal_populations()[0])
     observations = []
+    host_enrollment = []
     model = None
     for role, frames in enumerate((enrollment,scale_frames)):
         for index in np.linspace(0,len(frames)-1,8,dtype=int):
@@ -2448,12 +2474,21 @@ def initialize_normal_field(seed, *, appearance_report=None, pooled_medoids=Fals
             label = raw["allowed"][rows]
             if role == 0:
                 observations.append((a,g,joint,measured,torch.as_tensor(label,device=a.device)))
+                if compact_native:
+                    host_enrollment.append(obs.features[rows])
             else:
                 enc = dict(appearance=a,alternate_appearance=b,geometry=g,view_variance=var,semantic=-obs.logits[rows])
                 radius,geom,distance,_ = model.retrieve(enc)
                 diagnostics.append(torch.stack((p.semantic_ambiguity(-obs.logits[rows]),radius,geom,distance),1))
         if role == 0:
             a,g,j,physical,labels = [torch.cat(column) for column in zip(*observations)]
+            if compact_native:
+                features = torch.cat(host_enrollment)
+                basis = angular_basis(features.cpu().numpy())
+                install_native_projection(model,torch.from_numpy(basis.T))
+                a = F.normalize(model.embedding(features),dim=1)
+                j = model.joint_features(a,g)
+                host_enrollment.clear()
             v = model.shortlist.verifier
             original = slice(None,None,64) if pooled_medoids else slice(None)
             profile_scale = physical[original].std(0).clamp_min(.001)
@@ -2761,7 +2796,7 @@ def reference_boundary(parent, evidence, rows):
 FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "normal-field", "registered-joint", "patch-joint")
 
 
-def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, field_optimizer=None, pooled_medoids=False):
+def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, field_optimizer=None, pooled_medoids=False, compact_native=False):
     """Fit the deployed graph on measured normal surfaces with optional migration supervision."""
     if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Use a fresh output, nonnegative steps and positive finite seconds")
@@ -2809,8 +2844,12 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
         raise ValueError("Pooled medoid enrollment requires fresh normal-only initialization")
     if pooled_medoids or saved.get("enrollment") == "pooled-medoids":
         details["enrollment"] = "pooled-medoids"
+    if compact_native and (not independent or checkpoint is not None or appearance_kernel or not pooled_medoids):
+        raise ValueError("Compact native initialization uses fresh pooled medoids without a category-kernel fit")
+    if compact_native or saved.get("appearance_initialization")=="compact-native":
+        details["appearance_initialization"] = "compact-native"
     model = load_model(checkpoint) if checkpoint is not None else initialize_normal_field(
-        seed, appearance_report=appearance_report, pooled_medoids=pooled_medoids)
+        seed, appearance_report=appearance_report, pooled_medoids=pooled_medoids, compact_native=compact_native)
     if registered and (not hasattr(model,"outcome") or not hasattr(model.outcome,"unconditional_support")):
         raise ValueError("Registered joint refinement requires the all-bank absolute support selector")
     if model.shortlist.verifier.response_mode != INTRINSIC:
@@ -4170,6 +4209,7 @@ if __name__ == "__main__":
                        help="Use the whole normal bank for absolute support with registered explanation selection")
     train.add_argument("--field-optimizer", choices=("sgd", "adam"),
                        help="Optimizer for independent joint fitting; resume the stored optimizer by default")
+    train.add_argument("--compact-native",action="store_true",help="Initialize the 48-coordinate A map by native cosine energy on the pooled enrollment")
     train.add_argument("--pooled-medoids",action="store_true",help="Enroll shared representative normal identities and pooled member profiles")
     train.add_argument("--appearance-kernel", action="store_true",
                        help="Learn the appearance coordinate from normal cross-frame pairs before enrollment")
@@ -4234,6 +4274,8 @@ if __name__ == "__main__":
             elif saved.get("steps", 0) > 0 and saved.get("objective") not in ("normal-compatibility", "anchored-compatibility"):
                 objective = "inherited"
             del saved
+        if args.compact_native:
+            args.pooled_medoids = True
         if args.pooled_medoids:
             if args.checkpoint is not None or objective not in (None,"normal-field"):
                 parser.error("--pooled-medoids requires fresh normal-field enrollment")
@@ -4251,7 +4293,7 @@ if __name__ == "__main__":
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
-                      field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids)
+                      field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids,compact_native=args.compact_native)
         elif objective == "ray-support":
             fit_ray_field(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seed,args.seconds)
         elif objective == "registered":
