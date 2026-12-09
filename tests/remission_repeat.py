@@ -48,7 +48,36 @@ def rank_vector(x):
     return ranks/np.linalg.norm(ranks)
 
 
-def run(output):
+def local_control(raw,rows,source,peer,predict):
+    # Match class and select real points in the same peer scan; exclude the registered point.
+    xyz=raw["xyzi"][:,:3].astype(float)
+    tree=cKDTree(xyz)
+    candidates=tree.query_ball_point(xyz[rows],1.5)
+    allowed=raw["allowed"]
+    distances=[]
+    for row,neighbors in zip(rows,candidates):
+        ix=np.asarray(neighbors)
+        ix=ix[raw["normal"][ix] & (allowed[ix]==allowed[row]).all(1)]
+        d=np.linalg.norm(xyz[ix]-xyz[row],axis=1)
+        selected=[]
+        for lo,hi in ((.15,.5),(.5,1.5)):
+            eligible=np.flatnonzero((d>=lo)&(d<hi))
+            selected.append(ix[eligible[d[eligible].argmin()]] if len(eligible) else -1)
+        distances.append(selected)
+    ix=np.array(distances)
+    valid=(ix>=0).all(1)
+    if valid.sum()<3:
+        raise ValueError("Too few matched local controls")
+    selected,inverse=np.unique(ix[valid],return_inverse=True)
+    x,y,_=observations(raw,selected)
+    alternate=(y-predict(x))[inverse.reshape(-1,2)]
+    a=rank_vector(source[valid,-1])
+    target=np.column_stack((peer[valid,-1],alternate))
+    return dict(used=int(valid.sum()),rank=[float(a@rank_vector(v)) for v in target.T],
+                mae=np.abs(source[valid,-1,None]-target).mean(0).tolist())
+
+
+def run(output,local=False):
     if output.exists():
         raise FileExistsError(output)
     base=p.ROOT/"assets/runs"
@@ -100,6 +129,8 @@ def run(output):
                 null.append(float(a[:,2]@b[order,2]))
             summaries.append(dict(frame=int(frame),pairs=len(keep),used=int(keep.sum()),
                 mse=np.square(source[:,1:]).mean(0).tolist(),rank=true.tolist(),permuted=null))
+            if local:
+                summaries[-1]["nearby"]=local_control(raw,rows,source,peer,predictors[-1])
         mse=np.mean([s["mse"] for s in summaries],axis=0)
         rank=np.mean([s["rank"] for s in summaries],axis=0)
         null=np.mean([s["permuted"] for s in summaries],axis=0)
@@ -112,4 +143,6 @@ def run(output):
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output",type=Path)
-    run(parser.parse_args().output)
+    parser.add_argument("--local",action="store_true")
+    args=parser.parse_args()
+    run(args.output,args.local)
