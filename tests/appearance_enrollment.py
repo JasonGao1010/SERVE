@@ -14,7 +14,7 @@ def unit(x):
 
 
 @torch.inference_mode()
-def run(output):
+def run(output,compact=False):
     if output.exists():
         raise FileExistsError(output)
     root=p.ROOT/"assets/runs"
@@ -41,10 +41,18 @@ def run(output):
     x[old]=original.joint_memory.bank.cpu().numpy()
     chosen,_=train.enrollment_medoids(x,old)
     np.testing.assert_allclose(x[chosen],medoid.joint_memory.bank.cpu().numpy(),atol=2.e-5,rtol=0)
-    native=np.concatenate(native)[chosen]
+    all_native=np.concatenate(native)
+    native=all_native[chosen]
     with np.load(root/"repeat-appearance/projections.npz") as d:
         maps={k:(d["mean"] if k!="native" else np.zeros_like(d["mean"]),d[k+"_basis"])
               for k in ("native","pca","registered","shuffled")}
+    if compact:
+        # Preserve native cosine geometry under a rank-48 bottleneck with equal return weight.
+        normalized=unit(all_native)
+        _,vectors=np.linalg.eigh(normalized.T@normalized/len(normalized))
+        maps["angular_pca"]=(np.zeros(native.shape[1]),vectors[:,-48:])
+        maps["centered_native"]=(maps["pca"][0],np.eye(native.shape[1]))
+        maps["unwhitened"]=(maps["pca"][0],unit(maps["pca"][1].T).T)
     banks={k:torch.from_numpy(unit((native-mean)@basis)) for k,(mean,basis) in maps.items()}
     v=medoid.shortlist.verifier
     means=v.compatibility.profiles.cpu().numpy().astype(float)
@@ -78,6 +86,11 @@ def run(output):
                 frame[k]=dict(physical=float((np.log(4)-logsumexp(-error,axis=1)).mean()),
                               semantic=float(cat.mean()),categories={int(label):[int((y[mapped]==label).sum()),
                               float(cat[y[mapped]==label].sum())] for label in np.unique(y[mapped])},used=len(np.unique(ids)))
+            if compact:
+                absolute=np.abs(unit(q)@banks["native"].numpy().T
+                                -unit(q@maps["angular_pca"][1])@banks["angular_pca"].numpy().T)
+                overlap=(choices["angular_pca"][:,:,None]==choices["native"][:,None,:]).any(2).sum(1)
+                frame["angular_pca"].update(cosine_mae=float(absolute.mean()),native_overlap=float(overlap.mean()))
             group[int(f)]=frame
         result[folder]=group
     p.write_json(output,result)
@@ -86,4 +99,6 @@ def run(output):
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output",type=Path)
-    run(parser.parse_args().output)
+    parser.add_argument("--compact",action="store_true")
+    args=parser.parse_args()
+    run(args.output,args.compact)
