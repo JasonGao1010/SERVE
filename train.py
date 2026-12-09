@@ -2796,7 +2796,19 @@ def reference_boundary(parent, evidence, rows):
 FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "normal-field", "registered-joint", "patch-joint")
 
 
-def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, field_optimizer=None, pooled_medoids=False, compact_native=False):
+def peer_mark_cost(profile,classes,measured,ids,allowed=None):
+    """Uniform observed-template mixture cost, omitting the common physical normalizer."""
+    delta=(measured[:,None]-profile.profiles[ids])/profile.scale
+    log_mass=-.5*delta.square().mean(2)
+    if allowed is not None:
+        probability=(classes[ids]*allowed[:,None]).sum(2)
+        # An unmapped true inlier supplies no categorical observation.
+        probability=torch.where(allowed.any(1,keepdim=True),probability,torch.ones_like(probability))
+        log_mass=log_mass+probability.log()
+    return math.log(ids.shape[1])-torch.logsumexp(log_mass,dim=1)
+
+
+def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, field_optimizer=None, pooled_medoids=False, compact_native=False,peer_mark=None):
     """Fit the deployed graph on measured normal surfaces with optional migration supervision."""
     if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Use a fresh output, nonnegative steps and positive finite seconds")
@@ -2806,6 +2818,12 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
     explain = registered or objective in ("explain", "metric")
     metric = objective == "metric"
     saved = torch.load(checkpoint,map_location="cpu",weights_only=True) if checkpoint else {}
+    previous_mark=saved.get("peer_mark")
+    if previous_mark is not None and peer_mark not in (None,previous_mark):
+        raise ValueError("Cannot switch the enrolled peer-mark objective during a continuation")
+    peer_mark=peer_mark or previous_mark
+    if peer_mark and not independent:
+        raise ValueError("Peer-mark supervision requires a teacher-free normal field")
     if independent and saved and not saved.get("normal_initialization"):
         raise ValueError("Teacher-free continuation requires a normal-only initialization")
     continuing = saved.get("objective") == objective
@@ -2834,6 +2852,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
                    starting_checkpoint=p.digest(checkpoint) if checkpoint else None,
                    field_teacher=str(teacher_path) if teacher_path else None,
                    field_teacher_digest=p.digest(teacher) if teacher else None)
+    if peer_mark:
+        details["peer_mark"]=peer_mark
     parent = load_model(teacher) if teacher is not None else None
     if appearance_kernel and (not independent or checkpoint is not None):
         raise ValueError("Appearance pretraining precedes fresh normal-only enrollment")
@@ -2940,6 +2960,14 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
                 physical_peer = torch.as_tensor(measured_support(observed_peer.xyz)[peer_rows],device=obs.features.device)
                 allowed = raw_peer["allowed"][peer_rows]
                 peer_label = torch.as_tensor(np.where(allowed.any(1),allowed.argmax(1),-1),device=obs.features.device)
+            elif len(right) and peer_mark:
+                peer_raw,peer_obs=records[1]
+                slots=crops[1][0].ids[right]
+                peer_rows=np.searchsorted(peer_obs.ids,slots)
+                if not np.array_equal(peer_raw["slots"][peer_rows],slots) or not peer_raw["normal"][peer_rows].all():
+                    raise ValueError("Independent peer mark requires an aligned real inlier")
+                physical_peer=torch.as_tensor(measured_support(peer_obs.xyz)[peer_rows],device=obs.features.device)
+                allowed_peer=torch.as_tensor(peer_raw["allowed"][peer_rows],device=obs.features.device)
             elif len(right) and pooled:
                 physical_peer = torch.as_tensor(measured_support(crops[1][0].xyz)[right],device=obs.features.device)
             if not explain:
@@ -2967,8 +2995,13 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
             prediction = v.relation.logits(e["compatibility"]["surprise"][left])
             loss = loss + F.binary_cross_entropy_with_logits(prediction,agreement)
             if target is None:
-                # Predict independent geometric nonconformity relative to the best available reference.
-                loss = loss + F.smooth_l1_loss(score[left],-agreement.amax(1).clamp_min(1.e-6).log())
+                # Supervise the deployed scalar from an independently observed normal peer.
+                if peer_mark:
+                    goal=peer_mark_cost(profile,v.relation.classes,physical_peer,ids,
+                                        allowed_peer if peer_mark=="joint" else None).detach()
+                else:
+                    goal=-agreement.amax(1).clamp_min(1.e-6).log()
+                loss = loss + F.smooth_l1_loss(score[left],goal)
         if peer is not None:
             loss = loss + F.smooth_l1_loss(score[left],peer)
         if not explain:
@@ -4209,6 +4242,8 @@ if __name__ == "__main__":
                        help="Use the whole normal bank for absolute support with registered explanation selection")
     train.add_argument("--field-optimizer", choices=("sgd", "adam"),
                        help="Optimizer for independent joint fitting; resume the stored optimizer by default")
+    train.add_argument("--peer-mark",choices=("physical","joint"),
+                       help="Supervise the independent field score with a full-scan peer mixture cost")
     train.add_argument("--compact-native",action="store_true",help="Initialize the 48-coordinate A map by native cosine energy on the pooled enrollment")
     train.add_argument("--pooled-medoids",action="store_true",help="Enroll shared representative normal identities and pooled member profiles")
     train.add_argument("--appearance-kernel", action="store_true",
@@ -4286,6 +4321,8 @@ if __name__ == "__main__":
             objective = "normal-field"
         if args.unconditional_joint_support and objective!="registered":
             parser.error("--unconditional-joint-support requires a registered selector")
+        if args.peer_mark is not None and objective!="normal-field":
+            parser.error("--peer-mark requires normal-field training")
         if args.field_optimizer is not None and objective not in ("normal-field","registered-joint","patch-joint"):
             parser.error("--field-optimizer requires independent or registered joint fitting")
         if args.steps is None:
@@ -4293,7 +4330,7 @@ if __name__ == "__main__":
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
-                      field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids,compact_native=args.compact_native)
+                      field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids,compact_native=args.compact_native,peer_mark=args.peer_mark)
         elif objective == "ray-support":
             fit_ray_field(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seed,args.seconds)
         elif objective == "registered":
