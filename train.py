@@ -1380,7 +1380,7 @@ class NativeR3(nn.Module):
         region = region_features(structure, score)
         score = self.region_readout(point, region, delta)
         if evidence is not None:
-            evidence.update(point_before_region=point, region=region)
+            evidence.update(point_before_region=point, region=region, region_groups=structure[1])
         if decomposition is not None:
             decomposition.update(region_structure=structure, region_delta=delta, local_terms=torch.cat(term_blocks),
                                  edge_weights=torch.cat(weight_blocks))
@@ -2935,7 +2935,7 @@ def reference_boundary(parent, evidence, rows):
     return ids, gap, ((selected[:, 4:] - selected[:, :4]) / gap).sigmoid()
 
 
-FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "gap-metric", "norm-metric", "semantic-reliability", "normal-field", "registered-joint", "patch-joint")
+FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "gap-metric", "norm-metric", "semantic-reliability", "region-reliability", "normal-field", "registered-joint", "patch-joint")
 
 
 def peer_mark_cost(profile,classes,measured,ids,allowed=None):
@@ -2957,7 +2957,7 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
     independent = objective == "normal-field"
     pooled = objective != "joint"
     registered = objective in ("registered-joint", "patch-joint")
-    reliability = objective == "semantic-reliability"
+    reliability = objective in ("semantic-reliability","region-reliability")
     metric = objective in ("metric", "gap-metric", "norm-metric") or reliability
     explain = registered or objective == "explain" or metric
     if observe_metric_terms is not None and not metric:
@@ -3142,6 +3142,17 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
                 scaled = obs.logits[indices][use] * torch.exp(-0.5*torch.asinh(score[indices][use]))[:,None]
                 logp = scaled.log_softmax(1)
                 return -logp.masked_fill(~mask[use],-torch.inf).logsumexp(1).mean()
+            if objective=="region-reliability":
+                # Preserve the teacher's relative evidence at one actual normal
+                # peak per connected component. Large surfaces receive one vote.
+                interior = np.flatnonzero(inside)
+                groups = e["region_groups"][interior]
+                old = target[interior].detach().cpu().numpy()
+                order = np.lexsort((interior,-old,groups))
+                peaks = interior[order[np.r_[True,np.diff(groups[order])!=0]]]
+                old_log = target[peaks].double().log_softmax(0)
+                new_log = score[peaks].double().log_softmax(0)
+                loss = loss + (old_log.exp()*(old_log-new_log)).sum()
             semantic_losses = []
             if allowed.any():
                 semantic_losses.append(semantic_loss(rows,allowed))
@@ -4449,7 +4460,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("semantic-law", "semantic-point", "ray-support", "registered", "registered-joint", "patch-joint", "metric", "gap-metric", "norm-metric", "semantic-reliability", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("semantic-law", "semantic-point", "ray-support", "registered", "registered-joint", "patch-joint", "metric", "gap-metric", "norm-metric", "semantic-reliability", "region-reliability", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--unconditional-joint-support",action="store_true",
                        help="Use the whole normal bank for absolute support with registered explanation selection")
@@ -4544,7 +4555,7 @@ if __name__ == "__main__":
         if args.steps is None:
             args.steps = 3072 if objective=="ray-support" else 512 if objective in ("registered","semantic-law","semantic-point") else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
         if objective in FIELD_OBJECTIVES:
-            parent = args.checkpoint or (None if objective=="normal-field" else DEFAULT_CHECKPOINT if objective=="semantic-reliability" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
+            parent = args.checkpoint or (None if objective=="normal-field" else DEFAULT_CHECKPOINT if objective in ("semantic-reliability","region-reliability") else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
                       field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids,compact_native=args.compact_native,peer_mark=args.peer_mark,direct_summaries=args.direct_summaries)
         elif objective in ("semantic-law","semantic-point"):
