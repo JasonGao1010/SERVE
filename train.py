@@ -2935,7 +2935,7 @@ def reference_boundary(parent, evidence, rows):
     return ids, gap, ((selected[:, 4:] - selected[:, :4]) / gap).sigmoid()
 
 
-FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "gap-metric", "norm-metric", "semantic-reliability", "region-reliability", "normal-field", "registered-joint", "patch-joint")
+FIELD_OBJECTIVES = ("joint", "pooled", "explain", "metric", "gap-metric", "norm-metric", "bounded-metric", "semantic-reliability", "region-reliability", "normal-field", "registered-joint", "patch-joint")
 
 
 def peer_mark_cost(profile,classes,measured,ids,allowed=None):
@@ -2958,7 +2958,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
     pooled = objective != "joint"
     registered = objective in ("registered-joint", "patch-joint")
     reliability = objective in ("semantic-reliability","region-reliability")
-    metric = objective in ("metric", "gap-metric", "norm-metric") or reliability
+    bounded = objective == "bounded-metric" or reliability
+    metric = objective in ("metric", "gap-metric", "norm-metric") or bounded
     explain = registered or objective == "explain" or metric
     if observe_metric_terms is not None and not metric:
         raise ValueError("Loss attribution is defined for the complete metric fit")
@@ -3031,8 +3032,8 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
         if any(parameter.count_nonzero() for parameter in model.expansion["joint_residual"].parameters()):
             raise ValueError("Distance-coordinate migration requires a zero raw residual")
         model.register_buffer("bank_coordinates", torch.tensor(True))
-    field_optimizer = field_optimizer or saved.get("field_optimizer", "adam" if registered or reliability else "sgd")
-    if field_optimizer not in ("sgd", "adam") or (field_optimizer == "adam" and not (independent or registered or reliability)):
+    field_optimizer = field_optimizer or saved.get("field_optimizer", "adam" if registered or bounded else "sgd")
+    if field_optimizer not in ("sgd", "adam") or (field_optimizer == "adam" and not (independent or registered or bounded)):
         raise ValueError("Adaptive field fitting requires independent or registered joint training")
     if field_optimizer == "adam":
         details["field_optimizer"] = "adam"
@@ -3190,14 +3191,15 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
                     boundary = ordinary * factor
             else:
                 boundary = F.binary_cross_entropy_with_logits(logits,probability).to(loss.device)
-            if reliability:
+            if bounded:
                 # Bound this teacher term before combining it with independent
                 # supervision. A small teacher gap cannot consume the whole clip.
                 active = [v for v in model.parameters() if v.requires_grad]
                 gradients = torch.autograd.grad(boundary,active,allow_unused=True,retain_graph=True)
                 norm = torch.stack([g.detach().double().norm().to(loss.device) for g in gradients if g is not None]).norm()
                 boundary = boundary / norm.clamp_min(1.)
-                semantic_history[-1].append(float(norm))
+                if reliability:
+                    semantic_history[-1].append(float(norm))
             loss = loss + boundary
             if terms is not None:
                 terms["retrieval_boundary"] = boundary
@@ -4460,7 +4462,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("semantic-law", "semantic-point", "ray-support", "registered", "registered-joint", "patch-joint", "metric", "gap-metric", "norm-metric", "semantic-reliability", "region-reliability", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("semantic-law", "semantic-point", "ray-support", "registered", "registered-joint", "patch-joint", "metric", "gap-metric", "norm-metric", "bounded-metric", "semantic-reliability", "region-reliability", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--unconditional-joint-support",action="store_true",
                        help="Use the whole normal bank for absolute support with registered explanation selection")
@@ -4555,7 +4557,7 @@ if __name__ == "__main__":
         if args.steps is None:
             args.steps = 3072 if objective=="ray-support" else 512 if objective in ("registered","semantic-law","semantic-point") else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
         if objective in FIELD_OBJECTIVES:
-            parent = args.checkpoint or (None if objective=="normal-field" else DEFAULT_CHECKPOINT if objective in ("semantic-reliability","region-reliability") else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
+            parent = args.checkpoint or (None if objective=="normal-field" else DEFAULT_CHECKPOINT if objective in ("bounded-metric","semantic-reliability","region-reliability") else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
                       field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids,compact_native=args.compact_native,peer_mark=args.peer_mark,direct_summaries=args.direct_summaries)
         elif objective in ("semantic-law","semantic-point"):
