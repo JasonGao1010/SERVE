@@ -73,7 +73,15 @@ def probe(initial,physical,joint,output):
             allowed=torch.as_tensor(peer["allowed"][pi],device=obs.features.device)
             y=d["peer_label"][take]
             measured=torch.as_tensor(d["peer_measured"][take],device=obs.features.device)
-            item=dict(frame=int(f),pairs=len(rows),scores=[])
+            host_class=obs.logits[rows].argmax(1).cpu().numpy()
+            source_allowed=raw["allowed"][rows]
+            source_mapped=source_allowed.any(1)
+            source_correct=source_allowed[np.arange(len(rows)),host_class]
+            groups={"unmapped_peer":y<0,"correct_host":(y>=0)&source_correct,
+                    "wrong_host":(y>=0)&source_mapped&~source_correct,
+                    "unmapped_source":(y>=0)&~source_mapped}
+            assert np.array_equal(sum(v.astype(int) for v in groups.values()),np.ones(len(rows),int))
+            item=dict(frame=int(f),pairs=len(rows),scores=[],groups={})
             for i,model in enumerate(models):
                 ev={}
                 pred=model.predict_measurements(obs,inp,evidence=ev)
@@ -81,10 +89,19 @@ def probe(initial,physical,joint,output):
                 target=costs(model,measured,ev["reference_ids"][rows],allowed)
                 if i==0:
                     fixed=target
+                    physical_cost=costs(model,measured,ev["reference_ids"][rows],None)
+                    increment=(fixed-physical_cost).cpu().numpy()
+                    assert increment.min()>=-2.e-6
+                    for name,mask in groups.items():
+                        if mask.any():
+                            item["groups"][name]=dict(n=int(mask.sum()),category_increment=float(increment[mask].mean()),mae=[])
                     continue
                 error=(pred["score"][rows]-fixed).abs().cpu().numpy()
                 assert np.isfinite(error).all()
                 item["scores"].append([float(error.mean()),float(target.mean())])
+                for name,mask in groups.items():
+                    if mask.any():
+                        item["groups"][name]["mae"].append(float(error[mask].mean()))
                 for k in np.unique(y[y>=0]):
                     by_class[i-1].setdefault(int(k),[]).extend(error[y==k].tolist())
             frames.append(item)
