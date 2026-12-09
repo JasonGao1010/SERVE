@@ -1561,7 +1561,10 @@ class FunctionPreservingATG(NativeR3):
         if hasattr(self, "marginal_summaries"):
             keys = self.joint_template_projection(self.joint_memory.bank.float()) + self.joint_identity + self.role[-2]
             weights = (keys*self.joint_pool).sum(1).div(math.sqrt(self.width)).softmax(0)
-            pooled = (keys*weights[:,None]).sum(0)
+            # The native batched CUDA reduction uses a different FP32 sum order
+            # for a singleton batch. A stride-zero view retains exact initialization.
+            weighted_keys = keys * weights[:,None]
+            pooled = weighted_keys.expand(2,-1,-1).sum(1)[0]
             return keys, torch.cat((self.marginal_summaries,pooled[None]))
         banks = (self.appearance_memory.bank, self.geometry_memory.bank, self.joint_memory.bank)
         keys = torch.stack([project(bank.float()) for project, bank in zip(self.bank_projection, banks)])
