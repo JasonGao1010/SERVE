@@ -29,6 +29,7 @@ def run(control,candidate,output,criterion="all"):
         d=train.registered_panel(root/folder,2,records)
         values=[[],[]]
         classes=[defaultdict(list),defaultdict(list)]
+        coupling=[[],[]]
         used=[]
         for f in np.unique(d["frame"]):
             if exposed.intersection((f,f-1,f-2)):
@@ -50,7 +51,19 @@ def run(control,candidate,output,criterion="all"):
                 ids=ev["reference_ids"][ix].cpu().numpy()
                 v=model.shortlist.verifier
                 means=v.compatibility.profiles.cpu().numpy()[ids]
-                prob=v.relation.classes.cpu().numpy()[ids].mean(1)
+                prior=v.relation.classes.cpu().numpy()[ids]
+                prob=prior.mean(1)
+                if criterion=="compact":
+                    # Observe geometry only at the source; score the independent peer class.
+                    # Averaging over all identity permutations yields the uniform-list prediction.
+                    source_error=(((d["measured"][mask,None]-means)/scale)**2).mean(2)/2
+                    weights=np.exp(-source_error-logsumexp(-source_error,axis=1,keepdims=True))
+                    aligned=(weights[:,:,None]*prior).sum(1)
+                    null_loss=-np.log(prob[mapped,y[mapped]])
+                    actual_loss=-np.log(aligned[mapped,y[mapped]])
+                    coupling[i].append(dict(frame=int(f),mapped=int(mapped.sum()),
+                        uniform=float(null_loss.mean()),aligned=float(actual_loss.mean()),
+                        gain=float((null_loss-actual_loss).mean())))
                 err=(((d["peer_measured"][mask,None]-means)/scale)**2).mean(2)/2
                 loss=-np.log(prob[mapped,y[mapped]])
                 values[i].append([float((np.log(4)-logsumexp(-err,axis=1)).mean()),float(loss.mean())])
@@ -60,6 +73,8 @@ def run(control,candidate,output,criterion="all"):
         scores=[list(np.mean(v,axis=0))+[float(np.mean([np.mean(vals) for vals in by_class.values()]))]
                 for v,by_class in zip(values,classes)]
         result["panels"][folder]=dict(frames=used,physical_micro_macro=scores)
+        if criterion=="compact":
+            result["panels"][folder]["source_geometry_peer_class"]=coupling
         change=np.subtract(scores[1],scores[0])
         if criterion=="compact":
             passed=change[1]<0 and change[2]<0 and change[:2].sum()<0
