@@ -135,14 +135,19 @@ def native_components(model, x, patch, extensions=None):
         a = model.embedding(torch.cat((x[:, :width], detail), 1))
     logits = x[:, width + 7 : width + 7 + model.classes]
     physical = x[:, width + 7 + model.classes : width + 15 + model.classes]
-    b, v = model.other_view(a, logits, physical, None if extensions is None else extensions["variance"])
+    b,v=None,None
+    if model.alternate is not None:
+        b,v=model.other_view(a,logits,physical,None if extensions is None else extensions["variance"])
     g, s = model.geometry_transfer(torch.cat((x[:, :width], physical), 1), patch,
                                    None if extensions is None else extensions["geometry"])
     if model.appearance_adapter is not None:
-        a, b = a + model.appearance_adapter(a), b + model.appearance_adapter(b)
+        a = a + model.appearance_adapter(a)
+        if b is not None:
+            b = b + model.appearance_adapter(b)
     if extensions is not None:
         a = a + extensions["appearance"]
-        b = b + extensions["alternate"]
+        if b is not None:
+            b = b + extensions["alternate"]
         s = s + extensions["support"].reshape_as(s)
     return a, b, g, s, v
 
@@ -1116,17 +1121,18 @@ class NativeR3(nn.Module):
             block = slice(start, start + 8192)
             delta = None if extensions is None else {k: v[block] for k, v in extensions.items()}
             values.append(native_components(self, x[block], patch[block], delta))
-        a, b, g, s = (torch.cat([r[j] for r in values]) for j in range(4))
+        a,g,s=(torch.cat([r[j] for r in values]) for j in (0,2,3))
         enc = dict(
             appearance=a,
-            alternate_appearance=b,
             geometry=g,
             estimated_support=s.clamp(0, 1),
             semantic=-obs.logits,
             semantic_full=-obs.logits,
             physical=x[:, -8:],
         )
-        enc["view_variance"] = torch.cat([r[4] for r in values])
+        if self.alternate is not None:
+            enc["alternate_appearance"]=torch.cat([r[1] for r in values])
+            enc["view_variance"]=torch.cat([r[4] for r in values])
         sample = dict(xyzi=points)
         return sample, enc
 
@@ -1172,11 +1178,13 @@ class NativeR3(nn.Module):
         device = enc["semantic"].device
         parts, refs, distances = [], [], []
         start = 0
-        for a, g, alt in zip(
-            *(enc[k].split(8192) for k in ("appearance", "geometry", "alternate_appearance"))
-        ):
-            radius, _ = self.marginal(a, self.appearance_memory, alt)
-            radius = (radius.square() + enc["view_variance"][start : start + len(a)].double().cpu()).sqrt()
+        for a,g in zip(enc["appearance"].split(8192),enc["geometry"].split(8192)):
+            block=slice(start,start+len(a))
+            if self.alternate is None:
+                radius,_=self.marginal(a,self.appearance_memory)
+            else:
+                radius,_=self.marginal(a,self.appearance_memory,enc["alternate_appearance"][block])
+                radius=(radius.square()+enc["view_variance"][block].double().cpu()).sqrt()
             geo, _ = self.marginal(g, self.geometry_memory)
             delta = enc["joint_residual"][start:start + len(a)] if "joint_residual" in enc else None
             metric = hasattr(self, "bank_coordinates")
@@ -1319,7 +1327,7 @@ class NativeR3(nn.Module):
             local = local * gain[:,2]
         if evidence is not None:
             evidence.update({k: enc[k] for k in ("appearance", "alternate_appearance", "geometry",
-                                                  "estimated_support", "view_variance", "physical")})
+                                                  "estimated_support", "view_variance", "physical") if k in enc})
             if "joint_residual" in enc:
                 evidence["joint_residual"] = enc["joint_residual"]
             if record:
@@ -1566,10 +1574,12 @@ class FunctionPreservingATG(NativeR3):
         tokens = torch.cat([self.pre_interaction(block, global_templates) for block in independent.split(1024)])
         # The two absolute metrics keep their own observation paths even after
         # fitting. Shared template knowledge changes the joint query and verifier.
-        extensions = {name: self.expansion[name](a) for name in ("appearance", "alternate", "variance")}
+        extensions={"appearance":self.expansion["appearance"](a)}
+        if self.alternate is not None:
+            extensions["alternate"]=self.expansion["alternate"](a)
+            extensions["variance"]=self.expansion["variance"](a).flatten()
         extensions.update({name: self.expansion[name](g) for name in ("geometry", "support")})
-        for name in ("variance", "support"):
-            extensions[name] = extensions[name].flatten()
+        extensions["support"]=extensions["support"].flatten()
         sample, enc = super().encode_measurements(obs, inputs, extensions=extensions)
         enc["atg"] = tokens
         enc["observed_support"] = measured
@@ -1631,10 +1641,22 @@ def angular_basis(features):
     return basis[:,-48:]
 
 
+def use_single_appearance(model):
+    """Remove the modeled alternate view; absolute A uses the measured source and its original bank."""
+    if model.alternate is None:
+        raise ValueError("The field already uses one appearance observation")
+    model.alternate=None
+    del model.input_mean,model.input_scale
+    del model.expansion["alternate"],model.expansion["variance"]
+    model.register_buffer("single_appearance",torch.tensor(True,device=model.view_affine.device))
+
+
 def restore_unified(model, state):
     """Migrate previous projections exactly; partially missing recent checkpoints remain invalid."""
     prefix = "shortlist.verifier."
     state = dict(state)
+    if "single_appearance" in state:
+        use_single_appearance(model)
     if "embedding.weight" in state:
         install_native_projection(model,state["embedding.weight"])
     if "ray_support.knots" in state:
@@ -4237,7 +4259,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("ray-support", "registered", "registered-joint", "patch-joint", "metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("single-appearance","ray-support", "registered", "registered-joint", "patch-joint", "metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--unconditional-joint-support",action="store_true",
                        help="Use the whole normal bank for absolute support with registered explanation selection")
@@ -4327,11 +4349,20 @@ if __name__ == "__main__":
         if args.field_optimizer is not None and objective not in ("normal-field","registered-joint","patch-joint"):
             parser.error("--field-optimizer requires independent or registered joint fitting")
         if args.steps is None:
-            args.steps = 3072 if objective=="ray-support" else 512 if objective=="registered" else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
+            args.steps = 0 if objective=="single-appearance" else 3072 if objective=="ray-support" else 512 if objective=="registered" else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
                       field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids,compact_native=args.compact_native,peer_mark=args.peer_mark)
+        elif objective=="single-appearance":
+            if args.steps!=0:
+                parser.error("Single-appearance export is an isolated zero-update architectural comparison")
+            source=args.checkpoint or DEFAULT_CHECKPOINT
+            model=load_model(source,device="cpu")
+            use_single_appearance(model)
+            args.destination.mkdir(parents=True)
+            save_unified(model,args.destination/"model.pt",args.seed,0,objective=objective,
+                         starting_checkpoint=p.digest(source))
         elif objective == "ray-support":
             fit_ray_field(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seed,args.seconds)
         elif objective == "registered":
