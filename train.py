@@ -2655,7 +2655,7 @@ def fit_ray_density(data, seed, steps, *, mixture=True, seconds=float("inf"), he
     return head,losses,dict(optimizer=optimizer.state_dict(),draws=rng.bit_generator.state)
 
 
-def fit_semantic_law(destination, checkpoint, steps, seed, seconds):
+def fit_semantic_law(destination, checkpoint, steps, seed, seconds, *, point=False):
     """Replace the host ambiguity coordinate within the existing appearance rank pooling."""
     if destination.exists() or steps<1 or seconds<=0:
         raise ValueError("A new semantic-law fit needs a fresh destination and positive allocation")
@@ -2702,7 +2702,8 @@ def fit_semantic_law(destination, checkpoint, steps, seed, seconds):
         opt.step()
     with torch.no_grad():
         _,b,c = energy_terms(law.mean_head((x-law.location)/law.scale).softmax(1),y)
-        law.dispersion.copy_((-b.mean()/(2*c.mean())).clamp(0,1))
+        if not point:
+            law.dispersion.copy_((-b.mean()/(2*c.mean())).clamp(0,1))
         scores,old = [],[]
         chosen = [scale_frames[i] for i in np.linspace(0,len(scale_frames)-1,8,dtype=int)]
         for f,record in chosen:
@@ -2716,7 +2717,7 @@ def fit_semantic_law(destination, checkpoint, steps, seed, seconds):
     model.semantic_law = law
     saved = torch.load(checkpoint,map_location="cpu",weights_only=True)
     destination.mkdir(parents=True)
-    save_unified(model,destination/"model.pt",seed,saved["steps"]+steps,objective="semantic-law",
+    save_unified(model,destination/"model.pt",seed,saved["steps"]+steps,objective="semantic-point" if point else "semantic-law",
                  starting_checkpoint=p.digest(checkpoint),normal_initialization=saved.get("normal_initialization",False))
     p.write_json(destination/"fit.json",dict(frames=frames,scale_frames=[f for f,_ in chosen],
         samples=len(x),scale_samples=sum(map(len,old)),steps=steps,dispersion=law.dispersion.item(),
@@ -4412,7 +4413,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("semantic-law", "ray-support", "registered", "registered-joint", "patch-joint", "metric", "gap-metric", "norm-metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("semantic-law", "semantic-point", "ray-support", "registered", "registered-joint", "patch-joint", "metric", "gap-metric", "norm-metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--unconditional-joint-support",action="store_true",
                        help="Use the whole normal bank for absolute support with registered explanation selection")
@@ -4479,7 +4480,7 @@ if __name__ == "__main__":
             objective = "relation"
         if objective is None and args.checkpoint is not None:
             saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-            if saved.get("objective") in (*FIELD_OBJECTIVES,"registered","ray-support","semantic-law"):
+            if saved.get("objective") in (*FIELD_OBJECTIVES,"registered","ray-support","semantic-law","semantic-point"):
                 objective = saved["objective"]
             elif saved.get("objective") in ("normal-relation", "relation-initial"):
                 objective = "relation"
@@ -4505,13 +4506,14 @@ if __name__ == "__main__":
         if args.direct_summaries and objective not in FIELD_OBJECTIVES:
             parser.error("--direct-summaries requires a field training objective")
         if args.steps is None:
-            args.steps = 3072 if objective=="ray-support" else 512 if objective in ("registered","semantic-law") else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
+            args.steps = 3072 if objective=="ray-support" else 512 if objective in ("registered","semantic-law","semantic-point") else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
                       field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids,compact_native=args.compact_native,peer_mark=args.peer_mark,direct_summaries=args.direct_summaries)
-        elif objective == "semantic-law":
-            fit_semantic_law(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seed,args.seconds)
+        elif objective in ("semantic-law","semantic-point"):
+            fit_semantic_law(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seed,args.seconds,
+                             point=objective=="semantic-point")
         elif objective == "ray-support":
             fit_ray_field(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seed,args.seconds)
         elif objective == "registered":
