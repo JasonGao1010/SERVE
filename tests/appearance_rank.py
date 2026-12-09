@@ -20,10 +20,10 @@ def fit(bank,delta):
     energy=np.cumsum(s*s)/np.sum(s*s)
     rank=int(np.searchsorted(energy,.99)+1)
     projection=metric@vh[:rank].T@vh[:rank]@inverse
-    return projection,metric,rank,energy
+    return projection,metric,rank,energy,metric@vh[:rank].T,vh[:rank]@inverse
 
 
-def assess(data,bank,projection,metric):
+def assess(data,bank,projection,metric,predicted=None):
     frames=[]
     center=bank.mean(0)
     for f in np.unique(data["frame"]):
@@ -45,6 +45,13 @@ def assess(data,bank,projection,metric):
                     spread_only=(source,var),scalar_oracle=(source,shared-np.square(source-center).sum(1)))
         compressed=source-delta@projection
         models["compressed_oracle"]=compressed,shared-np.square(compressed-center).sum(1)
+        if predicted:
+            for name,(pred_shift,level_change) in predicted.items():
+                predicted_mean=source+pred_shift[rows]
+                level=np.square(source-center).sum(1)+level_change[rows]
+                models[name]=predicted_mean,level-np.square(predicted_mean-center).sum(1)
+                if name=="shared":
+                    models["learned_scalar"]=source,level_change[rows]
         result={}
         for name,(coord,variance) in models.items():
             squared=cdist(coord,bank,"sqeuclidean")+np.maximum(variance,0)[:,None]
@@ -63,7 +70,30 @@ def assess(data,bank,projection,metric):
     return dict(frames=frames,summary=summary,energy=energy,advance=energy>=.98 and better)
 
 
-def run(output):
+def inputs(data,shared):
+    source=data["q"]+data["delta"]
+    parts=[source,data["source_inputs"]]
+    if shared:
+        parts.append(data["shared"])
+    return np.column_stack(parts)
+
+
+def fit_predictors(data,bank,encode):
+    source=data["q"]+data["delta"]
+    center=bank.mean(0)
+    common=data["extra"]+data["delta2"]+np.square(data["q"]-center).sum(1)-np.square(source-center).sum(1)
+    target=np.column_stack((-data["delta"]@encode,common))
+    models={}
+    for shared in (False,True):
+        x=inputs(data,shared)
+        mean,scale=x.mean(0),x.std(0).clip(1.e-8)
+        z=(x-mean)/scale
+        w=np.linalg.solve(z.T@z+.01*len(z)*np.eye(z.shape[1]),z.T@(target-target.mean(0)))
+        models["shared" if shared else "local"]=(mean,scale,w,target.mean(0))
+    return models
+
+
+def run(output,learn=False):
     if output.exists():
         raise FileExistsError(output)
     model,host=train.load_model(train.DEFAULT_CHECKPOINT),p.FrozenHost()
@@ -72,19 +102,32 @@ def run(output):
     excluded={role[i][0] for role in (enrollment,scale) for i in np.linspace(0,len(role)-1,8,dtype=int)}
     bank=model.appearance_memory.bank.detach().cpu().numpy()
     frames=[(i,r) for i,r in optimizer if i<210 and i%10 in (3,6)]
-    data=collect_appearance_coordinates(model,host,frames,displacement=True)
-    proj,metric,rank,energy=fit(bank,data["delta"])
+    data=collect_appearance_coordinates(model,host,frames,displacement=True,shared=learn)
+    proj,metric,rank,energy,encode,decode=fit(bank,data["delta"])
+    models=fit_predictors(data,bank,encode) if learn else {}
     out=dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),n=len(data["delta"]),rank=rank,
              cumulative_energy=energy.tolist(),panels={})
     for name,frames in (("early",range(219,310,10)),("later",range(319,350,10))):
         selected=[(i,dict(probe)[i]) for i in frames if not excluded.intersection((i,i-1,i-2))]
-        held=collect_appearance_coordinates(model,host,selected,displacement=True)
-        out["panels"][name]=assess(held,bank,proj,metric)
+        held=collect_appearance_coordinates(model,host,selected,displacement=True,shared=learn)
+        predicted={}
+        for role,(mean,scale,w,bias) in models.items():
+            target=bias+((inputs(held,role=="shared")-mean)/scale)@w
+            predicted[role]=target[:,:-1]@decode,target[:,-1]
+        out["panels"][name]=assess(held,bank,proj,metric,predicted)
     out["advance"]=rank<bank.shape[1] and all(v["advance"] for v in out["panels"].values())
+    if learn:
+        for panel in out["panels"].values():
+            s=panel["summary"]
+            panel["shared_advance"]=all(s["shared"][k]<min(s[n][k] for n in ("single","learned_scalar","local"))
+                                        for k in ("mae","tail_mae")) and s["shared"]["common"]>s["single"]["common"]
+        out["shared_advance"]=all(v["shared_advance"] for v in out["panels"].values())
     p.write_json(output,out)
 
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output",type=Path)
-    run(parser.parse_args().output)
+    parser.add_argument("--learn",action="store_true")
+    args=parser.parse_args()
+    run(args.output,args.learn)

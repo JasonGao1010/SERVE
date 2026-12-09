@@ -16,7 +16,7 @@ from train import p
 
 
 @torch.inference_mode()
-def collect_appearance_coordinates(model, host, frames, *, displacement=False):
+def collect_appearance_coordinates(model, host, frames, *, displacement=False, shared=False):
     values = []
     memory = model.appearance_memory
     for frame,record in frames:
@@ -38,6 +38,9 @@ def collect_appearance_coordinates(model, host, frames, *, displacement=False):
                            semantic=obs.logits[rows].argmax(1).cpu().numpy()))
         if displacement:
             values[-1]["delta"]=delta.numpy()
+        if shared:
+            values[-1]["source_inputs"]=torch.cat((obs.logits[rows],enc["physical"][rows]),1).cpu().numpy()
+            values[-1]["shared"]=enc["atg"][rows].flatten(1).cpu().numpy()
     return {k:np.concatenate([v[k] for v in values]) for k in values[0]}
 
 
