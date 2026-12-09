@@ -57,9 +57,8 @@ def collect(model,host,folder,split,records,excluded):
     return {k:np.concatenate([b[k] for b in blocks]) for k in blocks[0]}
 
 
-def fitted(data,shuffled):
-    x=data["design"]
-    order=np.arange(len(x))
+def peer_order(data,shuffled):
+    order=np.arange(len(data["frame"]))
     if shuffled:
         rng=np.random.default_rng(206)
         groups=np.column_stack((data["frame"],data["label"],data["bin"]))
@@ -67,6 +66,12 @@ def fitted(data,shuffled):
         for k in np.unique(idx):
             ix=rng.permutation(np.flatnonzero(idx==k))
             order[ix]=np.roll(ix,1)
+    return order
+
+
+def fitted(data,shuffled):
+    x=data["design"]
+    order=peer_order(data,shuffled)
     v=data["v"][order]
     y=np.column_stack((v-data["u"],np.square(v).sum(1)))
     center=x.mean(0)
@@ -112,7 +117,58 @@ def assess(data,bank,models):
                 for n in ("parent","persistence","shuffle")) for k in ("fixed_mse","radius_mae")))
 
 
-def run(output):
+def order_design(data,bank):
+    distance=cdist(data["u"],bank)
+    ordered=np.argsort(distance,axis=1,kind="stable")[:,:8]
+    d=np.take_along_axis(distance,ordered,axis=1)
+    c=bank[ordered[:,:4]]
+    dispersion=np.square(c-c.mean(1,keepdims=True)).sum(2).mean(1)
+    return np.column_stack((d[:,3],d[:,3]-d[:,0],d[:,7]-d[:,3],dispersion,data["design"][:,-10:]))
+
+
+def observed_radius(data,bank,order):
+    cost=squared_cost(data["u"],data["v"][order],0.,bank)
+    return np.sqrt(np.partition(cost,3,axis=1)[:,3])
+
+
+def order_predictors(data,bank):
+    x=order_design(data,bank)
+    predictors={}
+    for name,columns in (("radius",1),("order",x.shape[1]),("shuffle",x.shape[1])):
+        y=observed_radius(data,bank,peer_order(data,name=="shuffle"))-x[:,0]
+        design=x[:,:columns]
+        center=design.mean(0)
+        scale=design.std(0).clip(1.e-8)
+        z=(design-center)/scale
+        w=np.linalg.solve(z.T@z+.01*len(z)*np.eye(columns),z.T@(y-y.mean()))
+        predictors[name]=(center,scale,w,float(y.mean()))
+    return predictors
+
+
+def order_assessment(data,bank,predictors):
+    x=order_design(data,bank)
+    target=observed_radius(data,bank,np.arange(len(x)))
+    parent_cost=squared_cost(data["u"],data["alternate"],data["extra"],bank)
+    parent=np.sqrt(np.partition(parent_cost,3,axis=1)[:,3])
+    predictions=dict(persistence=x[:,0],parent=parent)
+    for name,(center,scale,w,mean) in predictors.items():
+        predictions[name]=np.maximum(0,x[:,0]+mean+((x[:,:len(w)]-center)/scale)@w)
+    out={}
+    for name,pred in predictions.items():
+        frames=[]
+        for f in np.unique(data["frame"]):
+            take=data["frame"]==f
+            high=take&(target>=np.quantile(target[take],.95))
+            error=pred-target
+            frames.append(dict(frame=int(f),mae=float(np.abs(error[take]).mean()),
+                               bias=float(error[take].mean()),high_mae=float(np.abs(error[high]).mean())))
+        out[name]={k:float(np.mean([v[k] for v in frames])) for k in ("mae","bias","high_mae")}
+        out[name]["frames"]=frames
+    return dict(rules=out,advance=out["order"]["mae"]<min(v["mae"] for k,v in out.items() if k!="order")
+                and out["order"]["high_mae"]<min(out[n]["high_mae"] for n in ("parent","persistence")))
+
+
+def run(output,direct=False):
     if output.exists():
         raise FileExistsError(output)
     fit,probe,_=p.normal_populations()
@@ -123,12 +179,18 @@ def run(output):
     model,host=train.load_model(train.DEFAULT_CHECKPOINT),p.FrozenHost()
     data=collect(model,host,root/"normal-tail",1,records,set())
     assert set(data["frame"]).issubset(dict(optimizer))
-    normal,_=fitted(data,False)
-    shuffled,moved=fitted(data,True)
+    bank=model.appearance_memory.bank.detach().cpu().numpy()
+    if direct:
+        predictors=order_predictors(data,bank)
+    else:
+        normal,_=fitted(data,False)
+        shuffled,_=fitted(data,True)
+        predictors=dict(repeat=normal,shuffle=shuffled)
+    moved=int((peer_order(data,True)!=np.arange(len(data["frame"]))).sum())
     out=dict(checkpoint=p.digest(train.DEFAULT_CHECKPOINT),fit=len(data["frame"]),moved=moved,panels={})
     for folder in ("normal-tail","normal-tail-later"):
         held=collect(model,host,root/folder,2,records,excluded)
-        out["panels"][folder]=assess(held,model.appearance_memory.bank.detach().cpu().numpy(),dict(repeat=normal,shuffle=shuffled))
+        out["panels"][folder]=(order_assessment if direct else assess)(held,bank,predictors)
     out["advance"]=all(panel["advance"] for panel in out["panels"].values())
     p.write_json(output,out)
 
@@ -136,4 +198,6 @@ def run(output):
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output",type=Path)
-    run(parser.parse_args().output)
+    parser.add_argument("--direct",action="store_true")
+    args=parser.parse_args()
+    run(args.output,args.direct)
