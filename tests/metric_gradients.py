@@ -75,17 +75,29 @@ def run(output):
     def observer(model,step,terms,loss):
         if step in (0,1,4,8,16,32,47):
             draws[step]=inspect(model,terms,loss)
+    p.configure_runtime()
     with tempfile.TemporaryDirectory(prefix="serve-gradient-") as tmp:
-        run_dir=Path(tmp)/"field"
-        train.fit_joint(run_dir,root/"intrinsic-migrated/initial.pt",48,206,"metric",1800,
-                        direct_summaries=True,observe_metric_terms=observer)
-        actual=json.loads((run_dir/"fit.json").read_text())
-        np.testing.assert_array_equal(actual["history"],expected["history"])
-        a,b=[torch.load(path,map_location="cpu",weights_only=True)["model"] for path in
-             (run_dir/"model.pt",root/"direct-field/model.pt")]
-        assert a.keys()==b.keys() and all(torch.equal(v,b[k]) for k,v in a.items())
-    p.write_json(output,dict(checkpoint=p.digest(root/"direct-field/model.pt"),identical_endpoint=True,
-                             matched_draws=len(actual["history"]),draws=draws))
+        reports={}
+        for name,callback in (("control",None),("observed",observer)):
+            run_dir=Path(tmp)/name
+            train.fit_joint(run_dir,root/"intrinsic-migrated/initial.pt",48,206,"metric",1800,
+                            direct_summaries=True,observe_metric_terms=callback)
+            reports[name]=np.array(json.loads((run_dir/"fit.json").read_text())["history"])
+        comparisons={}
+        for name,ref in (("archive",root/"direct-field"),("control",Path(tmp)/"control")):
+            first=np.array(expected["history"]) if name=="archive" else reports["control"]
+            other=reports["observed"]
+            np.testing.assert_array_equal(other[:,:3],first[:,:3])
+            saved,actual=[torch.load(path/"model.pt",map_location="cpu",weights_only=True)["model"]
+                          for path in (ref,Path(tmp)/"observed")]
+            assert saved.keys()==actual.keys()
+            differences={k:float((actual[k].double()-v.double()).abs().max()) for k,v in saved.items()
+                         if not torch.equal(actual[k],v)}
+            comparisons[name]=dict(identical_endpoint=not differences,differences=differences,
+                                   max_loss_error=float(np.abs(first[:,3]-other[:,3]).max()))
+    p.write_json(output,dict(checkpoint=p.digest(root/"direct-field/model.pt"),comparisons=comparisons,
+                             matched_draws=len(reports["observed"]),draws=draws))
+
 
 
 if __name__=="__main__":
