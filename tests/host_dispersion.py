@@ -10,16 +10,9 @@ from torch import nn
 from physical_host_law import panel
 
 
-def energy_terms(mean, observed):
-    # Distribution mixes a point mass at mean with a vertex drawn from mean.
-    # Both components have exactly the same 19-dimensional expectation.
-    def vertex_distances(p):
-        return (1 + p.square().sum(1, keepdim=True) - 2*p).clamp_min(0).sqrt()
-    a = (mean - observed).norm(dim=1)
-    b = (mean * vertex_distances(observed)).sum(1)
-    c = (mean * vertex_distances(mean)).sum(1)
-    d = 2**0.5 * (1 - mean.square().sum(1))
-    return a, b - a - c, c - 0.5*d
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from train import energy_terms
 
 
 def run(root):

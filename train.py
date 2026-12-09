@@ -364,6 +364,44 @@ def support_quantiles(ray,original):
     return knots,np.add.reduceat(y,start)/count
 
 
+def energy_terms(mean, observed):
+    # Distribution mixes a point mass at mean with a vertex drawn from mean.
+    # Both components have exactly the same 19-dimensional expectation.
+    def vertex_distances(p):
+        return (1 + p.square().sum(1, keepdim=True) - 2*p).clamp_min(0).sqrt()
+    a = (mean - observed).norm(dim=1)
+    b = (mean * vertex_distances(observed)).sum(1)
+    c = (mean * vertex_distances(mean)).sum(1)
+    d = 2**0.5 * (1 - mean.square().sum(1))
+    return a, b - a - c, c - 0.5*d
+
+
+class SemanticLaw(nn.Module):
+    """Score a center host distribution under its normal geometry and surrounding semantics."""
+
+    def __init__(self, classes, knots, values):
+        super().__init__()
+        inputs = 9 + 2*(classes+1)
+        self.mean_head = nn.Sequential(nn.Linear(inputs,48),nn.SiLU(),nn.Linear(48,classes))
+        self.register_buffer("location",torch.zeros(inputs))
+        self.register_buffer("scale",torch.ones(inputs))
+        self.register_buffer("dispersion",torch.zeros(()))
+        self.register_buffer("knots",torch.as_tensor(knots,dtype=torch.float64))
+        self.register_buffer("values",torch.as_tensor(values,dtype=torch.float64))
+
+    def raw(self, points, observed):
+        mean = self.mean_head((points-self.location)/self.scale).softmax(1)
+        a,b,c = energy_terms(mean,observed)
+        return a+self.dispersion*(b+self.dispersion*c)
+
+    def forward(self,points,observed):
+        raw = self.raw(points,observed).double().clamp(self.knots[0],self.knots[-1])
+        hi = torch.searchsorted(self.knots,raw).clamp(1,len(self.knots)-1)
+        lo = hi-1
+        fraction = (raw-self.knots[lo])/(self.knots[hi]-self.knots[lo])
+        return self.values[lo]+fraction*(self.values[hi]-self.values[lo])
+
+
 class RaySupport(nn.Module):
     """Replace pointwise geometry excess with normal range probability in the enrolled support units."""
 
@@ -1227,7 +1265,17 @@ class NativeR3(nn.Module):
         device = energy.device
         selected = self.retrieve(enc,with_distances=hasattr(self,"rank_attention"))
         radius,geo,joint,ids = selected[:4]
-        values = torch.stack((p.semantic_ambiguity(energy), radius, geo, joint), 1)
+        context = enc.get("reference_context")
+        if context is None:
+            design = neighbor_design(sample, enc, np.arange(len(xyz)))
+            context = torch.as_tensor(design, device=device, dtype=energy.dtype)
+        ranges = torch.linalg.vector_norm(sample["xyzi"][:, :3], dim=1)
+        if hasattr(self,"semantic_law"):
+            points = torch.cat((ranges[:,None],enc["observed_support"],context),1).float()
+            ambiguity = self.semantic_law(points,(-energy).softmax(1))
+        else:
+            ambiguity = p.semantic_ambiguity(energy)
+        values = torch.stack((ambiguity, radius, geo, joint), 1)
         if hasattr(self, "evidence_location"):
             normalized = self.standardize(values[:, :2], slice(0, 2))
         else:
@@ -1273,12 +1321,7 @@ class NativeR3(nn.Module):
         if readout is not None:
             mean = (distance_support + scale_support) * 0.5
             geom = geom + readout.geometry_mix.clamp(0, 1) * (mean - geom)
-        context = enc.get("reference_context")
-        if context is None:
-            design = neighbor_design(sample, enc, np.arange(len(xyz)))
-            context = torch.as_tensor(design, device=device, dtype=energy.dtype)
         target = torch.cat([F.normalize(enc[k], dim=1) for k in ("appearance", "geometry")], 1)
-        ranges = torch.linalg.vector_norm(sample["xyzi"][:, :3], dim=1)
         neighbors = torch.as_tensor(near, device=device, dtype=torch.long)
         probs = (-energy).softmax(1)
         enc["host_prob"] = probs
@@ -1664,6 +1707,8 @@ def restore_unified(model, state):
         model.learn_direct_summaries(summaries)
     if "embedding.weight" in state:
         install_native_projection(model,state["embedding.weight"])
+    if "semantic_law.knots" in state:
+        model.semantic_law = SemanticLaw(model.classes,state["semantic_law.knots"],state["semantic_law.values"])
     if "ray_support.knots" in state:
         density = RayDensity(state["ray_support.density.center"],state["ray_support.density.scale"])
         model.ray_support = RaySupport(density,state["ray_support.knots"],state["ray_support.values"])
@@ -2608,6 +2653,74 @@ def fit_ray_density(data, seed, steps, *, mixture=True, seconds=float("inf"), he
     finally:
         torch.set_num_threads(threads)
     return head,losses,dict(optimizer=optimizer.state_dict(),draws=rng.bit_generator.state)
+
+
+def fit_semantic_law(destination, checkpoint, steps, seed, seconds):
+    """Replace the host ambiguity coordinate within the existing appearance rank pooling."""
+    if destination.exists() or steps<1 or seconds<=0:
+        raise ValueError("A new semantic-law fit needs a fresh destination and positive allocation")
+    model = load_model(checkpoint)
+    if hasattr(model,"semantic_law"):
+        raise ValueError("Start a new conditional fit from the accepted appearance field")
+    fit,_,_ = p.normal_populations()
+    _,scale_frames,training = normal_fit_groups(fit)
+    started = time.perf_counter()
+    host = p.FrozenHost()
+    def observed(frame,record,training):
+        raw = p.read_normal_record(record)
+        obs = p.adapted_observations(host,raw["xyzi"],raw["slots"])
+        rows = np.flatnonzero(raw["normal"])
+        if training:
+            rng = np.random.default_rng([206,frame,4191])
+            rows = np.sort(rng.choice(rows,min(1024,len(rows)),replace=False))
+        xyz = torch.as_tensor(obs.xyz,device=obs.logits.device)
+        context = neighbor_design({"xyzi":xyz},{"semantic_full":-obs.logits},rows)
+        x = np.column_stack((xyz[rows].norm(dim=1).cpu().numpy(),measured_support(obs.xyz)[rows],context))
+        return torch.from_numpy(x).float(),obs.logits[rows].softmax(1).cpu(),p.semantic_ambiguity(-obs.logits[rows]).cpu()
+
+    # Match the fixed ordinary panel frame selection, using original scans and host outputs.
+    with np.load(p.ROOT/"assets/runs/normal-tail/cohort.npz") as cohort:
+        frames = np.unique(cohort["frame"][cohort["split"]==1]).tolist()
+    records = dict(training)
+    with torch.no_grad():
+        batches = [observed(f,records[f],True) for f in frames]
+    x,y = [torch.cat([v[k] for v in batches]) for k in (0,1)]
+    torch.manual_seed(seed)
+    law = SemanticLaw(model.classes,[0.,1.],[0.,1.])
+    law.location.copy_(x.mean(0))
+    law.scale.copy_(x.std(0).clamp_min(1e-6))
+    opt = torch.optim.Adam(law.mean_head.parameters(),lr=.003)
+    gen = torch.Generator().manual_seed(seed)
+    for step in range(steps):
+        if time.perf_counter()-started>=seconds:
+            raise TimeoutError("Conditional mean fit did not complete its allocated draws")
+        ix = torch.randint(len(x),(256,),generator=gen)
+        logp = law.mean_head((x[ix]-law.location)/law.scale).log_softmax(1)
+        loss = -(y[ix]*logp).sum(1).mean()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        _,b,c = energy_terms(law.mean_head((x-law.location)/law.scale).softmax(1),y)
+        law.dispersion.copy_((-b.mean()/(2*c.mean())).clamp(0,1))
+        scores,old = [],[]
+        chosen = [scale_frames[i] for i in np.linspace(0,len(scale_frames)-1,8,dtype=int)]
+        for f,record in chosen:
+            features,observations,ambiguity = observed(f,record,False)
+            scores.append(law.raw(features,observations).numpy())
+            old.append(ambiguity.numpy())
+        knots,values = support_quantiles(np.concatenate(scores),np.concatenate(old))
+        if len(knots)<2 or not np.isfinite(values).all():
+            raise ValueError("Degenerate normal semantic calibration")
+        law.knots,law.values = torch.from_numpy(knots),torch.from_numpy(values)
+    model.semantic_law = law
+    saved = torch.load(checkpoint,map_location="cpu",weights_only=True)
+    destination.mkdir(parents=True)
+    save_unified(model,destination/"model.pt",seed,saved["steps"]+steps,objective="semantic-law",
+                 starting_checkpoint=p.digest(checkpoint),normal_initialization=saved.get("normal_initialization",False))
+    p.write_json(destination/"fit.json",dict(frames=frames,scale_frames=[f for f,_ in chosen],
+        samples=len(x),scale_samples=sum(map(len,old)),steps=steps,dispersion=law.dispersion.item(),
+        seconds=time.perf_counter()-started,peak_cuda_bytes=torch.cuda.max_memory_allocated()))
 
 
 def fit_ray_field(destination, checkpoint, steps, seed, seconds):
@@ -4299,7 +4412,7 @@ if __name__ == "__main__":
     train.add_argument("--seconds", type=float, default=1800)
     train.add_argument("--checkpoint", type=Path, help="Continue from a unified initial.pt or model.pt")
     train.add_argument("--seed", type=int, default=SEED)
-    train.add_argument("--objective", choices=("ray-support", "registered", "registered-joint", "patch-joint", "metric", "gap-metric", "norm-metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
+    train.add_argument("--objective", choices=("semantic-law", "ray-support", "registered", "registered-joint", "patch-joint", "metric", "gap-metric", "norm-metric", "explain", "normal-field", "pooled", "joint", "relation", "compatibility", "anchored-compatibility", "inherited"),
                        help="Fit physical compatibility by default; continue older trained checkpoints with their inherited objective")
     train.add_argument("--unconditional-joint-support",action="store_true",
                        help="Use the whole normal bank for absolute support with registered explanation selection")
@@ -4366,7 +4479,7 @@ if __name__ == "__main__":
             objective = "relation"
         if objective is None and args.checkpoint is not None:
             saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-            if saved.get("objective") in (*FIELD_OBJECTIVES,"registered","ray-support"):
+            if saved.get("objective") in (*FIELD_OBJECTIVES,"registered","ray-support","semantic-law"):
                 objective = saved["objective"]
             elif saved.get("objective") in ("normal-relation", "relation-initial"):
                 objective = "relation"
@@ -4392,11 +4505,13 @@ if __name__ == "__main__":
         if args.direct_summaries and objective not in FIELD_OBJECTIVES:
             parser.error("--direct-summaries requires a field training objective")
         if args.steps is None:
-            args.steps = 3072 if objective=="ray-support" else 512 if objective=="registered" else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
+            args.steps = 3072 if objective=="ray-support" else 512 if objective in ("registered","semantic-law") else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
                       field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids,compact_native=args.compact_native,peer_mark=args.peer_mark,direct_summaries=args.direct_summaries)
+        elif objective == "semantic-law":
+            fit_semantic_law(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seed,args.seconds)
         elif objective == "ray-support":
             fit_ray_field(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seed,args.seconds)
         elif objective == "registered":
