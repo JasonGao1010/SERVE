@@ -1546,13 +1546,29 @@ class FunctionPreservingATG(NativeR3):
         model.load_state_dict(state, strict=True)
         return model.to(reference.input_mean.device).train(reference.training)
 
+    @torch.no_grad()
+    def learn_direct_summaries(self):
+        """Replace two query-independent template pools by their actual sufficient vectors."""
+        _, pooled = self.template_tokens()
+        self.marginal_summaries = nn.Parameter(pooled[:2].detach().clone())
+        self.joint_template_projection = self.bank_projection[2]
+        self.joint_identity = nn.Parameter(self.template_identity[2].detach().clone())
+        self.joint_pool = nn.Parameter(self.template_pool[2].detach().clone())
+        self.role = nn.Parameter(torch.cat((self.role[:2], self.role[-2:])).detach())
+        del self.bank_projection, self.template_identity, self.template_pool
+
     def template_tokens(self):
+        if hasattr(self, "marginal_summaries"):
+            keys = self.joint_template_projection(self.joint_memory.bank.float()) + self.joint_identity + self.role[-2]
+            weights = (keys*self.joint_pool).sum(1).div(math.sqrt(self.width)).softmax(0)
+            pooled = (keys*weights[:,None]).sum(0)
+            return keys, torch.cat((self.marginal_summaries,pooled[None]))
         banks = (self.appearance_memory.bank, self.geometry_memory.bank, self.joint_memory.bank)
         keys = torch.stack([project(bank.float()) for project, bank in zip(self.bank_projection, banks)])
         keys = keys + self.template_identity + self.role[2:5, None]
         # One bank-wide normal knowledge token per role, independent of the scan.
         weights = (keys * self.template_pool[:, None]).sum(2).div(math.sqrt(self.width)).softmax(1)
-        return keys, (keys * weights[:, :, None]).sum(1)
+        return keys[2], (keys * weights[:, :, None]).sum(1)
 
     def pre_interaction(self, tokens, global_templates):
         roles = tokens + self.role[None, :2]
@@ -1591,7 +1607,7 @@ class FunctionPreservingATG(NativeR3):
     def context_distribution(self, context, physical, ranges, keys, global_templates):
         query = self.blind_context(context, physical, ranges, global_templates)
         log_prior = self.reference_prior[self.reference_range_bin(ranges)].log()
-        logits = log_prior + (query @ keys[2].T) / math.sqrt(self.width)
+        logits = log_prior + (query @ keys.T) / math.sqrt(self.width)
         return query, log_prior, logits
 
     def context_logits(self, context, physical, ranges):
@@ -1604,7 +1620,7 @@ class FunctionPreservingATG(NativeR3):
         ratio = (log_prior.gather(1, ids) - conditional.gather(1, ids)).unsqueeze(2)
         # The same interaction weights now verify the four actual retrieved events.
         # Query-conditioned token copies cannot modify a persistent metric coordinate.
-        joint = torch.cat((tokens, query[:, None] + self.role[5], keys[2][ids]), 1)
+        joint = torch.cat((tokens, query[:, None] + self.role[-1], keys[ids]), 1)
         result = self.interaction(joint)
         shared = result[:, 2]
         q_delta = self.query_delta(torch.cat((shared, ratio.mean(1)), 1))
@@ -1635,6 +1651,8 @@ def restore_unified(model, state):
     """Migrate previous projections exactly; partially missing recent checkpoints remain invalid."""
     prefix = "shortlist.verifier."
     state = dict(state)
+    if "marginal_summaries" in state:
+        model.learn_direct_summaries()
     if "embedding.weight" in state:
         install_native_projection(model,state["embedding.weight"])
     if "ray_support.knots" in state:
@@ -2809,7 +2827,7 @@ def peer_mark_cost(profile,classes,measured,ids,allowed=None):
     return math.log(ids.shape[1])-torch.logsumexp(log_mass,dim=1)
 
 
-def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, field_optimizer=None, pooled_medoids=False, compact_native=False,peer_mark=None):
+def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appearance_kernel=False, field_optimizer=None, pooled_medoids=False, compact_native=False,peer_mark=None,direct_summaries=False):
     """Fit the deployed graph on measured normal surfaces with optional migration supervision."""
     if destination.exists() or steps < 0 or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Use a fresh output, nonnegative steps and positive finite seconds")
@@ -2871,6 +2889,10 @@ def fit_joint(destination, checkpoint, steps, seed, objective, seconds, *, appea
         details["appearance_initialization"] = "compact-native"
     model = load_model(checkpoint) if checkpoint is not None else initialize_normal_field(
         seed, appearance_report=appearance_report, pooled_medoids=pooled_medoids, compact_native=compact_native)
+    if direct_summaries and not hasattr(model,"marginal_summaries"):
+        if "optimizer_state" in saved:
+            raise ValueError("Folding a running Adam fit requires migrating its optimizer state")
+        model.learn_direct_summaries()
     if registered and (not hasattr(model,"outcome") or not hasattr(model.outcome,"unconditional_support")):
         raise ValueError("Registered joint refinement requires the all-bank absolute support selector")
     if model.shortlist.verifier.response_mode != INTRINSIC:
@@ -4245,6 +4267,7 @@ if __name__ == "__main__":
                        help="Optimizer for independent joint fitting; resume the stored optimizer by default")
     train.add_argument("--peer-mark",choices=("physical","joint"),
                        help="Supervise the independent field score with a full-scan peer mixture cost")
+    train.add_argument("--direct-summaries",action="store_true",help="Train direct A/G summary tokens with live joint template keys")
     train.add_argument("--compact-native",action="store_true",help="Initialize the 48-coordinate A map by native cosine energy on the pooled enrollment")
     train.add_argument("--pooled-medoids",action="store_true",help="Enroll shared representative normal identities and pooled member profiles")
     train.add_argument("--appearance-kernel", action="store_true",
@@ -4326,12 +4349,14 @@ if __name__ == "__main__":
             parser.error("--peer-mark requires normal-field training")
         if args.field_optimizer is not None and objective not in ("normal-field","registered-joint","patch-joint"):
             parser.error("--field-optimizer requires independent or registered joint fitting")
+        if args.direct_summaries and objective not in FIELD_OBJECTIVES:
+            parser.error("--direct-summaries requires a field training objective")
         if args.steps is None:
             args.steps = 3072 if objective=="ray-support" else 512 if objective=="registered" else 48 if objective in FIELD_OBJECTIVES else (80 if objective == "relation" else 65536)
         if objective in FIELD_OBJECTIVES:
             parent = args.checkpoint or (None if objective=="normal-field" else p.ROOT/"assets/runs/intrinsic-migrated/initial.pt")
             fit_joint(args.destination,parent,args.steps,args.seed,objective,args.seconds,appearance_kernel=args.appearance_kernel,
-                      field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids,compact_native=args.compact_native,peer_mark=args.peer_mark)
+                      field_optimizer=args.field_optimizer,pooled_medoids=args.pooled_medoids,compact_native=args.compact_native,peer_mark=args.peer_mark,direct_summaries=args.direct_summaries)
         elif objective == "ray-support":
             fit_ray_field(args.destination,args.checkpoint or DEFAULT_CHECKPOINT,args.steps,args.seed,args.seconds)
         elif objective == "registered":
