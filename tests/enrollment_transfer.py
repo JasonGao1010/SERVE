@@ -11,7 +11,7 @@ from template_enrollment import train,p
 
 
 @torch.inference_mode()
-def run(control,candidate,output):
+def run(control,candidate,output,criterion="all"):
     if output.exists():
         raise FileExistsError(output)
     root=p.ROOT/"assets/runs"
@@ -24,7 +24,7 @@ def run(control,candidate,output):
     for role in train.normal_fit_groups(fit)[:2]:
         exposed.update(role[i][0] for i in np.linspace(0,len(role)-1,8,dtype=int))
     host=p.FrozenHost()
-    result=dict(checkpoints=[p.digest(path) for path in (control,candidate)],panels={},advance=True)
+    result=dict(checkpoints=[p.digest(path) for path in (control,candidate)],panels={},criterion=criterion,advance=True)
     for folder in ("normal-tail","normal-tail-later"):
         d=train.registered_panel(root/folder,2,records)
         values=[[],[]]
@@ -60,7 +60,12 @@ def run(control,candidate,output):
         scores=[list(np.mean(v,axis=0))+[float(np.mean([np.mean(vals) for vals in by_class.values()]))]
                 for v,by_class in zip(values,classes)]
         result["panels"][folder]=dict(frames=used,physical_micro_macro=scores)
-        result["advance"]=result["advance"] and bool((np.array(scores[1])<scores[0]).all())
+        change=np.subtract(scores[1],scores[0])
+        if criterion=="compact":
+            passed=change[1]<0 and change[2]<0 and change[:2].sum()<0
+        else:
+            passed=(change<0).all()
+        result["advance"]=result["advance"] and bool(passed)
     p.write_json(output,result)
 
 
@@ -68,5 +73,6 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     for arg in ("control","candidate","output"):
         parser.add_argument(arg,type=Path)
+    parser.add_argument("--criterion",choices=("all","compact"),default="all")
     args=parser.parse_args()
-    run(args.control,args.candidate,args.output)
+    run(args.control,args.candidate,args.output,args.criterion)
