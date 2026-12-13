@@ -55,8 +55,11 @@ class FieldTests(unittest.TestCase):
         with torch.no_grad():
             prior, loc, width = self.model.template(x)
             threshold = marks.roll(1, 0)
-            cdf = expit(((threshold[:, None] - loc) / width).numpy()).prod(2)
-            event = (marks <= threshold).all(1).numpy()
+            level = threshold.numpy() @ self.model.axis.numpy()
+            cdf = expit(
+                (level[:, None] - loc[:, :, 0].numpy()) / width[:, :, 0].numpy()
+            )
+            event = marks.numpy() @ self.model.axis.numpy() <= level
             self.assertTrue(event.any() and not event.all())
             mass = prior.exp().numpy() * np.where(event[:, None], cdf, 1 - cdf)
             score = self.model(self.batch, threshold=threshold)
@@ -78,7 +81,7 @@ class FieldTests(unittest.TestCase):
         base = self.model(self.batch)
         for i in range(marks.shape[1]):
             bad = marks.clone()
-            bad[:, i] -= 100 * self.model.log_scale[:, i].exp().max()
+            bad[:, i] -= 100 * self.model.log_scale.exp().max() / self.model.axis[i]
             self.assertTrue((self.model((x, bad, logits)) > base + np.log(2)).all())
         extreme = marks + 1e4
         extreme[:, 0] = -1e4
@@ -94,7 +97,10 @@ class FieldTests(unittest.TestCase):
         x, marks, _ = self.batch
         prior, mean, width = self.model.template(x)
         direct = torch.stack([marks[valid].mean(0) for valid in self.labels.T])
-        torch.testing.assert_close(mean, direct.expand_as(mean), rtol=1e-6, atol=1e-7)
+        axis = torch.linalg.svd(marks - marks.mean(0), full_matrices=False).Vh[0].abs()
+        torch.testing.assert_close(self.model.axis, axis)
+        expected = (direct @ axis)[:, None].expand_as(mean)
+        torch.testing.assert_close(mean, expected, rtol=1e-6, atol=1e-7)
         torch.testing.assert_close(
             prior.exp().sum(1), torch.ones(len(x), dtype=torch.double)
         )
