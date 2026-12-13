@@ -13,7 +13,7 @@ from scipy.spatial import cKDTree
 
 import prepare as p
 
-KIND = "surface-cdf"
+KIND = "surface-support"
 DEFAULT_CHECKPOINT = p.ROOT / "assets/runs/cdf/model.pt"
 
 
@@ -172,6 +172,23 @@ class SERVE(nn.Module):
             raise ValueError("Degenerate normal marks")
         self.log_scale.copy_((variance * 3).sqrt().log() - math.log(math.pi))
         self.thresholds.copy_(thresholds)
+        self.fit_plane_error()
+
+    @torch.no_grad()
+    def fit_plane_error(self):
+        """Convert the fitted mean and pooled variance to lognormal parameters.
+
+        If R is nonnegative RMS plane error, the third observed mark is -R.
+        Its CDF at -r is P(R >= r). Use the standard deviation of the raw
+        logistic moment fit to recover the measured within-class variance.
+        """
+        mean = -self.location[:, 2].double()
+        if not (mean > 0).all():
+            raise ValueError("Plane error requires non-degenerate surfaces")
+        variance = self.log_scale[:, 2].double().exp().square() * (math.pi**2 / 3)
+        log_variance = torch.log1p(variance / mean.square())
+        self.location[:, 2].copy_(log_variance / 2 - mean.log())
+        self.log_scale[:, 2].copy_(log_variance.log() / 2)
         if not all(torch.isfinite(v).all() for v in self.state_dict().values()):
             raise ValueError("Nonfinite initialization")
 
@@ -188,8 +205,16 @@ class SERVE(nn.Module):
         x, marks, _ = batch
         prior, location, width = self.template(x)
         query = marks if threshold is None else threshold
-        z = (query[:, None, :] - location) / width
-        log_pass = F.logsigmoid(z)
+        # The first two coordinates are signed, the last is minus a
+        # nonnegative error. At an exact plane the third event is certain.
+        z = (query[:, None, :2] - location[:, :, :2]) / width[:, :, :2]
+        err = -query[:, None, 2:]
+        log_plane = -err.clamp_min(torch.finfo(err.dtype).tiny).log()
+        plane = (log_plane - location[:, :, 2:]) / width[:, :, 2:]
+        log_pass = torch.cat(
+            (F.logsigmoid(z), torch.special.log_ndtr(plane).masked_fill(err <= 0, 0.0)),
+            2,
+        )
         joint = prior + log_pass.sum(2)
         score = -joint.logsumexp(1)
         if allowed is not None:
@@ -198,7 +223,14 @@ class SERVE(nn.Module):
             # The complement partitions by the first failing coordinate.
             # Avoid subtracting nearly equal probabilities in either tail.
             prefix = F.pad(log_pass[:, :, :-1].cumsum(2), (1, 0))
-            fail = (prefix + F.logsigmoid(-z)).logsumexp(2)
+            log_fail = torch.cat(
+                (
+                    F.logsigmoid(-z),
+                    torch.special.log_ndtr(-plane).masked_fill(err <= 0, -torch.inf),
+                ),
+                2,
+            )
+            fail = (prefix + log_fail).logsumexp(2)
             event = (marks <= query).all(1)
             observed = torch.where(event[:, None], joint, prior + fail)
             nll = -observed.logsumexp(1)

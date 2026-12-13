@@ -50,12 +50,20 @@ class FieldTests(unittest.TestCase):
 
     def test_cdf_likelihood_and_complement(self):
         from scipy.special import expit
+        from scipy.stats import lognorm
 
         x, marks, logits = self.batch
         with torch.no_grad():
             prior, loc, width = self.model.template(x)
             threshold = marks.roll(1, 0)
-            cdf = expit(((threshold[:, None] - loc) / width).numpy()).prod(2)
+            cdf = expit(
+                ((threshold[:, None, :2] - loc[:, :, :2]) / width[:, :, :2]).numpy()
+            ).prod(2)
+            cdf *= lognorm.sf(
+                -threshold[:, None, 2].numpy(),
+                s=width[:, :, 2].numpy(),
+                scale=(-loc[:, :, 2]).exp().numpy(),
+            )
             event = (marks <= threshold).all(1).numpy()
             self.assertTrue(event.any() and not event.all())
             mass = prior.exp().numpy() * np.where(event[:, None], cdf, 1 - cdf)
@@ -94,7 +102,9 @@ class FieldTests(unittest.TestCase):
         x, marks, _ = self.batch
         prior, mean, width = self.model.template(x)
         direct = torch.stack([marks[valid].mean(0) for valid in self.labels.T])
-        torch.testing.assert_close(mean, direct.expand_as(mean), rtol=1e-6, atol=1e-7)
+        raw = mean.detach().clone()
+        raw[:, :, 2] = -torch.exp(-mean[:, :, 2] + width[:, :, 2].square() / 2)
+        torch.testing.assert_close(raw, direct.expand_as(mean), rtol=1e-6, atol=1e-7)
         torch.testing.assert_close(
             prior.exp().sum(1), torch.ones(len(x), dtype=torch.double)
         )
