@@ -1880,9 +1880,10 @@ def fit_joint(destination, checkpoint, steps, seed, seconds, *, check=False):
         save_unified(model, destination / "initial.pt", seed, saved_steps, field_draws=completed, **details)
         if not steps:
             return
-    parent = load_model(PARENT).requires_grad_(False)
+    parent = load_model(PARENT)
     teacher_state = torch.load(PARENT, map_location="cpu", weights_only=True)
     importance = importance_weights(parent, teacher_state["optimizer_state"])
+    parent.requires_grad_(False).train()  # Match student attention kernels. Dropout is zero.
     anchor = dict(parent.named_parameters())
     model.cuda().train()
     # The new loss has a different scale and parameterization. Start fresh
@@ -1960,7 +1961,7 @@ def fit_joint(destination, checkpoint, steps, seed, seconds, *, check=False):
                 not torch.equal(score, target) or not torch.equal(e["reference_ids"], fixed["reference_ids"])
             )
         ):
-            raise ValueError("Migrated scale changes first normal crop")
+            raise ValueError(f"Initial normal differences: max score {(score-target).abs().max().item()}, IDs {(e['reference_ids']!=fixed['reference_ids']).sum().item()}")
         terms = {
             "anchor": F.smooth_l1_loss(score[rows], target[rows]),
             "peaks": peak_loss(fixed["region_groups"], inside, score, target),
