@@ -1,96 +1,138 @@
-"""Independent initialization, information boundaries and score accounting."""
+"""Scientific invariants for independent conditional normal learning."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import torch
+from scipy.stats import multivariate_t
 
 import train
+import nuscenes_data as nu
 
 
 class FieldTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         torch.set_num_threads(2)
-        rng = np.random.default_rng(72)
-        xyz = rng.normal(size=(80, 3)).astype(np.float32)
+        rng = np.random.default_rng(5)
+        xyz = rng.normal(size=(67, 3)).astype("f")
         xyz[:, 0] += 10
-        x = torch.tensor(rng.normal(size=(80, 5)), dtype=torch.float32)
-        logits = torch.tensor(rng.normal(size=(80, 3)), dtype=torch.float32)
-        cls.obs = train.p.PointObservations(xyz, np.arange(80) * 3, x, logits, ("a", "b", "c"))
-        cls.batch = train.observations(cls.obs, np.arange(80))
-        cls.allowed = torch.eye(3, dtype=torch.bool)[torch.arange(80) % 3]
-        cls.allowed[::7] = False
-        cls.source = np.column_stack((np.zeros(80, int), cls.obs.ids))
-        cls.stats = train.normal_statistics(*cls.batch[:3], cls.allowed, cls.source, count=12)
-        cls.model = train.SERVE(cls.stats)
+        feat = torch.from_numpy(rng.normal(size=(67, 5)).astype("f"))
+        logits = torch.from_numpy(rng.normal(size=(67, 3)).astype("f"))
+        cls.obs = train.p.PointObservations(
+            xyz, np.arange(len(xyz)) * 2, feat, logits, ("a", "b", "c")
+        )
+        cls.model = train.SERVE(5, 3, width=32, depth=2).eval()
+        cls.batch = train.observations(cls.obs, np.arange(len(xyz)))
 
-    def test_real_source_rows_and_deterministic_initialization(self):
-        self.assertEqual(int(self.stats["counts"].sum()), 80)
-        self.assertTrue(np.isin(self.stats["sources"][:, 1], self.obs.ids).all())
+    def test_hidden_direction_and_partition(self):
+        xyz = np.array(
+            [
+                [1.0, 0, 0],
+                [2.0, 0, 0],
+                [3.0, 1, 0],
+                [4.0, -1, 0],
+                [5.0, 1, 1],
+                [5.0, 1, -1],
+            ]
+        )
+        axis, regions, target = train.angular_context(xyz, [0, 1], "cpu")
+        xyz[:2] *= 8
+        b, r, t = train.angular_context(xyz, [0, 1], "cpu")
+        torch.testing.assert_close(axis, b, atol=0, rtol=0)
+        torch.testing.assert_close(regions, r, atol=0, rtol=0)
+        self.assertFalse(torch.equal(t, target))
+        torch.testing.assert_close(
+            regions[:, :, 5].expm1().sum(1), torch.full((2,), 4.0)
+        )
+        self.assertTrue(
+            torch.isfinite(
+                self.model.template(*train.angular_context(xyz[:2], [0], "cpu")[:2])[0]
+            ).all()
+        )
+
+    @torch.no_grad()
+    def test_exact_joint_density_and_accounting(self):
+        # Compare the independent closed form in original observation coordinates.
+        model = train.SERVE(5, 3, width=32, depth=2).double()
+        model.coupling.copy_(torch.linspace(-0.1, 0.1, len(model.coupling)))
+        batch = tuple(t.double() for t in self.batch)
+        loc, s, b, h = model.template(*batch[:2])
+        evidence = model(batch, explain=True)
+        for i in (0, 33, 66):
+            transform = np.eye(9)
+            transform[1:, 1:][tuple(model.lower.numpy())] = model.coupling.numpy()
+            transform[1:, 0] = -transform[1:, 1:] @ b[i].numpy()
+            root = np.linalg.solve(transform, np.diag(s[i].numpy()))
+            expected = -multivariate_t.logpdf(
+                batch[2][i].numpy(), loc[i].numpy(), root @ root.T, df=2 * h[i].item()
+            )
+            self.assertAlmostEqual(expected, evidence["score"][i].item(), places=8)
+        torch.testing.assert_close(
+            evidence["score"], evidence["components"].sum(1), atol=1e-10, rtol=1e-10
+        )
+        self.assertTrue((evidence["components"][:, 2] >= 0).all())
+
+    @torch.no_grad()
+    def test_no_center_features_in_prior(self):
+        batch = tuple(x.clone() for x in self.batch)
+        before = self.model(batch, explain=True)
+        batch[2][:, 1:] += 2
+        after = self.model(batch, explain=True)
+        for key in ("expected", "scale", "shape", "appearance_given_range"):
+            torch.testing.assert_close(before[key], after[key])
+        self.assertFalse(torch.equal(before["score"], after["score"]))
+
+    def test_semantics_and_unmapped(self):
+        allowed = torch.zeros(67, 3, dtype=torch.bool)
+        nll, ce = self.model(self.batch, allowed)
+        self.assertEqual(ce.item(), 0)
+        allowed[0, :2] = True
+        changed, label = self.model(self.batch, allowed)
+        torch.testing.assert_close(nll, changed)
+        logits = self.model(self.batch, explain=True)["appearance_given_range"][0, -3:]
+        torch.testing.assert_close(label, -logits.softmax(0)[:2].sum().log())
+
+    def test_complete_block_coverage(self):
+        indices = torch.arange(38117)
+        chunks = list(train.blocks((indices, indices + 2)))
+        torch.testing.assert_close(torch.cat([a for a, b in chunks]), indices)
+        torch.testing.assert_close(torch.cat([b for a, b in chunks]), indices + 2)
+
+    @torch.no_grad()
+    def test_save_and_native_output(self):
         torch.manual_seed(901)
-        other = train.SERVE(self.stats)
-        torch.testing.assert_close(other.state_dict(), self.model.state_dict(), atol=0, rtol=0)
-
-    def test_target_and_repeated_ray_do_not_enter_context(self):
-        xyz = np.array([[1.0, 0, 0], [2.0, 0, 0], [3.0, 1, 0], [3.0, -1, 0], [4.0, 0, 1]])
-        a, y, _ = train.rays(xyz, np.arange(2))
-        xyz[:2] *= 4
-        b, z, _ = train.rays(xyz, np.arange(2))
-        np.testing.assert_array_equal(a, b)
-        self.assertFalse(np.array_equal(y, z))
-        self.assertFalse(train.rays(xyz[:2], np.arange(2))[2])
-
-    @torch.no_grad()
-    def test_prediction_is_exactly_explained(self):
-        evidence = {}
-        result = self.model.predict(self.obs, evidence=evidence)
-        torch.testing.assert_close(result["score"], evidence["components"].sum(1), atol=1e-5, rtol=1e-6)
-        torch.testing.assert_close(result["logits"], self.obs.logits, atol=0, rtol=0)
-        np.testing.assert_array_equal(result["slots"], self.obs.ids)
-        torch.testing.assert_close(evidence["source_frame_slot"], self.model.sources[evidence["template"]])
-
-    def test_joint_identity_matters_with_unchanged_marginals(self):
-        prior = torch.tensor([[0.5, 0.5]]).log()
-        a = torch.tensor([[0.0, 8.0]])
-        matched = train.explain(prior, a, a)[0]
-        conflicting = train.explain(prior, a, a.flip(1))[0]
-        self.assertGreater(conflicting.item(), matched.item())
-
-    def test_unmapped_points_have_no_class_loss(self):
-        terms = self.model.losses(self.batch, torch.zeros_like(self.allowed))
-        self.assertEqual(terms["semantic"].item(), 0)
-        self.assertTrue(torch.isfinite(sum(terms.values())))
-        self.assertGreater(terms["support"].item(), 0)
-
-    def test_no_range_cost_without_neighbor(self):
-        a, c, z, _ = self.batch
-        prior, _, eg, _ = self.model.energies(a, c, z, False, self.model.dictionary())
-        self.assertEqual(int(eg.count_nonzero()), 0)
-        torch.testing.assert_close(prior.exp(), self.model.mass.expand_as(prior))
-
-    def test_class_restriction_keeps_unmapped_support_at_equal_weight(self):
-        terms = self.model.losses(self.batch, self.allowed)
-        prior, ea, eg, _ = self.model.energies(*self.batch, self.model.dictionary())
-        permitted = (self.allowed.float() @ self.model.profiles.T) > 0
-        permitted[~self.allowed.any(1)] = True
-        expected = -(prior - ea - eg).masked_fill(~permitted, -torch.inf).logsumexp(1).mean()
-        torch.testing.assert_close(terms["support"] + terms["semantic"], expected)
-
-    def test_detector_checkpoint_cannot_be_used_as_initialization(self):
+        other = train.SERVE(**self.model.config)
+        torch.testing.assert_close(
+            other.state_dict(), self.model.state_dict(), atol=0, rtol=0
+        )
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "test.pt"
+            train.save(path, other, "initial", steps=0)
+            loaded = train.restore(torch.load(path, weights_only=True), "cpu")
+            evidence = {}
+            result = loaded.predict(self.obs, evidence=evidence)
+            torch.testing.assert_close(result["score"], self.model(self.batch))
+            np.testing.assert_array_equal(result["slots"], self.obs.ids)
+            self.assertTrue(torch.equal(result["logits"], self.obs.logits))
+            self.assertTrue(torch.equal(result["semantic"], self.obs.logits.argmax(1)))
         with self.assertRaises(ValueError):
-            train.restore(dict(kind="function-preserving-atg"), "cpu")
+            train.restore(dict(kind="conditional-templates"), "cpu")
 
-    @torch.no_grad()
-    def test_routing_can_overcome_rare_template_odds(self):
-        model = train.SERVE(self.stats)
-        _, c, _, _ = self.batch
-        dictionary = model.dictionary()
-        x = (c - model.context_mean) / model.context_scale
-        base = model.mass.log() - train.squared_distance(x, model.context) / (2 * x.shape[1])
-        q = torch.nn.functional.normalize(model.context_encoder(x))
-        before = model.conditional(c, dictionary, True)[0]
-        torch.testing.assert_close(before, (base + q @ dictionary[1].T).log_softmax(1), atol=0, rtol=0)
-        model.routing.mul_(1000)
-        change = model.conditional(c, dictionary, True)[0] - base
-        self.assertGreater((change.amax(1) - change.amin(1)).max().item(), 2.0)
+    def test_registered_static_visibility_and_labels(self):
+        points = np.array(
+            [[5, 0, 0, 1], [4, 2, 0, 1], [5, -2, 1, 1], [6, 3, 2, 1]], dtype="f"
+        )
+        pose = np.eye(4)
+        pose[0, 3] = 1
+        first = nu.Frame(points, np.array([1, 1, 2, 1]), np.arange(4), np.eye(4))
+        other = nu.Frame(
+            points - [1, 0, 0, 0], np.array([1, 2, 2, 1]), np.arange(3), pose
+        )
+        rows, registered = nu.registered(first, other, np.array([False, True, False]))
+        np.testing.assert_array_equal(rows, [0])
+        np.testing.assert_array_equal(registered, points[:, :3])
+        self.assertNotIn("movable_object.debris", nu.CLASSES)
+        self.assertNotIn("movable_object.trafficcone", nu.CLASSES)
