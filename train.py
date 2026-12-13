@@ -13,7 +13,7 @@ from scipy.spatial import cKDTree
 
 import prepare as p
 
-KIND = "surface-support"
+KIND = "contextual-support"
 DEFAULT_CHECKPOINT = p.ROOT / "assets/runs/cdf/model.pt"
 
 
@@ -47,8 +47,10 @@ def observations(obs, rows):
 
     The patch includes the query and logarithmically many metric neighbors
     (a connectivity-scale neighborhood, not an estimated object boundary).
-    Surface quality is minus RMS orthogonal plane error in metres. Higher
-    values of every coordinate mean stronger observed support.
+    Surface scatter is a conditioning variable. No direction of normality
+    is assumed for nonplanarity. Features come from the disjoint outer
+    neighborhood to avoid using the same point's semantic representation
+    to explain away its low support.
     """
     xyz = obs.xyz
     device = obs.features.device
@@ -58,28 +60,38 @@ def observations(obs, rows):
     if not np.all(np.isfinite(radius) & (radius > 0)):
         raise ValueError("Invalid return range")
     count = min(len(xyz), 1 + math.ceil(math.log(len(xyz))))
-    ids = cKDTree(xyz).query(xyz[rows], k=list(range(1, count + 1)), workers=p.THREADS)[
+    size = min(len(xyz), count * 2)
+    ids = cKDTree(xyz).query(xyz[rows], k=list(range(1, size + 1)), workers=p.THREADS)[
         1
     ]
-    # Tied duplicate locations must not displace the query itself.
-    missing = ~(ids == np.asarray(rows)[:, None]).any(1)
-    ids[missing, -1] = np.asarray(rows)[missing]
-    index = torch.as_tensor(ids, device=device)
+    # Put the query in the inner patch even in the presence of exact ties.
+    missing = ~(ids[:, :count] == np.asarray(rows)[:, None]).any(1)
+    ids[missing, count - 1] = np.asarray(rows)[missing]
+    index = torch.as_tensor(ids[:, :count], device=device)
     points = torch.as_tensor(xyz, device=device, dtype=torch.float64)[index]
     delta = points - points.mean(1, keepdim=True)
     cov = delta.transpose(1, 2) @ delta / count
     # Batched CUDA eigensolvers for tiny matrices can synchronize per patch.
     eigen = np.linalg.eigvalsh(cov.cpu().numpy())
-    quality = -torch.as_tensor(eigen[:, 0].clip(min=0) ** 0.5, device=device)
+    scatter = torch.as_tensor(eigen[:, 0].clip(min=0) ** 0.5, device=device)
     logits = obs.logits.double()
     strongest = logits.amax(1)
     contrast = strongest - logits.mean(1)
-    marks = torch.stack((contrast[index].mean(1), strongest[index].mean(1), quality), 1)
+    marks = torch.stack((contrast[index].mean(1), strongest[index].mean(1)), 1)
     geometry = np.column_stack((xyz[rows] / radius[:, None], np.log(radius)))
+    if size > count:
+        outer = torch.as_tensor(ids[:, count:], device=device)
+        valid = outer != torch.as_tensor(rows, device=device)[:, None]
+        context = (obs.features[outer] * valid[:, :, None]).sum(1) / valid.sum(
+            1, keepdim=True
+        ).clamp_min(1)
+    else:
+        context = obs.features.new_zeros((len(rows), obs.features.shape[1]))
     x = torch.cat(
         (
             torch.as_tensor(geometry, device=device, dtype=torch.float32),
-            obs.features[rows],
+            scatter[:, None].float(),
+            context,
         ),
         1,
     )
@@ -110,15 +122,15 @@ class SERVE(nn.Module):
             depth=depth,
         )
         self.classes = classes
-        d = features + 4
+        d = features + 5
         self.register_buffer("center", torch.zeros(d))
         self.register_buffer("unit", torch.ones(d))
         self.register_buffer(
-            "thresholds", torch.zeros(references, 3, dtype=torch.float64)
+            "thresholds", torch.zeros(references, 2, dtype=torch.float64)
         )
         self.gate = nn.Linear(d, classes)
-        self.location = nn.Parameter(torch.zeros(classes, 3))
-        self.log_scale = nn.Parameter(torch.zeros(classes, 3))
+        self.location = nn.Parameter(torch.zeros(classes, 2))
+        self.log_scale = nn.Parameter(torch.zeros(classes, 2))
 
         # Two deterministic residual branches start with zero correction.
         # The output predicts class odds and conditional location/scale per class.
@@ -127,7 +139,7 @@ class SERVE(nn.Module):
                 nn.Linear(d, width),
                 *[Residual(width) for _ in range(depth)],
                 nn.LayerNorm(width),
-                nn.Linear(width, classes * 7),
+                nn.Linear(width, classes * 5),
             )
 
         self.plus = branch()
@@ -154,67 +166,48 @@ class SERVE(nn.Module):
             raise ValueError("Missing normal class mass")
         prior = count / count.sum()
         avg = gram[:k, k:] / count[:, None]
-        mu = avg[:, :-3]
+        mu = avg[:, :-2]
         center = prior @ mu
-        second = gram[k:-3, k:-3] / count.sum()
+        second = gram[k:-2, k:-2] / count.sum()
         unit = (second.diag() - center.square()).clamp_min(0).sqrt()
         unit[unit == 0] = 1
         within = (second - mu.T @ (mu * prior[:, None])) / unit[:, None] / unit[None, :]
         standardized = (mu - center) / unit
-        weight = torch.linalg.lstsq(within, standardized.T, driver="gelsd").solution.T
+        # Use physical context for the initial prior. Native surroundings
+        # are correlated with the event, so let held-out comparisons test
+        # their incremental value during joint training.
+        weight = torch.zeros_like(standardized)
+        weight[:, :5] = torch.linalg.lstsq(
+            within[:5, :5], standardized[:, :5].T, driver="gelsd"
+        ).solution.T
         self.gate.weight.copy_(weight)
         self.gate.bias.copy_(prior.log() - 0.5 * (standardized * weight).sum(1))
         self.center.copy_(center)
         self.unit.copy_(unit)
-        self.location.copy_(avg[:, -3:])
-        variance = gram[-3:, -3:].diag() / count.sum() - prior @ avg[:, -3:].square()
+        self.location.copy_(avg[:, -2:])
+        variance = gram[-2:, -2:].diag() / count.sum() - prior @ avg[:, -2:].square()
         if not (variance > 0).all():
             raise ValueError("Degenerate normal marks")
         self.log_scale.copy_((variance * 3).sqrt().log() - math.log(math.pi))
         self.thresholds.copy_(thresholds)
-        self.fit_plane_error()
-
-    @torch.no_grad()
-    def fit_plane_error(self):
-        """Convert the fitted mean and pooled variance to lognormal parameters.
-
-        If R is nonnegative RMS plane error, the third observed mark is -R.
-        Its CDF at -r is P(R >= r). Use the standard deviation of the raw
-        logistic moment fit to recover the measured within-class variance.
-        """
-        mean = -self.location[:, 2].double()
-        if not (mean > 0).all():
-            raise ValueError("Plane error requires non-degenerate surfaces")
-        variance = self.log_scale[:, 2].double().exp().square() * (math.pi**2 / 3)
-        log_variance = torch.log1p(variance / mean.square())
-        self.location[:, 2].copy_(log_variance / 2 - mean.log())
-        self.log_scale[:, 2].copy_(log_variance.log() / 2)
         if not all(torch.isfinite(v).all() for v in self.state_dict().values()):
             raise ValueError("Nonfinite initialization")
 
     def template(self, x):
         z = (x - self.center) / self.unit
-        change = (self.plus(z) - self.minus(z)).reshape(len(x), self.classes, 7)
+        change = (self.plus(z) - self.minus(z)).reshape(len(x), self.classes, 5)
         prior = (self.gate(z) + change[:, :, 0]).double().log_softmax(1)
         scale = self.log_scale.double().exp()
-        location = self.location.double() + scale * change[:, :, 1:4]
-        width = scale * F.softplus(change[:, :, 4:].double()) / math.log(2)
+        location = self.location.double() + scale * change[:, :, 1:3]
+        width = scale * F.softplus(change[:, :, 3:].double()) / math.log(2)
         return prior, location, width
 
     def forward(self, batch, allowed=None, *, threshold=None, explain=False):
         x, marks, _ = batch
         prior, location, width = self.template(x)
         query = marks if threshold is None else threshold
-        # The first two coordinates are signed, the last is minus a
-        # nonnegative error. At an exact plane the third event is certain.
-        z = (query[:, None, :2] - location[:, :, :2]) / width[:, :, :2]
-        err = -query[:, None, 2:]
-        log_plane = -err.clamp_min(torch.finfo(err.dtype).tiny).log()
-        plane = (log_plane - location[:, :, 2:]) / width[:, :, 2:]
-        log_pass = torch.cat(
-            (F.logsigmoid(z), torch.special.log_ndtr(plane).masked_fill(err <= 0, 0.0)),
-            2,
-        )
+        z = (query[:, None, :] - location) / width
+        log_pass = F.logsigmoid(z)
         joint = prior + log_pass.sum(2)
         score = -joint.logsumexp(1)
         if allowed is not None:
@@ -223,13 +216,7 @@ class SERVE(nn.Module):
             # The complement partitions by the first failing coordinate.
             # Avoid subtracting nearly equal probabilities in either tail.
             prefix = F.pad(log_pass[:, :, :-1].cumsum(2), (1, 0))
-            log_fail = torch.cat(
-                (
-                    F.logsigmoid(-z),
-                    torch.special.log_ndtr(-plane).masked_fill(err <= 0, -torch.inf),
-                ),
-                2,
-            )
+            log_fail = F.logsigmoid(-z)
             fail = (prefix + log_fail).logsumexp(2)
             event = (marks <= query).all(1)
             observed = torch.where(event[:, None], joint, prior + fail)
@@ -383,7 +370,7 @@ def initialize(host):
         count += len(x)
         if (i + 1) % 25 == 0:
             print("Normal statistics", i + 1, flush=True)
-    model = SERVE(x.shape[1] - 4, logits.shape[1], len(fit)).to(x.device)
+    model = SERVE(x.shape[1] - 5, logits.shape[1], len(fit)).to(x.device)
     model.install(gram, torch.stack(anchors))
     return model, count
 
@@ -458,8 +445,8 @@ def normal_probe(model, host):
         ids = np.random.default_rng([p.SEED, frame]).permutation(len(x))
         controls = {}
         for name, cols in (
-            ("physical", slice(None, 4)),
-            ("appearance", slice(4, None)),
+            ("physical", slice(None, 5)),
+            ("appearance", slice(5, None)),
         ):
             shuffled = x.clone()
             shuffled[:, cols] = x[ids, cols]
@@ -499,15 +486,14 @@ def score_gradients(model, sample):
     score = model((x, marks, logits))
     dx, dm, *grads = torch.autograd.grad(score.mean(), (x, marks, *model.parameters()))
     if not all(
-        g.isfinite().all() and g.abs().max() > 0
-        for g in (dx[:, :4], dx[:, 4:], *dm.T, *grads)
+        g.isfinite().all() and g.abs().max() > 0 for g in (dx[:, :5], *dm.T, *grads)
     ):
         raise ValueError("Nonfinite or disconnected deployment path")
     return dict(
         points=len(x),
         tensors=len(grads),
-        physical=dx[:, :4].norm().item(),
-        appearance=dx[:, 4:].norm().item(),
+        physical=dx[:, :5].norm().item(),
+        appearance=dx[:, 5:].norm().item(),
         marks=dm.norm(dim=0).tolist(),
     )
 
