@@ -1,145 +1,147 @@
 # SERVE
 
-[train.py](train.py) fits a conditional normal model for STU LiDAR returns.
-[prepare.py](prepare.py) fixes the host, split and evaluation protocol.
-Detector initialization, optimization, checkpoint selection, calibration
-and evaluation use only STU. The frozen LitePT host in `assets/host.pt`
-has nuScenes pretraining history and prior STU adaptation. The STU-only
-claim applies to the detector data pipeline. Host exposure includes the
-normal probe sequence. No external dataset or devkit is needed.
+The active detector in [train.py](train.py) estimates joint normal support on
+LiDAR surfaces. The STU-only data pipeline uses the frozen LitePT host in
+[prepare.py](prepare.py), with historical nuScenes pretraining and STU
+adaptation. No external data, legacy detector, anomaly teacher or historical
+scores enter the fit, training objective or inference. Historical models
+remain controls. No trained replacement has been promoted.
 
-## A data-dependent starting point
+## What the decision measures
 
-The detector fits sufficient statistics of all 38,189,873 eligible returns
-from 315 STU 206 training frames. No old detector, handcrafted anomaly
-scores or pseudo-outliers enter the fit.
+For each observed return, X contains its unit direction, log range,
+local RMS plane error and the mean native features of an outer neighborhood.
+The inner patch provides two measurements M.
 
-- C is formed from the query direction, the nearest occupied angular scale
-  and the mean over all occupied scales. Split azimuth and sine of elevation
-  alternately to form equal-solid-angle regions. Each occupied child gets
-  one vote. A query leaf and repeated observations on it are excluded before
-  context aggregation. The full-scan semantic host can see the center.
-- G is log range. F is the 72-dimensional host feature. L contains the
-  19 native logits. The host vocabulary defines a discrete explanation K.
-  Each K describes a continuous Gaussian distribution over (G,F,L), with
-  its own location and shared within-class covariance factors. This can
-  express different plausible classes in one context. It does not resolve
-  multiple within-class modes with identical context.
-- Accumulate first and second moments in double precision. For STU labels
-  with a mapping, constrain responsibility to the admissible set. Other
-  inliers have soft responsibilities from the frozen host at initialization
-  and no fine-label loss during training. This preserves native knowledge
-  without requiring historical templates. The class indicator second
-  moment uses the diagonal of the responsibilities.
-- Solve standardized least squares for the context effects and class
-  intercepts. A Schur complement gives the slope of appearance with
-  respect to range residuals. Estimate full within-block residual covariance
-  separately for F and L. The model assumes conditional independence of
-  those two blocks given C, K and G, an approximation because the same host
-  supplies both. A numerical diagonal floor protects Cholesky factorization.
-- Two trainable residual networks start at the same deterministic cosine
-  basis. Their difference starts at zero, preserving the fitted means,
-  relative scales and class frequencies. Both receive gradients. They
-  subsequently adjust the context-dependent means, scales and mixing
-  weights. The analytic regression, class offsets, priors and range slopes
-  also learn. Input units and baseline covariance factors stay fixed.
+* Mean strongest native logit minus the mean over all classes measures contrast.
+* Mean strongest logit retains absolute support even when all logits fall together.
 
-## Training and detection
+Both averages use the same patch. The inner patch
+includes the query and ceil(log N) metric neighbors for N observed returns,
+capped at N. The next equally sized group supplies contextual features.
+If no such returns exist, its descriptor is zero. The neighborhoods use
+disjoint slots. The host still processes the entire scan. The plane error
+conditions template predictions without requiring rough surfaces to be
+abnormal. These neighborhood and measurement choices are fixed assumptions.
+No Gaussian filter, region threshold or
+post hoc score correction is applied.
 
-The generative objective factors as
+The two measurements share the same winning logit. Estimate their leading
+principal direction w in native log units from all fit returns, oriented
+toward increasing support. Both coefficients must be positive. The model
+evaluates the observed scalar U = w' M. Fixing this event definition during
+training prevents the network from changing the comparison target. The
+projection can miss deviations orthogonal to w.
+
+For each normal semantic template k, the network predicts a routing
+probability q and a conditional logistic CDF F. The deployment score is
 
 ```text
-p(K,G,F,L | C) = p(K | C) p(G | K,C) p(F | G,K,C) p(L | G,K,C).
+P(t | X) = sum_k q(k | X) F_k(t | X)
+S = -log P(U | X)
 ```
 
-Minimize the negative log marginal likelihood of (G,F,L), plus the
-negative log posterior mass of allowed classes where labels exist.
-Together these terms give the negative log likelihood restricted to
-permitted explanations. No anomaly labels or old detector scores enter
-the objective.
+P is the modeled probability of a normal observation having support at
+most t. All templates may assign very low support simultaneously. No
+uniform vote floor constrains the score. The conditional lower tail is
+not a calibrated anomaly probability.
 
-For detection, infer q(k) = p(k | F,G,C) without feeding the native logits
-into this step. A shared backbone still correlates F with L. Treat this
-latent label as one observation of local class proportions. With a
-uniform Dirichlet prior, the predictive probability of class k for a new
-observation is π(k) = (1+q(k))/(K+1), where K here denotes the vocabulary
-size. This explicitly limits the influence of a potentially overconfident
-feature model. It assumes one vote per return, regardless of feature width.
+The evidence export contains both measurements, their projected terms,
+template probabilities, CDFs, posterior responsibilities and two additive
+costs. With r equal to the normalized summands of P, the first cost is the
+posterior mean of negative log support. The second is KL(r || q). Their
+sum is the deployed score before float32 serialization. This identity
+explains the computation without establishing causal importance.
 
-The native logits are log prototype supports. Compare the weighted arithmetic
-mean of prototype supports to their geometric mean. If all classes have
-equal support, the ratio is one. Common shifts of the logits cancel.
+## Normal supervision
 
-```text
-c_k = L_k − mean(L)
-S = −log sum_k π(k) exp(c_k)
-r_k = π(k) exp(c_k + S)
-S = −sum_k r_k c_k + KL(r || π)
-```
+STU 206 provides 315 fit scans, with every eligible binary inlier included.
+Frames ending in 9 are 35 held-out normal probes for this detector. The
+frozen host saw sequence 206. STU 201 provides only the fixed 32 calibration
+frames. Keep Dev-192 for development evaluation. Neither calibration nor
+development labels contribute gradients. Raw scans supply context. Explicit
+anomalies are rejected in the fit loader. Unmapped inliers contribute to
+normal modeling and receive no invented fine label.
 
-High scores mean weak relative class support. Scores can be negative.
-The decomposition gives the semantic evidence and the change of explanation.
-This is a support ratio. It is not a calibrated probability of an anomaly.
-The ratio ignores a common drop in all class supports and can miss an
-anomaly with a confident native prediction.
+The analytic fit accumulates double-precision class moments over all fit
+points. A mapped point restricts initial responsibility to its admissible
+classes. Other points use soft native responsibilities. A shared-covariance
+linear discriminant initializes physical routing. The projected support uses
+moment-matched logistic distributions per class with a pooled scale.
+The outer feature columns start neutral in the linear gate. Their weights
+and the two residual branches have live gradients. This avoids conditioning
+the initial class prior on the host prediction being scored.
+Two residual networks start with
+identical deterministic cosine bases, so their initial correction cancels.
+Training can change routing and template locations and scales jointly.
 
-The scoring role of geometry is deliberately bounded. Compared with uniform
-class weights the ratio changes by a factor between K/(K+1) and 2K/(K+1).
-For 19 classes, the learned term can change a point score by at most 0.642
-in absolute value. The semantic host therefore supplies much of the starting
-signal. A matched uniform-prior ablation would be needed to attribute an
-AP gain to the learned verifier. The generative logit head supplies training
-supervision and does not set class-specific rejection thresholds.
+A fixed reference set supplies comparison levels for normal supervision.
+Select one real measurement vector per fit scan with a deterministic
+stratified within-scan index. These 315 integration nodes do not define
+template counts, alarm thresholds or inference inputs. Draw a level t
+independently for each query, excluding its own fit scan. The event is
+whether U is at most the projected reference level t. Its probability is exactly P(t | X)
+above. No normal return is assigned a synthetic anomaly label.
 
-Pool point scores by a Gaussian kernel on the nearest metric returns
-including the query. The neighborhood size is 1 + ceil(log N), capped at
-the scan size, with median distance as local bandwidth. This fixed spatial
-assumption smooths isolated errors and can dilute small objects. Applying
-the same averaging to both components preserves their sum. Neither the
-spatial kernel nor the Dirichlet prior is tuned on anomaly labels.
+Optimize the binary log loss for the observed event plus the negative log
+posterior mass of permitted semantic templates given that outcome, where
+mapped. Their sum is the joint negative log probability of the observed
+event and the available label constraint. Evaluate both logistic tails in log space to avoid cancellation.
+The log score is proper for these comparisons. Finite comparison levels
+and within-class assumptions limit identification in extreme tails.
+Improved normal prediction does not guarantee improved anomaly ranking.
 
-## STU training and evaluation
+Each scan gets one AdamW update using all eligible points in blocks of
+16,384. Use learning rate 0.0001, zero weight decay and unit gradient
+clipping. Reference draws vary by epoch and fit scan. Validation reuses
+the same draws every epoch. Retain a checkpoint only when both the event
+and joint validation losses decrease from the incumbent. Start with the
+analytic state, stop at the first non-improvement or three epochs, and
+store the best state in `model.pt` and resumable stream in `last.pt`.
 
-Set `STU_ROOT` if the scans are outside `~/Data/STU`. Every epoch uses
-each native training scan exactly once. STU 206 frames ending in 9 are
-held out for normal validation (35 frames). STU 201 supplies only the
-fixed 32 calibration frames. Dev-192 supplies development metrics.
-No probe or calibration gradients, external replay or sparse training
-views are used. The density diagnostic only subsamples a held-out STU scan.
+## Commands
 
-One AdamW step averages the restricted loss over all eligible points in
-one scan. Blocks of 16,384 bound memory and include the last partial
-block. Use zero weight decay, unit gradient clipping and learning rate
-0.0001. Select by point-weighted validation marginal NLL, starting with
-the initial state. Stop at the first non-improving epoch or after three
-epochs. Keep the best state in `model.pt` and resume from `last.pt`.
-Checkpoint selection has no access to anomaly labels.
-
-## Start and resume
-
-Run at the repository root. The local `assets/runs/support-init/initial.pt`
-already contains the analytic fit. Only on a new checkout, rebuild it with
-the normal data, frozen host and project CUDA environment. Each command
-requires a new output directory unless resuming explicitly.
+Use the project CUDA environment and [requirements.txt](requirements.txt).
+Set `STU_ROOT` if the data are outside `~/Data/STU`. Use fresh output
+directories except for an explicit resume. To rebuild the initialization
+and check backward passes without creating an optimizer, run
 
 ```bash
-python train.py check assets/runs/support-init --check 12
+python train.py check assets/runs/shared-init --check 12
 python -m unittest discover -s tests
 ```
 
-To repeat the check on the existing checkpoint, use
-`python train.py check assets/runs/evidence-check --checkpoint assets/runs/support-init/initial.pt --check 12`.
-Neither check creates an optimizer. Use a fresh destination for the report.
-
-To train and then compare against the historical detector, run
+If the initialization already exists, pass
+`--checkpoint assets/runs/shared-init/initial.pt` to `check` in a fresh directory.
+To evaluate the initialization, run
 
 ```bash
-python train.py train assets/runs/support --checkpoint assets/runs/support-init/initial.pt --epochs 3 --seed 207
-python prepare.py evaluate assets/runs/support-trained-dev --checkpoint assets/runs/support/model.pt --parent assets/runs/reliability-207-dev
+python prepare.py evaluate assets/runs/shared-dev --checkpoint assets/runs/shared-init/initial.pt --parent assets/runs/reliability-207-dev
 ```
 
-To resume an interrupted run, replace the checkpoint argument and its
-path with `--resume` and keep the original training options.
+Training is a separate operation. For an authorized training run, use
+
+```bash
+python train.py train assets/runs/cdf --checkpoint assets/runs/shared-init/initial.pt --epochs 3 --seed 207
+python prepare.py evaluate assets/runs/cdf-trained-dev --checkpoint assets/runs/cdf/model.pt --parent assets/runs/reliability-207-dev
+```
+
+For an interrupted training run, replace the checkpoint argument and
+path with `--resume` while keeping the same directory and options.
+
+## Evidence required before claiming completion
+
+| Requirement | What the current checks can establish |
+| --- | --- |
+| Single active detector and STU-only fitting | One training path, no external loader. Frozen host history disclosed above. |
+| No inherited anomaly targets | Analytic moments use only real STU inliers, mapped labels and native outputs. |
+| Learnable joint score | The same conditional CDF is evaluated at reference levels in the loss and at the observation in deployment. Both computational graphs are checked. |
+| Physical and appearance inputs | Context channels and physical surface errors enter the decision. Permutations below test context on held-out normals. |
+| Explainability | Three marginal costs plus a template redistribution cost reproduce each score. Monotone projected support and the logistic family remain assumptions. |
+| Native identity | Paired evaluator checks all native logits, semantic predictions and slot IDs. |
+| Convergence and checkpoint quality | Unverified until training. No validation proxy guarantees AP. |
+| Full contribution and robustness | A gradient is not a controlled gain. Matched component comparisons and repeated training remain necessary. |
+| Protected operating points and AP target | Require paired full evaluation and independent confirmation. No deployment promotion from a zero-update check. |
 
 ## Predict a scan
 
@@ -150,59 +152,75 @@ source .venv/bin/activate
 python train.py predict SCAN.bin OUTPUT.scores --native-output OUTPUT.npz
 ```
 
-Before training, pass `--checkpoint assets/runs/support-init/initial.pt`
-to predict with the initialized detector. After training the default
-is `assets/runs/support/model.pt`. The score file contains one float32 per
-slot, zero for absent returns. The optional NPZ includes original slot
-IDs, native logits, semantics and pooled scores. The two columns of
-`components` give negative semantic contrast and explanation shift. Point-level
-quantities include `point_score`, `point_components`, `normal_weights` (q),
-`contrast`, `template` (highest r), `responsibility` (its mass),
-`expected_log_range` and `expected_appearance`. Neighbor rows index observed
-returns, not raw slots. Their weights reproduce the pooled score.
+Before training, supply `--checkpoint assets/runs/shared-init/initial.pt`.
+The default after training is `assets/runs/cdf/model.pt`. Outputs include
+one float32 score per original slot with zeros at absent returns. The NPZ
+stores slot IDs, unchanged native logits and semantics, and the decomposition.
 
-## Initialization evidence
+## Zero-update evidence
 
-All 35 normal probes are excluded from the detector fit. Values below
-are point-weighted. Geometry and logit errors use standardized coordinates.
-The logit prediction sees the measured range and native features. Native
-features share a host with logits, so this is not independent perception.
+The previous uniform-weight control keeps the same frozen host and spatial
+aggregation as predictive-evidence. The latter gains 1.241 AP points
+(paired sequence interval 0.527 to 2.624) and one strict scan-instance.
+This comparison does not isolate the new detector's mechanisms.
 
-| Normal criterion | Reference | Analytic initialization |
+The new initialization uses 38,189,873 normal points.
+The fitted projection in (contrast, absolute support) order is
+(0.91741807, 0.39792473). These are measured coefficients, never hardcoded.
+The fit took 208.7 seconds. Including input, the
+11 post-warmup backward checks averaged 1.069 s per scan on the RTX 5080
+Laptop GPU. The check allocated up to 2.43 GB
+of CUDA tensors. Optimizer time remains unmeasured.
+The check at `assets/runs/shared-init/check.json` reached
+88 tensors in the training objective and
+88 in the deployed score. No parameters
+were updated. Normal-probe results use all 4,255,716 eligible observations
+with the same levels and targets across interventions. Shuffle only the
+specified input columns within each scan. Keeping all marks fixed
+isolates context sensitivity, not the value of the full modality.
+
+| Probe | Event NLL | Conditional label NLL per point |
 | --- | ---: | ---: |
-| Joint NLL vs independent unit Gaussian | 130.4525 | 18.6875 |
-| Log-range MSE vs training mean | 1.0101 | 0.1208 |
-| Native logit MSE vs training mean | 1.0019 | 0.1945 |
-| Label NLL vs uniform on mapped rows | 2.9444 | 2.1823 |
+| Intact | 0.467630 | 0.792493 |
+| Shuffled outer features | 0.467630 | 0.792493 |
+| Shuffled physical context | 0.555593 | 2.928100 |
 
-All three new scoring variants used identical weights. The final scoring
-method followed inspection of earlier development results. These values
-are adaptive development evidence.
+At initialization, shuffling outer features is a negative control for
+the neutral residual branches. Direct semantic measurements remain active.
+The historical signed logistic plane baseline assigned mass to negative RMS errors.
+Across the top ceil(N/10000) scores in each probe scan, its geometry term
+accounted for 87.02% of total cost.
+The lognormal replacement gives 49.29%.
+These diagnostics use only held-out normal scans. The lognormal detector
+still failed on Dev-192. Its strict budget found no anomaly. That failure
+motivated the contextual model. Its conditional independence assumption
+was questionable given a 0.888 correlation between the two measurements
+across the 315 normal comparison levels. The shared-axis candidate
+addresses this dependence. All development comparisons are adaptive.
+The active score no longer treats scatter as a negative mark.
 
-The STU-only check in `assets/runs/stu-check/check.json` reached all
-88 parameter tensors (6,433,380 trainable scalars)
-with zero updates. Peak CUDA allocation for the backward checks was
-3.18 GB. The single-frame normal density probe
-matched 124,741 slots. Correlation was 0.8170
-and median absolute shift was 0.2857. Maximum
-accounting discrepancy before float32 storage was 5.33e-15.
-This diagnostic cannot establish robustness on real sparse sensors.
-
-After warm-up, backward checks including input averaged 1.369 s per
-scan on an RTX 5080 Laptop GPU. This projects to 7.2 minutes
-per epoch before optimizer, validation and checkpoint overhead.
-
-## Paired Dev-192 results
+## Complete Dev-192
 
 | Detector | AP (%) | AUROC (%) | FPR95 (%) | Strict points | Strict scan-instances |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Reliability 207 | 52.076 | 98.636 | 7.132 | 3990 | 131 |
-| Prior angular initialization | 0.149 | 67.653 | 80.875 | 0 | 0 |
-| class-specific | 0.260 | 83.905 | 71.744 | 0 | 0 |
-| support | 0.028 | 25.500 | 99.963 | 0 | 0 |
-| predictive-evidence | 7.232 | 97.413 | 14.077 | 441 | 32 |
+| Predictive evidence | 7.232 | 97.413 | 14.077 | 441 | 32 |
+| uniform | 5.992 | 97.327 | 12.783 | 404 | 31 |
+| surface-cdf | 0.048 | 52.832 | 99.470 | 0 | 0 |
+| context-cdf | 1.347 | 94.594 | 21.968 | 96 | 9 |
+| shared-cdf | 2.173 | 95.374 | 20.001 | 153 | 13 |
 
-See [results.tsv](results.tsv) for runtimes and artifact locations.
-The historical weights in `assets/runs/reliability-207` require revision
-`8cad115`. No new checkpoint is promoted by these zero-update measurements.
-A change in normal likelihood does not demonstrate improved AP.
+The shared-axis initialization loses 5.059 AP points versus predictive
+evidence (95% paired sequence interval -9.843 to -1.962). It retains 11
+of the previous 32 strict scan-instances, gains 2 and loses 21. Its
+strict recall delta is -3.408 percentage points (interval -6.821 to
+-0.735). See the local `assets/runs/shared-dev/paired-evidence.json`.
+The working code is a research candidate only. This result fails the
+performance requirement. Training has not started.
+
+See [results.tsv](results.tsv) for additional budgets, checkpoint identities
+and paired artifacts. Repeated development use precludes a blind-test claim.
+To reproduce predictive evidence, use revision cec6df6 with
+`assets/runs/support-init/initial.pt`. For Reliability 207, use 8cad115
+with `assets/runs/reliability-207/model.pt`. A new score or
+gradient check cannot demonstrate trained improvement or the 70% target.
