@@ -35,9 +35,9 @@ class FieldTests(unittest.TestCase):
         planar = train.p.PointObservations(
             xyz, self.obs.ids, self.obs.features, self.obs.logits, self.obs.vocabulary
         )
-        _, marks, _ = train.observations(planar, np.arange(len(xyz)))
-        self.assertTrue((marks[:, 2] == 0).all())
-        self.assertTrue((self.batch[1][:, 2] < 0).all())
+        context, _, _ = train.observations(planar, np.arange(len(xyz)))
+        self.assertTrue((context[:, 4] == 0).all())
+        self.assertTrue((self.batch[0][:, 4] > 0).all())
         decreased = train.p.PointObservations(
             self.obs.xyz,
             self.obs.ids,
@@ -50,20 +50,12 @@ class FieldTests(unittest.TestCase):
 
     def test_cdf_likelihood_and_complement(self):
         from scipy.special import expit
-        from scipy.stats import lognorm
 
         x, marks, logits = self.batch
         with torch.no_grad():
             prior, loc, width = self.model.template(x)
             threshold = marks.roll(1, 0)
-            cdf = expit(
-                ((threshold[:, None, :2] - loc[:, :, :2]) / width[:, :, :2]).numpy()
-            ).prod(2)
-            cdf *= lognorm.sf(
-                -threshold[:, None, 2].numpy(),
-                s=width[:, :, 2].numpy(),
-                scale=(-loc[:, :, 2]).exp().numpy(),
-            )
+            cdf = expit(((threshold[:, None] - loc) / width).numpy()).prod(2)
             event = (marks <= threshold).all(1).numpy()
             self.assertTrue(event.any() and not event.all())
             mass = prior.exp().numpy() * np.where(event[:, None], cdf, 1 - cdf)
@@ -102,9 +94,7 @@ class FieldTests(unittest.TestCase):
         x, marks, _ = self.batch
         prior, mean, width = self.model.template(x)
         direct = torch.stack([marks[valid].mean(0) for valid in self.labels.T])
-        raw = mean.detach().clone()
-        raw[:, :, 2] = -torch.exp(-mean[:, :, 2] + width[:, :, 2].square() / 2)
-        torch.testing.assert_close(raw, direct.expand_as(mean), rtol=1e-6, atol=1e-7)
+        torch.testing.assert_close(mean, direct.expand_as(mean), rtol=1e-6, atol=1e-7)
         torch.testing.assert_close(
             prior.exp().sum(1), torch.ones(len(x), dtype=torch.double)
         )
@@ -120,13 +110,31 @@ class FieldTests(unittest.TestCase):
         ]
         for objective in objectives:
             grads = torch.autograd.grad(objective, tuple(m.parameters()))
+            # The outer context starts neutral but its weights receive
+            # gradients from both the deployed score and the fitted objective.
+            gate_grad = dict(zip(dict(m.named_parameters()), grads))["gate.weight"]
+            self.assertGreater(gate_grad[:, 5:].norm(), 0)
             for g in grads:
                 self.assertTrue(g.isfinite().all() and g.abs().max() > 0)
         x, marks, logits = self.batch
         x = x.detach().requires_grad_()
         grad = torch.autograd.grad(m((x, marks, logits)).sum(), x)[0]
         self.assertGreater(grad[:, :4].norm(), 0)
-        self.assertGreater(grad[:, 4:].norm(), 0)
+        self.assertGreater(grad[:, 4].norm(), 0)
+        torch.testing.assert_close(
+            grad[:, 5:], torch.zeros_like(grad[:, 5:]), rtol=0, atol=0
+        )
+
+    def test_outer_context_excludes_the_query(self):
+        rows = np.array([0])
+        altered = self.obs.features.clone()
+        altered[0] += 100
+        other = train.p.PointObservations(
+            self.obs.xyz, self.obs.ids, altered, self.obs.logits, self.obs.vocabulary
+        )
+        before = train.observations(self.obs, rows)
+        after = train.observations(other, rows)
+        torch.testing.assert_close(before, after, rtol=0, atol=0)
 
     def test_complete_block_coverage(self):
         indices = torch.arange(38117)
