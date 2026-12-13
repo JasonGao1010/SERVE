@@ -13,96 +13,8 @@ from scipy.spatial import cKDTree
 
 import prepare as p
 
-KIND = "class-conditional-support"
-DEFAULT_CHECKPOINT = p.ROOT / "assets/runs/support/model.pt"
-
-
-def directions(xyz):
-    x = xyz.astype(np.float64)
-    depth = np.linalg.norm(x, axis=1)
-    if not np.all(np.isfinite(depth) & (depth > 0)):
-        raise ValueError("Expected positive finite ranges")
-    return np.round(x / depth[:, None], 6), np.log(depth)
-
-
-def angular_context(xyz, rows, device):
-    """Leave out a direction in a fixed equal-solid-angle binary partition.
-
-    Azimuth and sin(elevation) have constant solid-angle Jacobian. Split
-    alternately in these coordinates. The same cell has identical boundaries
-    on sparse and dense sensors. Average occupied children equally at each
-    split, without treating unobserved directions as zero-range samples.
-    """
-    axes, log_range = directions(xyz)
-    rays, inverse = np.unique(axes, axis=0, return_inverse=True)
-    selected = inverse[rows]
-    target = torch.as_tensor(axes[rows], device=device, dtype=torch.float32)
-    # Angular quantization is finer than the input direction rounding.
-    azimuth = np.arctan2(rays[:, 1], rays[:, 0]) / (2 * np.pi) + 0.5
-    uv = np.column_stack((azimuth % 1, (rays[:, 2] + 1) / 2))
-    bits = 26
-    grid = np.minimum((uv * (1 << bits)).astype(np.int64), (1 << bits) - 1)
-    code = np.zeros(len(grid), np.int64)
-    for bit in range(bits):
-        code |= ((grid[:, 0] >> bit) & 1) << (2 * bit + 1)
-        code |= ((grid[:, 1] >> bit) & 1) << (2 * bit)
-    avg = np.bincount(inverse, weights=log_range) / np.bincount(inverse)
-    values = np.column_stack((rays, avg, rays**2, avg**2))
-    order = code.argsort()
-    keys, start, counts = np.unique(code[order], return_index=True, return_counts=True)
-    values = np.add.reduceat(values[order], start, axis=0) / counts[:, None]
-    index = np.searchsorted(keys, code[selected])
-    levels = []
-    for bit in range(2 * bits):
-        if len(keys) == 1:
-            break
-        # Sorted binary cell ids can have at most one adjacent sibling.
-        paired = np.flatnonzero((keys[1:] >> 1) == (keys[:-1] >> 1))
-        keys = keys >> 1
-        if not len(paired):
-            continue
-        sibling = np.full(len(keys), -1, dtype=np.int64)
-        sibling[paired] = paired + 1
-        sibling[paired + 1] = paired
-        other = sibling[index]
-        valid = other >= 0
-        if valid.any():
-            moments = values[other]
-            spread = np.sqrt(np.maximum(0, moments[:, 4:] - moments[:, :4] ** 2))
-            # Sqrt solid angle, not the number of laser returns, defines scale.
-            scale = math.sqrt(4 * math.pi / 2 ** (2 * bits - bit))
-            feature = np.column_stack(
-                (
-                    moments[:, :3] - axes[rows],
-                    moments[:, 3],
-                    spread[:, 3],
-                    np.full(len(rows), scale),
-                    spread[:, :3],
-                )
-            ).astype(np.float32)
-            feature[~valid] = 0
-            levels.append(feature)
-        values[paired] = (values[paired] + values[paired + 1]) / 2
-        keep = np.ones(len(keys), dtype=bool)
-        keep[paired + 1] = False
-        index = keep.cumsum()[index] - 1
-        values, keys = values[keep], keys[keep]
-    if not levels:
-        levels.append(np.zeros((len(rows), 9), np.float32))
-    return (
-        target,
-        torch.as_tensor(np.stack(levels, 1), device=device),
-        torch.as_tensor(log_range[rows], device=device, dtype=torch.float32),
-    )
-
-
-def observations(obs, rows):
-    axis, regions, z = angular_context(obs.xyz, rows, obs.features.device)
-    return (
-        axis,
-        regions,
-        torch.cat((z[:, None], obs.features[rows], obs.logits[rows]), 1),
-    )
+KIND = "surface-cdf"
+DEFAULT_CHECKPOINT = p.ROOT / "assets/runs/cdf/model.pt"
 
 
 def orthogonal(matrix, shift=0):
@@ -130,119 +42,99 @@ class Residual(nn.Module):
         return x + self.net(x)
 
 
-def predictors(axis, regions):
-    """A range-blind design. Include the closest occupied scale and all-scale moments."""
-    valid = regions[:, :, 5] > 0
-    first = valid.long().argmax(1)
-    local = regions[torch.arange(len(first), device=first.device), first]
-    weight = valid.float() / valid.sum(1, keepdim=True).clamp_min(1)
-    pooled = (weight[:, :, None] * regions).sum(1)
-    return torch.cat((axis, local, pooled), 1)
+def observations(obs, rows):
+    """Measure a local surface before scoring. No scores are spatially filtered.
 
-
-def moments(x, y, allowed):
-    """Complete-data sufficient statistics. A missing fine label is never a hard assignment."""
-    k = allowed.shape[1]
-    x, y = x.double(), y.double()
-    # On unlabeled rows, distribute mass over the native posterior. A mapped
-    # class set restricts this allocation without introducing a new label.
-    mask = allowed | ~allowed.any(1, keepdim=True)
-    weights = y[:, -k:].masked_fill(~mask, -torch.inf).softmax(1)
-    block = torch.cat((x, weights, y), 1)
-    gram = block.T @ block
-    # Each observation belongs to ONE latent mode. E[ee'] is diagonal.
-    gram[x.shape[1] : -y.shape[1], x.shape[1] : -y.shape[1]] = torch.diag(
-        weights.sum(0)
+    The patch includes the query and logarithmically many metric neighbors
+    (a connectivity-scale neighborhood, not an estimated object boundary).
+    Surface quality is minus RMS orthogonal plane error in metres. Higher
+    values of every coordinate mean stronger observed support.
+    """
+    xyz = obs.xyz
+    device = obs.features.device
+    if not len(xyz) or not len(rows):
+        raise ValueError("Empty surface")
+    radius = np.linalg.norm(xyz[rows].astype(np.float64), axis=1)
+    if not np.all(np.isfinite(radius) & (radius > 0)):
+        raise ValueError("Invalid return range")
+    count = min(len(xyz), 1 + math.ceil(math.log(len(xyz))))
+    ids = cKDTree(xyz).query(xyz[rows], k=list(range(1, count + 1)), workers=p.THREADS)[
+        1
+    ]
+    # Tied duplicate locations must not displace the query itself.
+    missing = ~(ids == np.asarray(rows)[:, None]).any(1)
+    ids[missing, -1] = np.asarray(rows)[missing]
+    index = torch.as_tensor(ids, device=device)
+    points = torch.as_tensor(xyz, device=device, dtype=torch.float64)[index]
+    delta = points - points.mean(1, keepdim=True)
+    cov = delta.transpose(1, 2) @ delta / count
+    # Batched CUDA eigensolvers for tiny matrices can synchronize per patch.
+    eigen = np.linalg.eigvalsh(cov.cpu().numpy())
+    quality = -torch.as_tensor(eigen[:, 0].clip(min=0) ** 0.5, device=device)
+    logits = obs.logits.double()
+    strongest = logits.amax(1)
+    contrast = strongest - logits.mean(1)
+    marks = torch.stack((contrast[index].mean(1), strongest[index].mean(1), quality), 1)
+    geometry = np.column_stack((xyz[rows] / radius[:, None], np.log(radius)))
+    x = torch.cat(
+        (
+            torch.as_tensor(geometry, device=device, dtype=torch.float32),
+            obs.features[rows],
+        ),
+        1,
     )
+    return x, marks, obs.logits[rows]
+
+
+def moments(x, marks, logits, allowed):
+    """Accumulate class masses and joint second moments over normal queries."""
+    mask = allowed | ~allowed.any(1, keepdim=True)
+    weights = logits.double().masked_fill(~mask, -torch.inf).softmax(1)
+    block = torch.cat((weights, x.double(), marks.double()), 1)
+    gram = block.T @ block
+    k = weights.shape[1]
+    gram[:k, :k] = torch.diag(weights.sum(0))
     return gram
 
 
-def normal_equations(gram, k, d):
-    """Solve the shared context regression with an intercept per normal class.
-
-    Schur complements give the conditional effect of measured log range
-    on appearance. No gradient steps or fitting of anomaly scores.
-    """
-    gram = gram.cpu().double()
-    n = len(gram) - k - d
-    counts = gram.diagonal()[n : n + k]
-    if not (counts > 0).all():
-        raise ValueError("Missing normal class mass")
-    size = counts.sum()
-    center = gram[n : n + k].sum(0) / size
-    variance = (gram.diagonal() / size - center.square()).clamp_min(0)
-    unit = variance.sqrt()
-    unit[unit == 0] = 1
-    # Normalize the design to make the least squares solution independent
-    # of coordinate units. Class indicators sum to the intercept.
-    transform = torch.eye(len(gram), dtype=gram.dtype)
-    for ids in (slice(None, n), slice(n + k, None)):
-        transform[n : n + k, ids] = -center[ids]
-        transform[:, ids] /= unit[ids]
-    gram = transform.T @ gram @ transform / size
-    rhs = gram[:-d, -d:]
-    coeff = torch.linalg.lstsq(gram[:-d, :-d], rhs, driver="gelsd").solution
-    cov = gram[-d:, -d:] - rhs.T @ coeff
-    cov = (cov + cov.T) / 2
-    if cov[0, 0] <= 0:
-        raise ValueError("Unidentifiable physical residual")
-    slope = cov[1:, 0] / cov[0, 0]
-    cov[1:, 1:] -= slope[:, None] * cov[0, 1:][None, :]
-
-    # Separate covariance blocks allow inference of the latent class
-    # using geometry and features before conditioning on the native logits.
-    def factor(mat):
-        eye = torch.eye(len(mat), dtype=mat.dtype)
-        floor = torch.finfo(torch.float32).eps * mat.diag().mean().clamp_min(1)
-        return torch.linalg.cholesky(mat + floor * eye)
-
-    return dict(
-        x_origin=center[:n],
-        x_unit=unit[:n],
-        origin=center[-d:],
-        unit=unit[-d:],
-        offset=coeff[n:],
-        regression=coeff[:n],
-        prior=(counts / size).log(),
-        slope=slope,
-        range_std=cov[0, 0].sqrt(),
-        feature_chol=factor(cov[1:-k, 1:-k]),
-        logit_chol=factor(cov[-k:, -k:]),
-    )
-
-
 class SERVE(nn.Module):
-    """A normal class generates a continuous joint range/appearance template."""
+    """Conditional joint CDF of observed surface support, mixed over semantic templates."""
 
-    def __init__(self, features, classes, width=256, depth=6):
+    def __init__(self, features, classes, references, width=256, depth=6):
         super().__init__()
-        self.config = dict(features=features, classes=classes, width=width, depth=depth)
+        self.config = dict(
+            features=features,
+            classes=classes,
+            references=references,
+            width=width,
+            depth=depth,
+        )
         self.classes = classes
-        d = 1 + features + classes
-        for name, n in (("x_", 21), ("", d)):
-            self.register_buffer(name + "origin", torch.zeros(n))
-            self.register_buffer(name + "unit", torch.ones(n))
-        self.offset = nn.Parameter(torch.zeros(classes, d))
-        self.regression = nn.Parameter(torch.zeros(21, d))
-        self.prior = nn.Parameter(torch.zeros(classes))
-        self.slope = nn.Parameter(torch.zeros(d - 1))
-        self.register_buffer("range_std", torch.ones(()))
-        self.register_buffer("feature_chol", torch.eye(features))
-        self.register_buffer("logit_chol", torch.eye(classes))
+        d = features + 4
+        self.register_buffer("center", torch.zeros(d))
+        self.register_buffer("unit", torch.ones(d))
+        self.register_buffer(
+            "thresholds", torch.zeros(references, 3, dtype=torch.float64)
+        )
+        self.gate = nn.Linear(d, classes)
+        self.location = nn.Parameter(torch.zeros(classes, 3))
+        self.log_scale = nn.Parameter(torch.zeros(classes, 3))
 
-        # Antisymmetric initialization gives exactly zero correction while
-        # allowing every layer to receive gradients at the first backward.
+        # Two deterministic residual branches start with zero correction.
+        # The output predicts class odds and conditional location/scale per class.
         def branch():
             return nn.Sequential(
-                nn.Linear(21, width),
+                nn.Linear(d, width),
                 *[Residual(width) for _ in range(depth)],
                 nn.LayerNorm(width),
-                nn.Linear(width, classes + 2 * d),
+                nn.Linear(width, classes * 7),
             )
 
         self.plus = branch()
         self.minus = branch()
         with torch.no_grad():
+            self.gate.weight.zero_()
+            self.gate.bias.zero_()
             for i, (name, v) in enumerate(self.plus.named_parameters()):
                 if v.ndim == 1:
                     v.fill_(1 if name.endswith("weight") else 0)
@@ -253,127 +145,97 @@ class SERVE(nn.Module):
             self.minus.load_state_dict(self.plus.state_dict())
 
     @torch.no_grad()
-    def install(self, gram):
-        for key, value in normal_equations(
-            gram, self.classes, len(self.origin)
-        ).items():
-            getattr(self, key).copy_(value)
-        if not all(torch.isfinite(x).all() for x in self.state_dict().values()):
-            raise ValueError("Nonfinite normal fit")
-
-    def template(self, axis, regions):
-        x = (predictors(axis, regions) - self.x_origin) / self.x_unit
-        change = self.plus(x) - self.minus(x)
-        shift, width, logits = change.split(
-            [len(self.origin), len(self.origin), self.classes], 1
-        )
-        mean = (x @ self.regression + shift)[:, None, :] + self.offset
-        # softplus ratio gives a unit scale at zero without hard clipping.
-        multiplier = F.softplus(width) / math.log(2) + torch.finfo(width.dtype).tiny
-        return mean, multiplier, (self.prior + logits).log_softmax(1)
-
-    def forward(self, batch, allowed=None, explain=False):
-        axis, regions, observed = batch
-        mean, multiplier, prior = self.template(axis, regions)
-        y = (observed - self.origin) / self.unit
-        g = y[:, :1] - mean[:, :, 0]
-        loc = mean[:, :, 1:] + g[:, :, None] * self.slope
+    def install(self, gram, thresholds):
+        """Pooled within-class LDA gate, moment-matched logistic marginals."""
         k = self.classes
-        sigma = multiplier[:, :1] * self.range_std
-        geometry = -0.5 * (g / sigma).square() - sigma.log() - math.log(2 * math.pi) / 2
+        gram = gram.cpu().double()
+        count = gram.diagonal()[:k]
+        if not (count > 0).all():
+            raise ValueError("Missing normal class mass")
+        prior = count / count.sum()
+        avg = gram[:k, k:] / count[:, None]
+        mu = avg[:, :-3]
+        center = prior @ mu
+        second = gram[k:-3, k:-3] / count.sum()
+        unit = (second.diag() - center.square()).clamp_min(0).sqrt()
+        unit[unit == 0] = 1
+        within = (second - mu.T @ (mu * prior[:, None])) / unit[:, None] / unit[None, :]
+        standardized = (mu - center) / unit
+        weight = torch.linalg.lstsq(within, standardized.T, driver="gelsd").solution.T
+        self.gate.weight.copy_(weight)
+        self.gate.bias.copy_(prior.log() - 0.5 * (standardized * weight).sum(1))
+        self.center.copy_(center)
+        self.unit.copy_(unit)
+        self.location.copy_(avg[:, -3:])
+        variance = gram[-3:, -3:].diag() / count.sum() - prior @ avg[:, -3:].square()
+        if not (variance > 0).all():
+            raise ValueError("Degenerate normal marks")
+        self.log_scale.copy_((variance * 3).sqrt().log() - math.log(math.pi))
+        self.thresholds.copy_(thresholds)
+        if not all(torch.isfinite(v).all() for v in self.state_dict().values()):
+            raise ValueError("Nonfinite initialization")
 
-        def likelihood(residual, chol, scale):
-            z = residual / scale[:, None]
-            z = torch.linalg.solve_triangular(
-                chol, z.flatten(0, 1).T, upper=False
-            ).T.reshape_as(z)
-            volume = scale.log().sum(1) + chol.diagonal().log().sum()
-            return (
-                -0.5 * z.square().sum(2)
-                - volume[:, None]
-                - z.shape[-1] * math.log(2 * math.pi) / 2
-            )
+    def template(self, x):
+        z = (x - self.center) / self.unit
+        change = (self.plus(z) - self.minus(z)).reshape(len(x), self.classes, 7)
+        prior = (self.gate(z) + change[:, :, 0]).double().log_softmax(1)
+        scale = self.log_scale.double().exp()
+        location = self.location.double() + scale * change[:, :, 1:4]
+        width = scale * F.softplus(change[:, :, 4:].double()) / math.log(2)
+        return prior, location, width
 
-        a = y[:, None, 1:] - loc
-        feature = likelihood(a[:, :, :-k], self.feature_chol, multiplier[:, 1:-k])
-        joint = prior + geometry + feature
+    def forward(self, batch, allowed=None, *, threshold=None, explain=False):
+        x, marks, _ = batch
+        prior, location, width = self.template(x)
+        query = marks if threshold is None else threshold
+        z = (query[:, None, :] - location) / width
+        log_pass = F.logsigmoid(z)
+        joint = prior + log_pass.sum(2)
+        score = -joint.logsumexp(1)
         if allowed is not None:
-            joint = joint + likelihood(
-                a[:, :, -k:], self.logit_chol, multiplier[:, -k:]
-            )
-            nll = -joint.logsumexp(1)
+            if threshold is None:
+                raise ValueError("Comparison needs an independent threshold")
+            # The complement partitions by the first failing coordinate.
+            # Avoid subtracting nearly equal probabilities in either tail.
+            prefix = F.pad(log_pass[:, :, :-1].cumsum(2), (1, 0))
+            fail = (prefix + F.logsigmoid(-z)).logsumexp(2)
+            event = (marks <= query).all(1)
+            observed = torch.where(event[:, None], joint, prior + fail)
+            nll = -observed.logsumexp(1)
             mask = allowed | ~allowed.any(1, keepdim=True)
-            ce = -joint.log_softmax(1).masked_fill(~mask, -torch.inf).logsumexp(1)
-            return nll.double().sum(), ce.double().sum()
-
-        # Model-relative evidence against a class-neutral observation.
-        # The host returns log prototype support. Subtract its class mean
-        # (log geometric mean support) to remove any common additive offset.
-        # Under a uniform Dirichlet prior on local class proportions, one
-        # latent draw has posterior predictive mass (1+q_k)/(K+1) after
-        # integrating the draw under q. One feature vector and range give
-        # one vote, even if the feature density is extremely concentrated.
-        # This prevents rejection solely because two classifiers disagree.
-        q = joint.double().softmax(1)
-        predictive = torch.full_like(q, 1.0 / k)  # Matched uniform-prior control.
-        logits = observed[:, -k:].double()
-        contrast = logits - logits.mean(1, keepdim=True)
-        log_joint = predictive.log() + contrast
-        score = -log_joint.logsumexp(1)
+            label = -observed.log_softmax(1).masked_fill(~mask, -torch.inf).logsumexp(1)
+            return nll.sum(), label.sum()
         if not explain:
             return score
-        log_r = log_joint + score[:, None]
-        r = log_r.exp()
-        # Exact change of measure for the composite log evidence.
-        costs = torch.stack(
-            (-(r * contrast).sum(1), (r * (log_r - predictive.log())).sum(1)), 1
+        posterior = joint.log_softmax(1)
+        r = posterior.exp()
+        costs = torch.cat(
+            (
+                -(r[:, :, None] * log_pass).sum(1),
+                (r * (posterior - prior)).sum(1, keepdim=True),
+            ),
+            1,
         )
         return dict(
             score=score,
             components=costs,
+            marks=marks,
+            normal_weights=prior.exp(),
+            support=log_pass.exp(),
+            posterior=r,
             template=r.argmax(1),
-            responsibility=r.max(1).values,
-            normal_weights=q,
-            predictive=predictive,
-            contrast=contrast,
-            expected_log_range=(prior.exp() * mean[:, :, 0]).sum(1) * self.unit[0]
-            + self.origin[0],
-            expected_appearance=(q[:, :, None] * loc).sum(1) * self.unit[1:]
-            + self.origin[1:],
+            responsibility=r.amax(1),
         )
 
     def predict(self, obs, *, evidence=None):
         batch = observations(obs, np.arange(len(obs.ids)))
         chunks = [self(b, explain=evidence is not None) for b in blocks(batch)]
-        if evidence is not None:
-            data = {k: torch.cat([x[k] for x in chunks]) for k in chunks[0]}
+        if evidence is None:
+            score = torch.cat(chunks)
+        else:
+            data = {key: torch.cat([v[key] for v in chunks]) for key in chunks[0]}
             score = data.pop("score")
             evidence.update(data)
-        else:
-            score = torch.cat(chunks)
-        # Composite evidence for the local surface. A logarithmically growing
-        # spatial neighborhood uses the per-query median spacing as bandwidth.
-        # Aggregate log support, so a single very confident background point
-        # cannot override all other measurements on the surface.
-        k = min(len(score), 1 + math.ceil(math.log(len(score))))
-        distance, indices = cKDTree(obs.xyz).query(
-            obs.xyz, k=list(range(1, k + 1)), workers=p.THREADS
-        )
-        index = torch.as_tensor(indices, device=score.device)
-        distance = torch.as_tensor(distance, device=score.device)
-        radius = distance.median(1, keepdim=True).values.clamp_min(
-            torch.finfo(distance.dtype).eps
-        )
-        weights = (-0.5 * (distance / radius).square()).softmax(1)
-        if evidence is not None:
-            evidence["point_score"] = score
-            evidence["neighbor_rows"] = index
-            evidence["neighbor_weights"] = weights
-            evidence["point_components"] = evidence["components"]
-            evidence["components"] = (
-                weights[:, :, None] * evidence["components"][index]
-            ).sum(1)
-        score = (weights * score[index]).sum(1)
         return dict(
             score=score, logits=obs.logits, semantic=obs.logits.argmax(1), slots=obs.ids
         )
@@ -399,14 +261,23 @@ def epoch_order(size, seed, epoch):
     return np.random.default_rng([seed, epoch]).permutation(size)
 
 
-def objective(model, sample, backward):
+def objective(model, sample, backward, *, fit_index=None, epoch=0, seed=p.SEED):
     batch, labels = sample
     n = len(labels)
     total = labels.new_zeros(2, dtype=torch.float64)
     if not n or any(len(x) != n for x in batch):
         raise ValueError("Missing observations or targets")
-    for axis, regions, y, allowed in blocks((*batch, labels)):
-        loss = torch.stack(model((axis, regions, y), allowed))
+    # Independent comparison levels from other fit scans. Probe draws are
+    # fixed across epochs and never use probe marks as thresholds.
+    refs = model.thresholds
+    if fit_index is not None:
+        refs = torch.cat((refs[:fit_index], refs[fit_index + 1 :]))
+    rng = np.random.default_rng(
+        [seed, epoch, 0 if fit_index is None else fit_index + 1]
+    )
+    levels = refs[rng.integers(len(refs), size=n)]
+    for x, marks, logits, allowed, level in blocks((*batch, labels, levels)):
+        loss = torch.stack(model((x, marks, logits), allowed, threshold=level))
         total += loss.detach().double()
         if backward:
             (loss.sum() / n).backward()
@@ -465,28 +336,24 @@ def load_model(path=DEFAULT_CHECKPOINT, *, device="cuda"):
     return restore(torch.load(path, map_location="cpu", weights_only=True), device)
 
 
-def fit_normal(stream):
-    total = 0
-    count = 0
-    for x, y, allowed in stream:
-        total = total + moments(x, y, allowed)
-        count += len(y)
-    classes = allowed.shape[1]
-    model = SERVE(y.shape[1] - classes - 1, classes)
-    model.install(total)
-    return model.to(y.device), count
-
-
 @torch.no_grad()
 def initialize(host):
-    def stream():
-        for j, (_, record) in enumerate(p.normal_populations()[0], 1):
-            (axis, regions, y), labels = stu_batch(host, record)
-            yield predictors(axis, regions), y, labels
-            if j % 50 == 0:
-                print("Normal statistics", j, flush=True)
-
-    return fit_normal(stream())
+    fit = p.normal_populations()[0]
+    gram = 0
+    anchors = []
+    count = 0
+    for i, (_, record) in enumerate(fit):
+        (x, marks, logits), allowed = stu_batch(host, record)
+        gram = gram + moments(x, marks, logits, allowed)
+        # One equal-mass quadrature node per fit scan. Stratify the
+        # within-scan rank across scans. All points contribute to the fit.
+        anchors.append(marks[((2 * i + 1) * len(marks)) // (2 * len(fit))].clone())
+        count += len(x)
+        if (i + 1) % 25 == 0:
+            print("Normal statistics", i + 1, flush=True)
+    model = SERVE(x.shape[1] - 4, logits.shape[1], len(fit)).to(x.device)
+    model.install(gram, torch.stack(anchors))
+    return model, count
 
 
 @torch.no_grad()
@@ -549,53 +416,16 @@ def normal_probe(model, host):
     """Independent of the analytic fit. Never update model statistics here."""
     result = []
     for frame, r in p.normal_populations()[1]:
-        batch, labels = stu_batch(host, r)
-        totals = []
-        for ax, c, y, allowed in blocks((*batch, labels)):
-            z = (y - model.origin) / model.unit
-            nll, ce = model((ax, c, y), allowed)
-            evidence = model((ax, c, y), explain=True)
-            k = model.classes
-            predg = (evidence["expected_log_range"] - model.origin[0]) / model.unit[0]
-            predl = (
-                evidence["expected_appearance"][:, -k:] - model.origin[-k:]
-            ) / model.unit[-k:]
-            mapped = allowed.any(1)
-            baseline = (z.double().square() + math.log(2 * math.pi)).sum() / 2
-            totals.append(
-                [
-                    len(y),
-                    nll.item(),
-                    baseline.item(),
-                    (z[:, 0] - predg).double().square().sum().item(),
-                    z[:, 0].double().square().sum().item(),
-                    (z[:, -k:] - predl).double().square().mean(1).sum().item(),
-                    z[:, -k:].double().square().mean(1).sum().item(),
-                    ce.item(),
-                    mapped.sum().item(),
-                    (k / allowed[mapped].sum(1).double()).log().sum().item(),
-                    evidence["score"].sum().item(),
-                    (evidence["normal_weights"].argmax(1) == y[:, -k:].argmax(1))
-                    .sum()
-                    .item(),
-                ]
-            )
-        a = np.sum(totals, axis=0)
+        sample = stu_batch(host, r)
+        n, nll, ce = objective(model, sample, False)
+        scores = torch.cat([model(b) for b in blocks(sample[0])])
         result.append(
             dict(
                 frame=frame,
-                points=int(a[0]),
-                nll=a[1] / a[0],
-                unit_nll=a[2] / a[0],
-                range_mse=a[3] / a[0],
-                zero_range_mse=a[4] / a[0],
-                logits_mse=a[5] / a[0],
-                zero_logits_mse=a[6] / a[0],
-                mapped=int(a[8]),
-                label_nll=a[7] / a[8],
-                uniform_nll=a[9] / a[8],
-                mean_point_score=a[10] / a[0],
-                matching_mode=int(a[11]),
+                points=int(n),
+                nll=nll / n,
+                semantic=ce / n,
+                mean_score=scores.mean().item(),
             )
         )
     return result
@@ -632,7 +462,9 @@ def check(args, host):
         sample = stu_batch(host, fit[idx][1])
         torch.cuda.synchronize()
         ready = time.perf_counter()
-        n, joint, semantic = objective(model, sample, True)
+        n, joint, semantic = objective(
+            model, sample, True, fit_index=int(idx), seed=args.seed
+        )
         norm = nn.utils.clip_grad_norm_(
             model.parameters(), 1.0, error_if_nonfinite=True
         )
@@ -736,14 +568,21 @@ def train(args, host):
         before = validation(model, host)
         history.append(dict(epoch=0, probe=before))
         print("Initial probe", before, flush=True)
-        best = before["nll"]
+        best = before["nll"] + before["semantic"]
         save(dest / "model.pt", model, stage, steps=0)
         persist(False)
     while epoch < args.epochs:
         order = epoch_order(len(fit), args.seed, epoch)
         while index < len(order):
             optimizer.zero_grad(set_to_none=True)
-            totals += objective(model, stu_batch(host, fit[order[index]][1]), True)
+            totals += objective(
+                model,
+                stu_batch(host, fit[order[index]][1]),
+                True,
+                fit_index=int(order[index]),
+                epoch=epoch,
+                seed=args.seed,
+            )
             norm = nn.utils.clip_grad_norm_(
                 model.parameters(), 1.0, error_if_nonfinite=True
             )
@@ -775,9 +614,10 @@ def train(args, host):
             )
         )
         print(history[-1], flush=True)
-        improved = probe["nll"] < best
+        criterion = probe["nll"] + probe["semantic"]
+        improved = criterion < best
         if improved:
-            best = probe["nll"]
+            best = criterion
             save(dest / "model.pt", model, stage, steps=steps)
         totals.fill(0)
         index = 0
