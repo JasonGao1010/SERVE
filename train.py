@@ -315,7 +315,7 @@ class SERVE(nn.Module):
         # one vote, even if the feature density is extremely concentrated.
         # This prevents rejection solely because two classifiers disagree.
         q = joint.double().softmax(1)
-        predictive = (1 + q) / (k + 1)
+        predictive = torch.full_like(q, 1.0 / k)  # Matched uniform-prior control.
         logits = observed[:, -k:].double()
         contrast = logits - logits.mean(1, keepdim=True)
         log_joint = predictive.log() + contrast
