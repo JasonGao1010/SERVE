@@ -347,7 +347,7 @@ class SERVE(nn.Module):
             raise ValueError("No template for a supervised class")
         log_q = joint.log_softmax(1)
         label = (
-            -log_q[mapped].masked_fill(~admissible[mapped], -torch.inf).logsumexp(1).mean()
+            -log_q[mapped].masked_fill(~admissible[mapped], -torch.inf).logsumexp(1).sum() / len(a)
             if mapped.any()
             else joint.new_zeros(())
         )
@@ -397,10 +397,14 @@ def run(args):
         args.steps < 0
         or not math.isfinite(args.seconds)
         or args.seconds <= 0
+        or not math.isfinite(args.lr)
+        or args.lr <= 0
         or args.check < 0
         or (args.steps and args.check)
     ):
-        raise ValueError("Use nonnegative steps, a positive time limit and --steps 0 for backward checks")
+        raise ValueError(
+            "Use nonnegative steps, a positive learning rate and time limit, and --steps 0 for checks"
+        )
     p.disk_check(300_000_000, dest)
     dest.mkdir(parents=True, exist_ok=False)
     host = p.FrozenHost()

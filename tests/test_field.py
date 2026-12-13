@@ -68,3 +68,15 @@ class FieldTests(unittest.TestCase):
         prior, _, eg, _ = self.model.energies(a, c, z, False, self.model.dictionary())
         self.assertEqual(int(eg.count_nonzero()), 0)
         torch.testing.assert_close(prior.exp(), self.model.mass.expand_as(prior))
+
+    def test_class_restriction_keeps_unmapped_support_at_equal_weight(self):
+        terms = self.model.losses(self.batch, self.allowed)
+        prior, ea, eg, _ = self.model.energies(*self.batch, self.model.dictionary())
+        permitted = (self.allowed.float() @ self.model.profiles.T) > 0
+        permitted[~self.allowed.any(1)] = True
+        expected = -(prior - ea - eg).masked_fill(~permitted, -torch.inf).logsumexp(1).mean()
+        torch.testing.assert_close(terms["support"] + terms["semantic"], expected)
+
+    def test_detector_checkpoint_cannot_be_used_as_initialization(self):
+        with self.assertRaises(ValueError):
+            train.restore(dict(kind="function-preserving-atg"), "cpu")
