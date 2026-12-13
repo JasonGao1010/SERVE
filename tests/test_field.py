@@ -48,3 +48,19 @@ class FieldTests(unittest.TestCase):
         torch.testing.assert_close(actual,expected)
         actual[:,0].sum().backward()
         self.assertGreater(model.input.weight.grad[:model.hidden_width,1:].abs().sum().item(),0)
+
+
+@unittest.skipUnless(train.DEFAULT_CHECKPOINT.is_file(), "requires the local research parent")
+class ParentTests(unittest.TestCase):
+    def test_default_checkpoint_matches_paired_evidence_and_teacher(self):
+        import json
+
+        path = train.DEFAULT_CHECKPOINT
+        report = path.parent.with_name(path.parent.name + "-dev") / "result.json"
+        result = json.loads(report.read_text())
+        saved = torch.load(path, map_location="cpu", weights_only=True)
+        self.assertEqual(train.p.digest(path), result["checkpoint"])
+        self.assertEqual(train.p.digest(train.p.ROOT / saved["field_teacher"]), saved["field_teacher_digest"])
+        model = train.load_model(device="cpu")
+        self.assertEqual(sum(p.numel() for p in model.parameters()), result["parameters"])
+        torch.testing.assert_close(model.state_dict(), saved["model"], rtol=0, atol=0)

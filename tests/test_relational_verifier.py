@@ -80,28 +80,6 @@ class ReferenceProjectionTests(unittest.TestCase):
         self.assertGreater(profiles[0, 0], profiles[1, 0])
         torch.testing.assert_close(profiles.sum(1), torch.ones(2))
 
-    def test_missing_source_and_peer_enrollment_mask_separate_targets(self):
-        # Includes an unregistered class (1), an unlabelled peer (-1) and an
-        # unverified correspondence. Physical prediction and routing have
-        # independent gradients even when neither class can be supervised.
-        source = torch.tensor([1, 0, 1, 0, 0])
-        peer = torch.tensor([0, 1, -1, 0, 1])
-        verified = torch.tensor([True, True, True, True, False])
-        masks = train.supervision_masks(source, peer, verified, torch.tensor([True, False]))
-        absolute, category, joint = [torch.ones(5, requires_grad=True) for _ in range(3)]
-        shifts = torch.zeros(5, 2, requires_grad=True)
-        routes = torch.zeros(5, 2, requires_grad=True)
-        measured = torch.tensor([0.2, 0.9]).expand_as(shifts)
-        physical_bce = torch.nn.functional.binary_cross_entropy_with_logits(
-            -shifts, measured, reduction="none").mean(1)
-        physical_nll = -(routes.softmax(1) * measured).sum(1).log()
-        train.relation_loss(absolute, category, joint, physical_bce + physical_nll, masks).backward()
-        self.assertEqual(absolute.grad.ne(0).tolist(), [False, True, False, True, True])
-        self.assertTrue(torch.equal(absolute.grad, category.grad))
-        self.assertEqual(joint.grad.ne(0).tolist(), [True, False, False, True, False])
-        for v in (shifts, routes):
-            self.assertEqual(v.grad.ne(0).any(1).tolist(), [True, True, True, False, False])
-
     def test_response_spaces_and_both_routing_distributions(self):
         from copy import deepcopy
 

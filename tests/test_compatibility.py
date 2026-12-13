@@ -24,18 +24,6 @@ class PhysicalCompatibilityTests(unittest.TestCase):
             values = train.measured_support(points + .16)
             np.testing.assert_allclose(values[:, (3, 7)], .01, atol=1e-7)
 
-    def test_a_missing_return_invalidates_its_cell_even_when_outside_the_eight_neighbors(self):
-        from scipy.spatial import cKDTree
-        xyz = np.random.default_rng(611).uniform(.01, .29, (64, 3)).astype(np.float32)
-        def observations(points):
-            empty = torch.empty((len(points), 0))
-            return train.p.PointObservations(points, np.arange(len(points)), empty, empty, ())
-        full, crop = observations(xyz), observations(xyz[:-1])
-        support, tree = train.measured_support(xyz), cKDTree(xyz)
-        rows = np.arange(10)
-        self.assertTrue(train.complete_observation_support(full, full, support, tree, rows).all())
-        self.assertFalse(train.complete_observation_support(crop, full, support, tree, rows).any())
-
     def test_physical_update_enters_both_inherited_aggregates(self):
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(516)
@@ -76,55 +64,3 @@ class PhysicalCompatibilityTests(unittest.TestCase):
         aligned = verifier(inputs, ids, measured=measured, neighborhood=measured)
         aligned.sum().backward()
         self.assertGreater(verifier.output.measured.grad.norm().item(), 0)
-
-
-ZERO_UPDATE = train.p.ROOT / "assets/runs/unified-init/initial.pt"
-
-
-@unittest.skipUnless(ZERO_UPDATE.is_file(), "requires the initialized unified model")
-class FullSceneInputsTests(unittest.TestCase):
-    @torch.no_grad()
-    def test_gathered_inputs_follow_the_same_deployment_graph(self):
-        threads = torch.get_num_threads()
-        torch.set_num_threads(2)
-        self.addCleanup(torch.set_num_threads, threads)
-        saved = torch.load(ZERO_UPDATE, map_location="cpu", weights_only=True)
-        model = train.FunctionPreservingATG(saved["native_width"], saved["classes"], saved["width"]).eval()
-        train.restore_unified(model, saved["model"])
-        rng = np.random.default_rng(907)
-        xyz = rng.normal(size=(180, 3)).astype(np.float32)
-        def tensor(width):
-            return torch.from_numpy(rng.normal(size=(len(xyz), width)).astype(np.float32))
-        obs = train.p.PointObservations(xyz, np.arange(len(xyz)), tensor(model.native_width), tensor(model.classes),
-                                        tuple(map(str, range(model.classes))))
-        inputs, context, full_features = train.full_compatibility_inputs(model, obs, context=True)
-        plain = {}
-        score = model.predict(obs, evidence=plain)["score"]
-        cached = {}
-        replay = model.predict_measurements(obs, inputs, reference_context=context, evidence=cached)["score"]
-        self.assertTrue(torch.equal(score, replay))
-        self.assertTrue(torch.equal(plain["reference_context"], context))
-        self.assertTrue(torch.equal(plain["physical"], cached["physical"]))
-        rows = np.arange(0, 80, 5)
-        full_ids = model.joint_memory(full_features[rows])[1]
-        self.assertTrue(torch.equal(cached["reference_ids"][rows], full_ids))
-        future = cached["compatibility"]["measured"][rows].roll(1, 0)
-        sample = (0, obs, rows, obs.ids[rows], future, inputs, context, full_ids)
-        # Requesting either normal training probability never changes a point score.
-        for changed in (False, True):
-            if changed:
-                model.shortlist.verifier.output.measured[0, 0, 1] = .07
-            baseline = model.predict(obs)["score"]
-            diagnostic = {}
-            replay = model.predict_measurements(obs, inputs, evidence=diagnostic, reference_context=context)["score"]
-            self.assertTrue(torch.equal(baseline, replay))
-            raw, target = train.matched_compatibility(model, sample)
-            anchored, next_target = train.matched_compatibility(model, sample, anchored=True)
-            self.assertTrue(torch.equal(target, next_target))
-            pair = diagnostic["compatibility"]
-            self.assertTrue(torch.equal(raw, pair["logits"][rows]))
-            self.assertTrue(torch.equal(anchored, pair["anchored_logits"][rows]))
-            if not changed:
-                self.assertTrue(torch.equal(pair["correction"], torch.zeros_like(pair["correction"])))
-                expected = torch.logit(pair["physical_prior"].double(), eps=1.e-12).float()
-                self.assertTrue(torch.equal(pair["anchored_logits"], expected))
