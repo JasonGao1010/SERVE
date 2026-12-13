@@ -13,7 +13,7 @@ from scipy.spatial import cKDTree
 
 import prepare as p
 
-KIND = "contextual-support"
+KIND = "shared-support"
 DEFAULT_CHECKPOINT = p.ROOT / "assets/runs/cdf/model.pt"
 
 
@@ -137,9 +137,10 @@ class SERVE(nn.Module):
         self.register_buffer(
             "thresholds", torch.zeros(references, 2, dtype=torch.float64)
         )
+        self.register_buffer("axis", torch.zeros(2, dtype=torch.float64))
         self.gate = nn.Linear(d, classes)
-        self.location = nn.Parameter(torch.zeros(classes, 2))
-        self.log_scale = nn.Parameter(torch.zeros(classes, 2))
+        self.location = nn.Parameter(torch.zeros(classes, 1))
+        self.log_scale = nn.Parameter(torch.zeros(classes, 1))
 
         # Two deterministic residual branches start with zero correction.
         # The output predicts class odds and conditional location/scale per class.
@@ -148,7 +149,7 @@ class SERVE(nn.Module):
                 nn.Linear(d, width),
                 *[Residual(width) for _ in range(depth)],
                 nn.LayerNorm(width),
-                nn.Linear(width, classes * 5),
+                nn.Linear(width, classes * 3),
             )
 
         self.plus = branch()
@@ -193,8 +194,22 @@ class SERVE(nn.Module):
         self.gate.bias.copy_(prior.log() - 0.5 * (standardized * weight).sum(1))
         self.center.copy_(center)
         self.unit.copy_(unit)
-        self.location.copy_(avg[:, -2:])
-        variance = gram[-2:, -2:].diag() / count.sum() - prior @ avg[:, -2:].square()
+        # Contrast and absolute support share the same winning logit.
+        # Measure their common direction in native log units once, using
+        # every fit return. Orient it toward increasing support and keep
+        # this event definition fixed during conditional learning.
+        mean_marks = avg[:, -2:]
+        population = prior @ mean_marks
+        second_marks = gram[-2:, -2:] / count.sum()
+        cov = second_marks - torch.outer(population, population)
+        axis = torch.linalg.eigh(cov).eigenvectors[:, -1]
+        axis = axis * axis[0].sign()
+        if not (axis > 0).all():
+            raise ValueError("No common direction of normal support")
+        self.axis.copy_(axis)
+        locations = mean_marks @ axis
+        self.location.copy_(locations[:, None])
+        variance = axis @ second_marks @ axis - prior @ locations.square()
         if not (variance > 0).all():
             raise ValueError("Degenerate normal marks")
         self.log_scale.copy_((variance * 3).sqrt().log() - math.log(math.pi))
@@ -204,30 +219,27 @@ class SERVE(nn.Module):
 
     def template(self, x):
         z = (x - self.center) / self.unit
-        change = (self.plus(z) - self.minus(z)).reshape(len(x), self.classes, 5)
+        change = (self.plus(z) - self.minus(z)).reshape(len(x), self.classes, 3)
         prior = (self.gate(z) + change[:, :, 0]).double().log_softmax(1)
         scale = self.log_scale.double().exp()
-        location = self.location.double() + scale * change[:, :, 1:3]
-        width = scale * F.softplus(change[:, :, 3:].double()) / math.log(2)
+        location = self.location.double() + scale * change[:, :, 1:2]
+        width = scale * F.softplus(change[:, :, 2:].double()) / math.log(2)
         return prior, location, width
 
     def forward(self, batch, allowed=None, *, threshold=None, explain=False):
         x, marks, _ = batch
         prior, location, width = self.template(x)
         query = marks if threshold is None else threshold
-        z = (query[:, None, :] - location) / width
+        level = (query * self.axis).sum(1, keepdim=True)
+        z = (level[:, None, :] - location) / width
         log_pass = F.logsigmoid(z)
         joint = prior + log_pass.sum(2)
         score = -joint.logsumexp(1)
         if allowed is not None:
             if threshold is None:
                 raise ValueError("Comparison needs an independent threshold")
-            # The complement partitions by the first failing coordinate.
-            # Avoid subtracting nearly equal probabilities in either tail.
-            prefix = F.pad(log_pass[:, :, :-1].cumsum(2), (1, 0))
-            log_fail = F.logsigmoid(-z)
-            fail = (prefix + log_fail).logsumexp(2)
-            event = (marks <= query).all(1)
+            fail = F.logsigmoid(-z.squeeze(2))
+            event = (marks * self.axis).sum(1) <= level[:, 0]
             observed = torch.where(event[:, None], joint, prior + fail)
             nll = -observed.logsumexp(1)
             mask = allowed | ~allowed.any(1, keepdim=True)
@@ -248,6 +260,7 @@ class SERVE(nn.Module):
             score=score,
             components=costs,
             marks=marks,
+            projected=marks * self.axis,
             normal_weights=prior.exp(),
             support=log_pass.exp(),
             posterior=r,
