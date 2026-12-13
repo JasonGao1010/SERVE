@@ -14,8 +14,8 @@ from scipy.spatial import cKDTree
 import prepare as p
 import nuscenes_data as nu
 
-KIND = "angular-continuous-template"
-DEFAULT_CHECKPOINT = p.ROOT / "assets/runs/continuous/model.pt"
+KIND = "class-conditional-support"
+DEFAULT_CHECKPOINT = p.ROOT / "assets/runs/support/model.pt"
 
 
 def directions(xyz):
@@ -134,160 +134,246 @@ class Residual(nn.Module):
         return x + self.net(x)
 
 
-def density(innovation, scale, shape, explain=False):
-    """Integrate a Gamma(shape, shape) precision shared by A and G.
+def predictors(axis, regions):
+    """A range-blind design. Include the closest occupied scale and all-scale moments."""
+    valid = regions[:, :, 5] > 0
+    first = valid.long().argmax(1)
+    local = regions[torch.arange(len(first), device=first.device), first]
+    weight = valid.float() / valid.sum(1, keepdim=True).clamp_min(1)
+    pooled = (weight[:, :, None] * regions).sum(1)
+    return torch.cat((axis, local, pooled), 1)
 
-    The triangular residual transform has unit determinant. The posterior
-    precision is Gamma(shape + D/2, shape + squared_error/2). Expected
-    conditional costs and its KL to the prior add up to the marginal NLL.
+
+def moments(x, y, allowed):
+    """Complete-data sufficient statistics. A missing fine label is never a hard assignment."""
+    k = allowed.shape[1]
+    x, y = x.double(), y.double()
+    # On unlabeled rows, distribute mass over the native posterior. A mapped
+    # class set restricts this allocation without introducing a new label.
+    mask = allowed | ~allowed.any(1, keepdim=True)
+    weights = y[:, -k:].masked_fill(~mask, -torch.inf).softmax(1)
+    block = torch.cat((x, weights, y), 1)
+    gram = block.T @ block
+    # Each observation belongs to ONE latent mode. E[ee'] is diagonal.
+    gram[x.shape[1] : -y.shape[1], x.shape[1] : -y.shape[1]] = torch.diag(
+        weights.sum(0)
+    )
+    return gram
+
+
+def normal_equations(gram, k, d):
+    """Solve the shared context regression with an intercept per normal class.
+
+    Schur complements give the conditional effect of measured log range
+    on appearance. No gradient steps or fitting of anomaly scores.
     """
-    d = innovation.shape[1]
-    squared = (innovation / scale).square()
-    energy = squared.sum(1, dtype=torch.float64) / 2
-    shape = shape.double()
-    post = shape + d / 2
-    rate = shape + energy
-    constant = scale.log() + math.log(2 * math.pi) / 2
-    score = (
-        constant.sum(1, dtype=torch.float64)
-        + torch.lgamma(shape)
-        - torch.lgamma(post)
-        + (d / 2) * shape.log()
-        + post * torch.log1p(energy / shape)
+    gram = gram.cpu().double()
+    n = len(gram) - k - d
+    counts = gram.diagonal()[n : n + k]
+    if not (counts > 0).all():
+        raise ValueError("Missing normal class mass")
+    size = counts.sum()
+    center = gram[n : n + k].sum(0) / size
+    variance = (gram.diagonal() / size - center.square()).clamp_min(0)
+    unit = variance.sqrt()
+    unit[unit == 0] = 1
+    # Normalize the design to make the least squares solution independent
+    # of coordinate units. Class indicators sum to the intercept.
+    transform = torch.eye(len(gram), dtype=gram.dtype)
+    for ids in (slice(None, n), slice(n + k, None)):
+        transform[n : n + k, ids] = -center[ids]
+        transform[:, ids] /= unit[ids]
+    gram = transform.T @ gram @ transform / size
+    rhs = gram[:-d, -d:]
+    coeff = torch.linalg.lstsq(gram[:-d, :-d], rhs, driver="gelsd").solution
+    cov = gram[-d:, -d:] - rhs.T @ coeff
+    cov = (cov + cov.T) / 2
+    if cov[0, 0] <= 0:
+        raise ValueError("Unidentifiable physical residual")
+    slope = cov[1:, 0] / cov[0, 0]
+    cov[1:, 1:] -= slope[:, None] * cov[0, 1:][None, :]
+
+    # Whiten within each modality. Separate blocks make the withheld
+    # semantic test a true predictive probability under the fitted model.
+    def factor(mat):
+        eye = torch.eye(len(mat), dtype=mat.dtype)
+        floor = torch.finfo(torch.float32).eps * mat.diag().mean().clamp_min(1)
+        return torch.linalg.cholesky(mat + floor * eye)
+
+    return dict(
+        x_origin=center[:n],
+        x_unit=unit[:n],
+        origin=center[-d:],
+        unit=unit[-d:],
+        offset=coeff[n:],
+        regression=coeff[:n],
+        prior=(counts / size).log(),
+        slope=slope,
+        range_std=cov[0, 0].sqrt(),
+        feature_chol=factor(cov[1:-k, 1:-k]),
+        logit_chol=factor(cov[-k:, -k:]),
     )
-    if not explain:
-        return score
-    # Keep the accounting identity in double to limit cancellation in KL.
-    a, b, h = post, rate, shape
-    precision = a / b
-    cost = (
-        constant.double()
-        + (squared.double() * precision[:, None] - (a.digamma() - b.log())[:, None]) / 2
-    )
-    kl = (
-        (a - h) * a.digamma()
-        - a.lgamma()
-        + h.lgamma()
-        + h * (b / h).log()
-        + a * (h / b - 1)
-    )
-    return score, torch.stack((cost[:, 1:].sum(1), cost[:, 0], kl), 1), precision
 
 
 class SERVE(nn.Module):
-    """A context-generated distribution over continuous normal returns."""
+    """A normal class generates a continuous joint range/appearance template."""
 
     def __init__(self, features, classes, width=256, depth=6):
         super().__init__()
         self.config = dict(features=features, classes=classes, width=width, depth=depth)
         self.classes = classes
         d = 1 + features + classes
-        self.register_buffer("origin", torch.zeros(d))
-        self.register_buffer("unit", torch.ones(d))
-        self.region = nn.Sequential(nn.Linear(12, 64), nn.GELU(), nn.Linear(64, 65))
-        self.context = nn.Sequential(
-            nn.Linear(67, width),
-            *[Residual(width) for _ in range(depth)],
-            nn.LayerNorm(width),
-        )
-        # Predict location, scale, physical-to-appearance slopes and tail shape.
-        self.parameters_head = nn.Linear(width, 3 * d)
-        self.register_buffer("lower", torch.tril_indices(d - 1, d - 1, -1))
-        self.coupling = nn.Parameter(torch.zeros(self.lower.shape[1]))
+        for name, n in (("x_", 21), ("", d)):
+            self.register_buffer(name + "origin", torch.zeros(n))
+            self.register_buffer(name + "unit", torch.ones(n))
+        self.offset = nn.Parameter(torch.zeros(classes, d))
+        self.regression = nn.Parameter(torch.zeros(21, d))
+        self.prior = nn.Parameter(torch.zeros(classes))
+        self.slope = nn.Parameter(torch.zeros(d - 1))
+        self.register_buffer("range_std", torch.ones(()))
+        self.register_buffer("feature_chol", torch.eye(features))
+        self.register_buffer("logit_chol", torch.eye(classes))
+
+        # Antisymmetric initialization gives exactly zero correction while
+        # allowing every layer to receive gradients at the first backward.
+        def branch():
+            return nn.Sequential(
+                nn.Linear(21, width),
+                *[Residual(width) for _ in range(depth)],
+                nn.LayerNorm(width),
+                nn.Linear(width, classes + 2 * d),
+            )
+
+        self.plus = branch()
+        self.minus = branch()
         with torch.no_grad():
-            for i, (name, v) in enumerate(self.named_parameters()):
+            for i, (name, v) in enumerate(self.plus.named_parameters()):
                 if v.ndim == 1:
                     v.fill_(1 if name.endswith("weight") else 0)
                 else:
                     orthogonal(v, i)
                     if ".net.3." in name:
                         v.div_(math.sqrt(depth))
+            self.minus.load_state_dict(self.plus.state_dict())
+
+    @torch.no_grad()
+    def install(self, gram):
+        for key, value in normal_equations(
+            gram, self.classes, len(self.origin)
+        ).items():
+            getattr(self, key).copy_(value)
+        if not all(torch.isfinite(x).all() for x in self.state_dict().values()):
+            raise ValueError("Nonfinite normal fit")
 
     def template(self, axis, regions):
-        # Range statistics and target share the same fitted log-distance units.
-        mean = (regions[:, :, 3:4] - self.origin[0]) / self.unit[0]
-        mean = torch.where(regions[:, :, 5:6] > 0, mean, 0.0)
-        regions = torch.cat(
-            (
-                regions[:, :, :3],
-                mean,
-                regions[:, :, 4:5] / self.unit[0],
-                regions[:, :, 5:],
-            ),
-            2,
+        x = (predictors(axis, regions) - self.x_origin) / self.x_unit
+        change = self.plus(x) - self.minus(x)
+        shift, width, logits = change.split(
+            [len(self.origin), len(self.origin), self.classes], 1
         )
-        x = self.region(
-            torch.cat((axis[:, None].expand(-1, regions.shape[1], -1), regions), 2)
-        )
-        valid = regions[:, :, 5] > 0
-        valid[:, 0] |= ~valid.any(1)
-        weights = x[:, :, 0].masked_fill(~valid, -torch.inf).softmax(1)
-        pooled = (weights[:, :, None] * x[:, :, 1:]).sum(1)
-        h = self.context(torch.cat((axis, pooled), 1))
-        loc, width, relation = self.parameters_head(h).chunk(3, 1)
-        base = (regions[:, :, 3] * weights).sum(1)
-        center = torch.cat((loc[:, :1] + base[:, None], loc[:, 1:]), 1)
-        # shape > 1 ensures finite prior predictive variance.
-        return (
-            center,
-            F.softplus(width) + torch.finfo(width.dtype).eps,
-            relation[:, 1:],
-            1 + F.softplus(relation[:, 0]),
-        )
+        mean = (x @ self.regression + shift)[:, None, :] + self.offset
+        # softplus ratio gives a unit scale at zero without hard clipping.
+        multiplier = F.softplus(width) / math.log(2) + torch.finfo(width.dtype).tiny
+        return mean, multiplier, (self.prior + logits).log_softmax(1)
 
     def forward(self, batch, allowed=None, explain=False):
-        axis, regions, y = batch
-        y = (y - self.origin) / self.unit
-        center, scale, slope, shape = self.template(axis, regions)
-        g = y[:, :1] - center[:, :1]
-        conditional = center[:, 1:] + g * slope
-        a = y[:, 1:] - conditional
-        lower = a.new_zeros((a.shape[1], a.shape[1]))
-        lower[self.lower[0], self.lower[1]] = self.coupling
-        innovation = torch.cat((g, a + F.linear(a, lower)), 1)
-        result = density(innovation, scale, shape, explain)
-        if explain:
-            score, parts, precision = result
-            return dict(
-                score=score,
-                components=parts,
-                precision=precision,
-                expected=center * self.unit + self.origin,
-                scale=scale,
-                shape=shape,
-                appearance_given_range=conditional * self.unit[1:] + self.origin[1:],
+        axis, regions, observed = batch
+        mean, multiplier, prior = self.template(axis, regions)
+        y = (observed - self.origin) / self.unit
+        g = y[:, :1] - mean[:, :, 0]
+        loc = mean[:, :, 1:] + g[:, :, None] * self.slope
+        k = self.classes
+        sigma = multiplier[:, :1] * self.range_std
+        geometry = -0.5 * (g / sigma).square() - sigma.log() - math.log(2 * math.pi) / 2
+
+        def likelihood(residual, chol, scale):
+            z = residual / scale[:, None]
+            z = torch.linalg.solve_triangular(
+                chol, z.flatten(0, 1).T, upper=False
+            ).T.reshape_as(z)
+            volume = scale.log().sum(1) + chol.diagonal().log().sum()
+            return (
+                -0.5 * z.square().sum(2)
+                - volume[:, None]
+                - z.shape[-1] * math.log(2 * math.pi) / 2
             )
-        if allowed is None:
-            return result
-        # Conditional categorical likelihood is evaluated only on mapped points.
-        logits = conditional[:, -self.classes :]
-        mapped = allowed.any(1)
-        label = (
-            -logits[mapped]
-            .log_softmax(1)
-            .masked_fill(~allowed[mapped], -torch.inf)
-            .logsumexp(1)
-            .sum()
+
+        a = y[:, None, 1:] - loc
+        feature = likelihood(a[:, :, :-k], self.feature_chol, multiplier[:, 1:-k])
+        joint = prior + geometry + feature
+        if allowed is not None:
+            joint = joint + likelihood(
+                a[:, :, -k:], self.logit_chol, multiplier[:, -k:]
+            )
+            nll = -joint.logsumexp(1)
+            mask = allowed | ~allowed.any(1, keepdim=True)
+            ce = -joint.log_softmax(1).masked_fill(~mask, -torch.inf).logsumexp(1)
+            return nll.double().sum(), ce.double().sum()
+
+        # Query k tests the native logit of k relative to the mean of all
+        # classes. The location and variance of this contrast follow exactly
+        # from its conditional Gaussian. Only a deficit counts against k.
+        delta = a[:, :, -k:] * self.unit[-k:]
+        contrast = delta.diagonal(dim1=1, dim2=2) - delta.mean(2)
+        root = self.logit_chol[None] * (self.unit[-k:] * multiplier[:, -k:])[:, :, None]
+        spread = (root - root.mean(1, keepdim=True)).norm(dim=2)
+        log_tail = torch.special.log_ndtr((contrast / spread).double())
+        log_q = joint.double().log_softmax(1)
+        log_weight = log_q + log_tail
+        score = -log_weight.logsumexp(1)
+        if not explain:
+            return score
+        log_r = log_weight + score[:, None]
+        r = log_r.exp()
+        # Variational decomposition of the same deployed support. Geometry
+        # changes the distribution of explanations, not a separate penalty.
+        costs = torch.stack((-(r * log_tail).sum(1), (r * (log_r - log_q)).sum(1)), 1)
+        q = log_q.exp()
+        return dict(
+            score=score,
+            components=costs,
+            template=r.argmax(1),
+            responsibility=r.max(1).values,
+            normal_weights=q,
+            semantic_tail=log_tail.exp(),
+            expected_log_range=(prior.exp() * mean[:, :, 0]).sum(1) * self.unit[0]
+            + self.origin[0],
+            expected_appearance=(q[:, :, None] * loc).sum(1) * self.unit[1:]
+            + self.origin[1:],
         )
-        return result.sum(), label
 
     def predict(self, obs, *, evidence=None):
         batch = observations(obs, np.arange(len(obs.ids)))
-        chunks = []
-        for block in blocks(batch):
-            if evidence is None:
-                chunks.append(dict(score=self(block)))
-            else:
-                chunks.append(self(block, explain=True))
-        score = torch.cat([x["score"] for x in chunks])
+        chunks = [self(b, explain=evidence is not None) for b in blocks(batch)]
         if evidence is not None:
-            evidence.update(
-                {
-                    k: torch.cat([x[k] for x in chunks])
-                    for k in chunks[0]
-                    if k != "score"
-                }
-            )
+            data = {k: torch.cat([x[k] for x in chunks]) for k in chunks[0]}
+            score = data.pop("score")
+            evidence.update(data)
+        else:
+            score = torch.cat(chunks)
+        # Composite evidence for the local surface. A logarithmically growing
+        # spatial neighborhood uses the per-query median spacing as bandwidth.
+        # Aggregate log support, so a single very confident background point
+        # cannot override all other measurements on the surface.
+        k = min(len(score), 1 + math.ceil(math.log(len(score))))
+        distance, indices = cKDTree(obs.xyz).query(
+            obs.xyz, k=list(range(1, k + 1)), workers=p.THREADS
+        )
+        index = torch.as_tensor(indices, device=score.device)
+        distance = torch.as_tensor(distance, device=score.device)
+        radius = distance.median(1, keepdim=True).values.clamp_min(
+            torch.finfo(distance.dtype).eps
+        )
+        weights = (-0.5 * (distance / radius).square()).softmax(1)
+        if evidence is not None:
+            evidence["point_score"] = score
+            evidence["neighbor_rows"] = index
+            evidence["neighbor_weights"] = weights
+            evidence["point_components"] = evidence["components"]
+            evidence["components"] = (
+                weights[:, :, None] * evidence["components"][index]
+            ).sum(1)
+        score = (weights * score[index]).sum(1)
         return dict(
             score=score, logits=obs.logits, semantic=obs.logits.argmax(1), slots=obs.ids
         )
@@ -483,44 +569,28 @@ def load_model(path=DEFAULT_CHECKPOINT, *, device="cuda"):
     return restore(torch.load(path, map_location="cpu", weights_only=True), device)
 
 
+def fit_normal(stream):
+    total = 0
+    count = 0
+    for x, y, allowed in stream:
+        total = total + moments(x, y, allowed)
+        count += len(y)
+    classes = allowed.shape[1]
+    model = SERVE(y.shape[1] - classes - 1, classes)
+    model.install(total)
+    return model.to(y.device), count
+
+
 @torch.no_grad()
 def initialize(host):
-    """Stream every fit return once. No labels except the official inlier mask.
+    def stream():
+        for j, (_, record) in enumerate(p.normal_populations()[0], 1):
+            (axis, regions, y), labels, _ = stu_batch(host, record)
+            yield predictors(axis, regions), y, labels
+            if j % 50 == 0:
+                print("Normal statistics", j, flush=True)
 
-    The axes of log range, host features and native logits have different
-    units. Use STU fit statistics as a common coordinate system for both
-    domains. Never update these statistics during validation or prediction.
-    """
-    count = 0
-    total = squares = 0
-    for index, (_, record) in enumerate(p.normal_populations()[0], 1):
-        raw = p.read_normal_record(record)
-        features, logits = host(raw["xyzi"])
-        rows = np.flatnonzero(raw["normal"])
-        z = directions(raw["xyzi"][rows, :3])[1]
-        values = torch.cat(
-            (
-                torch.as_tensor(
-                    z[:, None], device=features.device, dtype=features.dtype
-                ),
-                features[rows],
-                logits[rows],
-            ),
-            1,
-        ).double()
-        count += len(rows)
-        total = total + values.sum(0)
-        squares = squares + values.square().sum(0)
-        if index % 50 == 0:
-            print("Coordinate statistics", index, count, flush=True)
-    origin = total / count
-    std = (squares / count - origin.square()).clamp_min(0).sqrt()
-    if not torch.isfinite(std).all() or not torch.isfinite(origin).all():
-        raise ValueError("Nonfinite fitted coordinates")
-    model = SERVE(features.shape[1], logits.shape[1]).cuda()
-    model.origin.copy_(origin)
-    model.unit.copy_(torch.where(std > 0, std, 1.0))
-    return model, count
+    return fit_normal(stream())
 
 
 @torch.no_grad()
