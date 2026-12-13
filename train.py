@@ -42,6 +42,17 @@ class Residual(nn.Module):
         return x + self.net(x)
 
 
+def outer_context(features, indices, valid):
+    """Keep the neighbor reduction intact and bound the gather by query rows."""
+    return torch.cat(
+        [
+            (features[ids] * mask[:, :, None]).sum(1)
+            / mask.sum(1, keepdim=True).clamp_min(1)
+            for ids, mask in blocks((indices, valid))
+        ]
+    )
+
+
 def observations(obs, rows):
     """Measure a local surface before scoring. No scores are spatially filtered.
 
@@ -82,9 +93,7 @@ def observations(obs, rows):
     if size > count:
         outer = torch.as_tensor(ids[:, count:], device=device)
         valid = outer != torch.as_tensor(rows, device=device)[:, None]
-        context = (obs.features[outer] * valid[:, :, None]).sum(1) / valid.sum(
-            1, keepdim=True
-        ).clamp_min(1)
+        context = outer_context(obs.features, outer, valid)
     else:
         context = obs.features.new_zeros((len(rows), obs.features.shape[1]))
     x = torch.cat(
