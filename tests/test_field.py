@@ -23,133 +23,100 @@ class FieldTests(unittest.TestCase):
         cls.obs = train.p.PointObservations(
             xyz, np.arange(len(xyz)) * 2, feat, logits, ("a", "b", "c")
         )
-        cls.model = train.SERVE(5, 3, width=32, depth=2).eval()
+        cls.model = train.SERVE(5, 3, 3, width=32, depth=2).eval()
         cls.batch = train.observations(cls.obs, np.arange(len(xyz)))
+        cls.labels = torch.eye(3, dtype=torch.bool)[torch.arange(len(xyz)) % 3]
+        gram = train.moments(*cls.batch, cls.labels)
+        cls.model.install(gram, cls.batch[1][:3])
 
-    def test_hidden_direction_and_partition(self):
-        xyz = np.array(
-            [
-                [1.0, 0, 0],
-                [2.0, 0, 0],
-                [3.0, 1, 0],
-                [4.0, -1, 0],
-                [5.0, 1, 1],
-                [5.0, 1, -1],
-            ]
+    def test_physical_surface_and_absolute_support(self):
+        xyz = self.obs.xyz.copy()
+        xyz[:, 2] = 0
+        planar = train.p.PointObservations(
+            xyz, self.obs.ids, self.obs.features, self.obs.logits, self.obs.vocabulary
         )
-        axis, regions, target = train.angular_context(xyz, [0, 1], "cpu")
-        xyz[:2] *= 8
-        b, r, t = train.angular_context(xyz, [0, 1], "cpu")
-        torch.testing.assert_close(axis, b, atol=0, rtol=0)
-        torch.testing.assert_close(regions, r, atol=0, rtol=0)
-        self.assertFalse(torch.equal(t, target))
-        self.assertTrue((regions[:, :, 5] > 0).all())
-        # Changing any other ray must affect one and only one sibling.
-        for i in range(2, 6):
-            modified = xyz.copy()
-            modified[i] *= 2
-            _, c, _ = train.angular_context(modified, [0, 1], "cpu")
-            self.assertEqual(int((c[0, :, 3] != regions[0, :, 3]).sum()), 1)
+        _, marks, _ = train.observations(planar, np.arange(len(xyz)))
+        self.assertTrue((marks[:, 2] == 0).all())
+        self.assertTrue((self.batch[1][:, 2] < 0).all())
+        decreased = train.p.PointObservations(
+            self.obs.xyz,
+            self.obs.ids,
+            self.obs.features,
+            self.obs.logits - 3,
+            self.obs.vocabulary,
+        )
+        other = train.observations(decreased, np.arange(len(xyz)))
+        self.assertTrue((self.model(other) > self.model(self.batch)).all())
+
+    def test_cdf_likelihood_and_complement(self):
+        from scipy.special import expit
+
+        x, marks, logits = self.batch
+        with torch.no_grad():
+            prior, loc, width = self.model.template(x)
+            threshold = marks.roll(1, 0)
+            cdf = expit(((threshold[:, None] - loc) / width).numpy()).prod(2)
+            event = (marks <= threshold).all(1).numpy()
+            self.assertTrue(event.any() and not event.all())
+            mass = prior.exp().numpy() * np.where(event[:, None], cdf, 1 - cdf)
+            score = self.model(self.batch, threshold=threshold)
+            np.testing.assert_allclose(
+                score.exp().reciprocal(), (prior.exp().numpy() * cdf).sum(1), atol=1e-12
+            )
+            nll, sem = self.model(self.batch, self.labels, threshold=threshold)
+            self.assertAlmostEqual(nll.item(), -np.log(mass.sum(1)).sum(), places=9)
+            self.assertAlmostEqual(
+                (nll + sem).item(), -np.log(mass[self.labels.numpy()]).sum(), places=9
+            )
+            _, missing = self.model(
+                self.batch, torch.zeros_like(self.labels), threshold=threshold
+            )
+            self.assertAlmostEqual(missing.item(), 0, places=9)
+
+    def test_all_explanations_can_fail_without_a_score_cap(self):
+        x, marks, logits = self.batch
+        base = self.model(self.batch)
+        for i in range(marks.shape[1]):
+            bad = marks.clone()
+            bad[:, i] -= 100 * self.model.log_scale[:, i].exp().max()
+            self.assertTrue((self.model((x, bad, logits)) > base + np.log(2)).all())
+        extreme = marks + 1e4
+        extreme[:, 0] = -1e4
+        loss = self.model(self.batch, self.labels, threshold=extreme)
+        self.assertTrue(torch.isfinite(sum(loss)))
         self.assertTrue(
             torch.isfinite(
-                self.model.template(*train.angular_context(xyz[:2], [0], "cpu")[:2])[0]
-            ).all()
-        )
-
-    @torch.no_grad()
-    def test_moments_match_direct_regression_and_network_starts_at_zero(self):
-        rng = np.random.default_rng(21)
-        x = torch.tensor(rng.normal(size=(450, 21)), dtype=torch.double)
-        y = torch.tensor(rng.normal(size=(450, 9)), dtype=torch.double)
-        labels = torch.eye(3, dtype=torch.bool)[torch.arange(len(x)) % 3]
-        gram = train.moments(x, y, labels)
-        fit = train.normal_equations(gram, 3, 9)
-        z = (x - fit["x_origin"]) / fit["x_unit"]
-        standardized = (y - fit["origin"]) / fit["unit"]
-        design = torch.cat((z, labels.double()), 1)
-        direct = torch.linalg.lstsq(design, standardized).solution
-        torch.testing.assert_close(
-            direct,
-            torch.cat((fit["regression"], fit["offset"])),
-            atol=1e-10,
-            rtol=1e-10,
-        )
-        model = train.SERVE(5, 3, width=32, depth=2)
-        model.install(gram)
-        a, c, _ = self.batch
-        loc, scale, prior = model.template(a, c)
-        basis = (train.predictors(a, c) - model.x_origin) / model.x_unit
-        torch.testing.assert_close(
-            loc, (basis @ model.regression)[:, None, :] + model.offset, atol=0, rtol=0
-        )
-        torch.testing.assert_close(scale, torch.ones_like(scale), atol=0, rtol=0)
-        torch.testing.assert_close(prior.exp(), torch.full_like(prior, 1 / 3))
-
-    def test_mirrored_network_has_live_gradients_without_a_step(self):
-        m = train.SERVE(**self.model.config)
-        allowed = torch.eye(3, dtype=torch.bool)[torch.arange(67) % 3]
-        sum(m(self.batch, allowed)).backward()
-        for a, b in zip(m.plus.parameters(), m.minus.parameters()):
-            self.assertTrue(torch.isfinite(a.grad).all())
-            self.assertGreater(a.grad.norm(), 0.0)
-            torch.testing.assert_close(a.grad, -b.grad)
-
-    @torch.no_grad()
-    def test_predictive_support_and_mixture_likelihood(self):
-        from scipy.stats import multivariate_normal, norm
-        from scipy.special import logsumexp
-
-        m = train.SERVE(**self.model.config).double()
-        m.offset.copy_(torch.arange(27).reshape(3, 9) / 20)
-        m.logit_chol[1, 0] = 0.6
-        m.slope.fill_(0.15)
-        batch = tuple(x[:1].double() for x in self.batch)
-        y = batch[2][0].numpy()
-        allowed = torch.tensor([[False, True, True]])
-        nll, ce = m(batch, allowed)
-        logq, full = [], []
-        cov = (m.logit_chol @ m.logit_chol.T).numpy()
-        for k, mu in enumerate(m.offset.numpy()):
-            loc = mu[1:] + (y[0] - mu[0]) * m.slope.numpy()
-            logq.append(
-                norm.logpdf(y[0], mu[0])
-                + multivariate_normal.logpdf(y[1:-3], loc[:-3])
-                - np.log(3)
+                sum(self.model(self.batch, self.labels, threshold=marks + 1e4))
             )
-            full.append(logq[-1] + multivariate_normal.logpdf(y[-3:], loc[-3:], cov))
-        self.assertAlmostEqual(nll.item(), -logsumexp(full), places=9)
-        self.assertAlmostEqual((nll + ce).item(), -logsumexp(full[1:]), places=9)
-        q = np.exp(logq - logsumexp(logq))
-        # Integrate over all possible one-observation posterior distributions.
-        predictive = sum(q[i] * (np.ones(3) + np.eye(3)[i]) / 4 for i in range(3))
-        expected = np.mean(y[-3:]) - np.log(predictive @ np.exp(y[-3:]))
-        self.assertAlmostEqual(m(batch).item(), expected, places=9)
-
-    @torch.no_grad()
-    def test_template_excludes_center_and_tail_excludes_logits_from_routing(self):
-        batch = tuple(x.clone() for x in self.batch)
-        before = self.model(batch, explain=True)
-        batch[2][:, -1] += 3
-        after = self.model(batch, explain=True)
-        for key in ("expected_log_range", "normal_weights", "expected_appearance"):
-            torch.testing.assert_close(before[key], after[key])
-        self.assertFalse(torch.equal(before["score"], after["score"]))
-
-    @torch.no_grad()
-    def test_neutral_reference_and_offset_invariance(self):
-        b = tuple(x.clone() for x in self.batch)
-        reference = self.model(b)
-        b[2][:, -3:] += 2
-        torch.testing.assert_close(self.model(b), reference, atol=1e-6, rtol=1e-6)
-        b[2][:, -3:] = 7
-        torch.testing.assert_close(
-            self.model(b), torch.zeros_like(reference), atol=1e-10, rtol=0
         )
 
-    def test_unmapped(self):
-        allowed = torch.zeros(67, 3, dtype=torch.bool)
-        _, ce = self.model(self.batch, allowed)
-        self.assertAlmostEqual(ce.item(), 0, places=6)
+    def test_analytic_fit_and_deterministic_residual(self):
+        x, marks, _ = self.batch
+        prior, mean, width = self.model.template(x)
+        direct = torch.stack([marks[valid].mean(0) for valid in self.labels.T])
+        torch.testing.assert_close(mean, direct.expand_as(mean), rtol=1e-6, atol=1e-7)
+        torch.testing.assert_close(
+            prior.exp().sum(1), torch.ones(len(x), dtype=torch.double)
+        )
+        self.assertTrue((width > 0).all())
+        for a, b in zip(self.model.plus.parameters(), self.model.minus.parameters()):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+    def test_both_losses_and_deployed_score_have_live_gradients(self):
+        m = self.model
+        objectives = [
+            sum(m(self.batch, self.labels, threshold=self.batch[1].roll(1, 0))),
+            m(self.batch).sum(),
+        ]
+        for objective in objectives:
+            grads = torch.autograd.grad(objective, tuple(m.parameters()))
+            for g in grads:
+                self.assertTrue(g.isfinite().all() and g.abs().max() > 0)
+        x, marks, logits = self.batch
+        x = x.detach().requires_grad_()
+        grad = torch.autograd.grad(m((x, marks, logits)).sum(), x)[0]
+        self.assertGreater(grad[:, :4].norm(), 0)
+        self.assertGreater(grad[:, 4:].norm(), 0)
 
     def test_complete_block_coverage(self):
         indices = torch.arange(38117)
@@ -161,9 +128,7 @@ class FieldTests(unittest.TestCase):
     def test_save_and_native_output(self):
         torch.manual_seed(901)
         other = train.SERVE(**self.model.config)
-        torch.testing.assert_close(
-            other.state_dict(), self.model.state_dict(), atol=0, rtol=0
-        )
+        other.install(train.moments(*self.batch, self.labels), self.batch[1][:3])
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "test.pt"
             train.save(path, other, "initial", steps=0)
@@ -174,15 +139,8 @@ class FieldTests(unittest.TestCase):
                 )
             evidence = {}
             result = loaded.predict(self.obs, evidence=evidence)
-            torch.testing.assert_close(evidence["point_score"], self.model(self.batch))
+            torch.testing.assert_close(result["score"], self.model(self.batch))
             torch.testing.assert_close(result["score"], evidence["components"].sum(1))
-            torch.testing.assert_close(
-                result["score"],
-                (
-                    evidence["neighbor_weights"]
-                    * evidence["point_score"][evidence["neighbor_rows"]]
-                ).sum(1),
-            )
             np.testing.assert_array_equal(result["slots"], self.obs.ids)
             self.assertTrue(torch.equal(result["logits"], self.obs.logits))
             self.assertTrue(torch.equal(result["semantic"], self.obs.logits.argmax(1)))

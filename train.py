@@ -413,12 +413,37 @@ def beam_probe(model, host):
 
 @torch.no_grad()
 def normal_probe(model, host):
-    """Independent of the analytic fit. Never update model statistics here."""
+    """Pair the intact context with within-frame channel permutations.
+
+    Keep targets, comparison levels and all other channels fixed. These
+    interventions test conditional prediction, not anomaly performance.
+    """
     result = []
     for frame, r in p.normal_populations()[1]:
         sample = stu_batch(host, r)
+        (x, marks, logits), labels = sample
         n, nll, ce = objective(model, sample, False)
-        scores = torch.cat([model(b) for b in blocks(sample[0])])
+        ids = np.random.default_rng([p.SEED, frame]).permutation(len(x))
+        controls = {}
+        for name, cols in (
+            ("physical", slice(None, 4)),
+            ("appearance", slice(4, None)),
+        ):
+            shuffled = x.clone()
+            shuffled[:, cols] = x[ids, cols]
+            _, loss, semantic = objective(
+                model, ((shuffled, marks, logits), labels), False
+            )
+            controls[name] = dict(nll=loss / n, semantic=semantic / n)
+        data = [model(b, explain=True) for b in blocks(sample[0])]
+        scores = torch.cat([b["score"] for b in data])
+        costs = torch.cat([b["components"] for b in data])
+        torch.testing.assert_close(scores, costs.sum(1))
+        if not scores.isfinite().all():
+            raise ValueError("Nonfinite normal score")
+        # Partition the most extreme normal scores using the strict
+        # benchmark budget for diagnostics only, never deployment.
+        tail = costs[scores.topk(math.ceil(n / 10000)).indices]
         result.append(
             dict(
                 frame=frame,
@@ -426,9 +451,33 @@ def normal_probe(model, host):
                 nll=nll / n,
                 semantic=ce / n,
                 mean_score=scores.mean().item(),
+                shuffled=controls,
+                tail_components=tail.sum(0).tolist(),
+                tail_points=len(tail),
             )
         )
     return result
+
+
+def score_gradients(model, sample):
+    """Check the actual readout independently of the training loss."""
+    x, marks, logits = next(blocks(sample[0]))
+    x = x.detach().requires_grad_()
+    marks = marks.detach().requires_grad_()
+    score = model((x, marks, logits))
+    dx, dm, *grads = torch.autograd.grad(score.mean(), (x, marks, *model.parameters()))
+    if not all(
+        g.isfinite().all() and g.abs().max() > 0
+        for g in (dx[:, :4], dx[:, 4:], *dm.T, *grads)
+    ):
+        raise ValueError("Nonfinite or disconnected deployment path")
+    return dict(
+        points=len(x),
+        tensors=len(grads),
+        physical=dx[:, :4].norm().item(),
+        appearance=dx[:, 4:].norm().item(),
+        marks=dm.norm(dim=0).tolist(),
+    )
 
 
 def check(args, host):
@@ -486,7 +535,9 @@ def check(args, host):
             for k, v in model.named_parameters()
             if v.grad is not None and v.grad.abs().max().item() > 0
         )
-    report.update(history=history, scans=len(fit))
+    report.update(
+        history=history, scans=len(fit), score_gradients=score_gradients(model, sample)
+    )
     if reach != initial.keys() or any(
         not torch.equal(v, initial[k]) for k, v in model.named_parameters()
     ):
@@ -568,7 +619,7 @@ def train(args, host):
         before = validation(model, host)
         history.append(dict(epoch=0, probe=before))
         print("Initial probe", before, flush=True)
-        best = before["nll"] + before["semantic"]
+        best = before
         save(dest / "model.pt", model, stage, steps=0)
         persist(False)
     while epoch < args.epochs:
@@ -614,10 +665,14 @@ def train(args, host):
             )
         )
         print(history[-1], flush=True)
-        criterion = probe["nll"] + probe["semantic"]
-        improved = criterion < best
+        # A better semantic classifier alone must never promote a checkpoint
+        # with worse conditional event probabilities.
+        improved = (
+            probe["nll"] < best["nll"]
+            and probe["nll"] + probe["semantic"] < best["nll"] + best["semantic"]
+        )
         if improved:
-            best = criterion
+            best = probe
             save(dest / "model.pt", model, stage, steps=steps)
         totals.fill(0)
         index = 0
