@@ -1,8 +1,9 @@
 # SERVE
 
-**Reliability 207** is the sole research parent for LiDAR anomaly segmentation.
-It scores each observed return while preserving the frozen LitePT host's logits,
-semantic prediction and original slot. The enhancement has 720,657 parameters.
+**SERVE** scores observed LiDAR returns with one joint appearance, template and
+geometry network. It preserves each native LitePT logit, prediction and slot.
+The default is the untrained expansion of **Reliability 207**, the selected
+research parent. The table reports existing measurements before joint training.
 
 | Fixed Dev-192 | AP ↑ | AUROC ↑ | FPR95 ↓ | 0.01% FPR | 0.1% FPR | 1% FPR |
 |---|---:|---:|---:|---:|---:|---:|
@@ -29,9 +30,10 @@ The earlier ledger, reports and experiment code are available at Git revision
 
 Use the [pinned environment](requirements.txt) and set `STU_ROOT` if the dataset
 is outside `~/Data/STU`. Weights and evaluation arrays are local. Inference needs
-`assets/host.pt` and `assets/runs/reliability-207/model.pt`. Training also needs
-`assets/runs/direct-field/model.pt` for the original score and retrieval targets.
-The two corresponding `-dev` directories contain paired evaluation evidence.
+`assets/host.pt` and `assets/runs/joint/initial.pt` or a fitted joint checkpoint.
+Migration and training require `assets/runs/reliability-207/model.pt`.
+Direct Field remains a historical comparison. The corresponding `-dev`
+directories contain paired evaluation evidence.
 
 ## Predict a scan
 
@@ -44,97 +46,120 @@ python train.py predict SCAN.bin OUTPUT.scores --native-output OUTPUT.npz
 
 `OUTPUT.scores` contains one float32 value per input slot, including zero for empty slots. The optional NPZ stores the slot count, observed slot IDs, native logits, semantic predictions and observed-point scores. A caller with aligned host observations can use `train.load_model().predict(observations)` under `torch.inference_mode()`. Pass `--checkpoint` to predict with a different unified checkpoint.
 
-## Train and evaluate
+## Model
 
-Use fresh destinations. The default continuation restores Adam and resumes
-seed 207 after 192 reliability updates. The step and wall-time limits apply
-to additional updates. Only the first limit reached ends the fit.
+The trainable enhancement consumes frozen native features and raw returns.
+The inherited hierarchy encodes appearance A and measured geometry G.
+The new T token is a soft selection over **all 512 joint templates**. The
+three inherited banks have separate coordinates. Their row numbers are never
+assumed to be aligned. Each A/T/G role attends to all three roles on eight
+spatial neighbors before 15 layers of 256-wide joint attention with 16 heads.
+The point decoder projects the resulting state into the inherited retrieval
+coordinates, spatial affinity and regional readout. Native logits and slots
+pass through unchanged.
+
+For a ray direction, pool log ranges by direction and exclude the entire
+target direction before choosing angular neighbors. The training crop uses
+these neighbors from the full scan. A separate encoder of the other raw
+rays predicts a template prior and one Student-t distribution per template.
+Only after predicting its location and scale does the model evaluate the
+observed log range. Neither the full-scan host nor center tokens enter this
+prediction. The verification path may see the center.
+
+For template j, let p be the predicted density, π the prior, and A and G
+the nonnegative cosine mismatch energies from the jointly updated tokens.
+The joint cost is `-logsumexp(log π + log p - A - G)` over j. It is a
+compatibility score, not an anomaly probability. The decoder receives this
+cost, both marginal costs and the range cost before spatial pooling.
+With no alternate direction the range term is neutral and the prior uniform.
+
+## Initialization
+
+The default weights are `assets/runs/joint/initial.pt`. To rebuild them in a
+fresh checkout with the local parent installed, run the first command below.
+Use fresh output directories. The second command checks one real training
+draw, including backward propagation, without optimizer updates.
 
 ```bash
-python train.py train assets/runs/candidate --steps 48 --seconds 300
-python prepare.py evaluate assets/runs/candidate-dev \
-  --checkpoint assets/runs/candidate/model.pt --parent assets/runs/reliability-207-dev
+python train.py train assets/runs/joint --checkpoint assets/runs/reliability-207/model.pt --steps 0
+python train.py train assets/runs/joint-check --steps 0 --check
 python -m unittest discover -s tests
 ```
 
-To replay the selected training stage from its teacher, use
-`python train.py train assets/runs/replay --checkpoint assets/runs/direct-field/model.pt --seed 207 --steps 192 --seconds 3600`.
-This uses inherited initialization. It does not recreate the teacher from scratch.
-The recorded fit took 314.91 seconds and the official evaluation took 428.11 seconds.
+The new network has 10,684,247 parameters. The 720,657 inherited parameters
+start at the selected endpoint. The wider layers copy each fitted projection
+into four channel groups, preserve Q/K/V packing and scale residual outputs
+by the inverse square root of depth. The ray encoder starts from point and
+local pooling weights. Three bias-free output projections start at zero.
+This preserves the deployed function while the new layers receive direct
+supervision from the first backward pass. No teacher is invoked at inference.
 
-## What runs today
+Hard nearest-reference selection, fixed neighborhood scales, score calibration
+and connected components remain in the inherited path. These are transitional
+dependencies. Equal initialization does not show that the learned mechanism
+can replace them or that optimized scores will preserve recall.
 
-The appearance stream A uses native features and logits. The geometry stream G
-encodes raw returns and measured surface structure. A and G retain separate
-normal distances. Their tokens interact with normal template summaries T,
-retrieve four joint references and verify each against surrounding observations.
-A shared relation conditions the evidence gains and spatial aggregation.
-The regional readout refines the score over connected same-class surfaces.
+## Zero-update verification
 
-On verified normal returns, the final score changes the temperature of the
-frozen logits during training. The loss measures probability assigned to the
-admissible class set. Registered revisits supply additional class targets and
-independent physical observations. Direct Field anchors point scores and
-the boundary between selected and excluded references. No teacher runs at
-inference. Semantic error alone cannot identify anomalies.
+With code `557e3d6`, the exported candidate matched all 192 parent scan
+signatures for scores, native logits, semantic labels and slots. All
+91,301,976 ordered reference IDs matched by scan. All 18,904,679 eligible
+scores matched the stored array elementwise. At the three parent thresholds
+this reproduced 1,889 / 18,896 / 188,962 false alarms and 3,990 / 5,660 /
+7,072 detected points, with one tied normal at each threshold. Thus the
+parent Dev-192 metrics apply at initialization. No calibration refit or
+optimizer step was performed.
 
-## Proposed end-to-end model
+The same verification loop took 363.95 s for the parent and 836.37 s for
+the expansion, with peak allocated CUDA memory of 1.11 and 1.60 GB.
+A separate backward check used 256 normal centers and 15 registered
+pairs. Every parameter tensor in the 15 new attention layers received a
+nonzero gradient. All parameters stayed unchanged. See the local
+`assets/runs/joint-check/check.json`. This checks gradient reach only.
 
-**Design only.** A normal surface may look ambiguous at long range yet remain
-physically consistent across observations. Conversely, an unfamiliar object
-may receive a confident native class. Test whether one normal explanation can
-account for appearance and physical structure together, conditional on what
-the sensor could observe. Keep evidence of absolute mismatch even when one
-reference wins the relative ranking.
+## Joint training plan
 
-1. Encode native appearance and raw XYZ with optional remission in a shared
-   multiscale point network with separate input projections. Use relative
-   displacement, range and local sampling density to learn neighborhood
-   influence. Keep a sparse spatial index for memory efficiency. Increase
-   width, depth and template capacity only against matched compute controls.
-2. Learn normal template tokens from fit scans. A context query excluding
-   the center proposes plausible templates. Each template predicts a
-   distribution over the withheld appearance and measured geometry. Use a
-   normalized mixture likelihood so equally poor matches cannot receive
-   high support merely because one wins a softmax. Evaluate marginal support
-   and joint support under the same template identity. Keep the observed
-   target independent of its prediction, including through host features
-   with overlapping receptive fields.
-3. Let a point and region decoder attend to these distributions, observed
-   residuals and neighboring evidence, then emit one score per slot. Learn
-   cross-point affinity and pooling instead of enforcing same-class 0.3 m
-   connectivity, 1 m and 0.25 m gates or fixed regional quartiles. Replace
-   fixed range bins, hard clipping and hand-composed evidence with learned
-   conditional scales and a shared readout. Neighborhood size and sparse
-   indexing remain compute choices. Evaluation cutoffs remain fixed.
-4. Train the complete enhancement jointly with the host frozen. Retain the
-   current semantic reliability signal initially. Predict held-out normal
-   revisit geometry and mapped categories from the source scan alone.
-   Exclude missing or occluded targets from supervision. Test component-balanced
-   sampling and preservation of within-scan peak ordering on normals to reduce
-   domination by large surfaces. Peak preservation is a migration aid and
-   cannot establish anomaly recall.
+Start at the verified zero-update export. Run one fixed seed-207 endpoint
+on STU 206 fit data for 192 **additional** draws, allowing 1,800 seconds of
+loop time. The draw stream restarts at zero for this new objective. Each draw
+uses a three-frame normal crop, up to 256 sampled centers and the registered
+peers. All enhancement roles are optimized together. Do not update the host
+or select weights or thresholds with development labels.
 
-### How to test the design
+```bash
+python train.py train assets/runs/joint-207 \
+  --checkpoint assets/runs/joint/initial.pt --seed 207 --steps 192 --seconds 1800
+```
 
-- Start with a matched 192-update comparison from Direct Field with and
-  without categorical supervision. Hold normal draws, teacher, physical targets,
-  optimizer and gradient bounds fixed. This isolates the recent training change.
-- Build a single complete candidate from Reliability 207. Preserve its
-  computation at initialization through copied weights and zero-initialized
-  changes inside the same graph. Verify ordered templates, scores, native
-  outputs, alarms and ties through that graph before fitting. Remove each
-  inherited rule only after testing the learned replacement. Never blend a
-  second detector into deployment.
-- Compare shared templates with independent A/G assignments and a
-  parameter-matched context-only predictor. Shuffle template identities within
-  matched range and density groups on normal probes. If the shared explanation
-  cannot predict independent observations better, reconsider its role before
-  scaling. Check template utilization and collapse, gradient reach, actual
-  updates and sensitivity to measured geometry.
-- Compare complete endpoints on Dev-192 using [program.md](program.md).
-  Inspect all identity exchanges, especially the five recurring losses,
-  FPR95, calibration transfer and inference cost. Never train on these IDs.
-  Test removing the teacher losses and then fresh normal-only enrollment
-  separately. Success with inherited weights alone leaves initialization
-  dependence unresolved.
+- Fresh Adam moments use 1e-5 for inherited parameters and 1e-4 for the
+  expansion. The parent's Adam second moments supply a normalized sensitivity
+  penalty on inherited displacement. They are proxies for sensitivity.
+- Keep the mapped semantic reliability loss and measured peer agreement.
+  Train the center-excluded mixture by log-range negative log likelihood.
+  Fit context and joint template probabilities to the parent's four identities
+  and marginalize template class probabilities over the admissible classes.
+- Distill point scores, A/G coordinates, component peak order and retrieval
+  boundaries from the frozen parent. Bound the retrieval gradient before
+  global clipping. Teacher and student use matching zero-dropout attention
+  kernels during fitting. No gradient or optimizer update enters the teacher.
+- Inspect `fit.json` for completed draws, component losses, actual updates and
+  gradient coverage. If the wall budget interrupts the planned updates,
+  resume from `model.pt` with the same seed and only the remaining steps in
+  a fresh directory. A continuation restores model, optimizer and draw index.
+  Do not compare an incomplete endpoint as a 192-step fit.
+
+After the planned fit, evaluate once with the fixed evaluator.
+
+```bash
+python prepare.py evaluate assets/runs/joint-207-dev \
+  --checkpoint assets/runs/joint-207/model.pt --parent assets/runs/reliability-207-dev
+```
+
+Compare paired AP, FPR95, AUROC, calibration, identity exchanges and cost
+at all three budgets. Track the five recurring losses against Direct Field
+separately. Compare consequential changes on a matched second seed before
+promotion. A gain in this fit alone cannot distinguish increased capacity,
+additional updates and the contribution of shared templates. The matched
+control should continue the parent for the same draws. For mechanism
+attribution, compare against independent A/G assignments with matched
+capacity and query observations.

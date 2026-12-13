@@ -69,31 +69,52 @@ class ParentTests(unittest.TestCase):
         parent = train.load_model(train.PARENT, device="cpu")
         model = train.migrate(train.load_model(train.PARENT, init_seed=711, device="cpu"))
         other = train.migrate(train.load_model(train.PARENT, init_seed=913, device="cpu"))
-        torch.testing.assert_close(model.state_dict(),other.state_dict(),rtol=0,atol=0)
+        torch.testing.assert_close(model.state_dict(), other.state_dict(), rtol=0, atol=0)
         rng = np.random.default_rng(402)
-        xyz = rng.normal(size=(97,3)).astype(np.float32)
-        xyz[:,0] += 8
-        obs = train.p.PointObservations(xyz, np.arange(len(xyz))*3,
-            torch.randn(len(xyz),model.native_width),torch.randn(len(xyz),model.classes),
-            tuple(map(str,range(model.classes))))
+        xyz = rng.normal(size=(97, 3)).astype(np.float32)
+        xyz[:, 0] += 8
+        obs = train.p.PointObservations(
+            xyz,
+            np.arange(len(xyz)) * 3,
+            torch.randn(len(xyz), model.native_width),
+            torch.randn(len(xyz), model.classes),
+            tuple(map(str, range(model.classes))),
+        )
         before, after = {}, {}
         with torch.inference_mode():
-            expected = parent.predict(obs,evidence=before)
-            actual = model.predict(obs,evidence=after)
-            for k in ("score","semantic","logits"):
-                self.assertTrue(torch.equal(expected[k],actual[k]))
-            np.testing.assert_array_equal(expected["slots"],actual["slots"])
-            self.assertTrue(torch.equal(before["reference_ids"],after["reference_ids"]))
+            expected = parent.predict(obs, evidence=before)
+            actual = model.predict(obs, evidence=after)
+            for k in ("score", "semantic", "logits"):
+                self.assertTrue(torch.equal(expected[k], actual[k]))
+            np.testing.assert_array_equal(expected["slots"], actual["slots"])
+            self.assertTrue(torch.equal(before["reference_ids"], after["reference_ids"]))
             self.assertTrue(after["explanation"]["costs"].isfinite().all())
+            # An isolated intervention on this in-memory copy must change
+            # deployed scores through joint evidence alone, with IDs fixed.
+            model.explanation.support.weight[0, 0] = 1
+            changed = {}
+            result = model.predict(obs, evidence=changed)
+            self.assertTrue(torch.equal(changed["reference_ids"], after["reference_ids"]))
+            self.assertFalse(torch.equal(result["score"], actual["score"]))
+            self.assertTrue(torch.equal(result["logits"], actual["logits"]))
 
 
 class ExplanationTests(unittest.TestCase):
     def test_target_and_repeated_ray_do_not_enter_context(self):
-        xyz = np.array([[1.,0,0],[2.,0,0],[3.,1,0],[3.,-1,0],[4.,0,1]])
+        xyz = np.array([[1.0, 0, 0], [2.0, 0, 0], [3.0, 1, 0], [3.0, -1, 0], [4.0, 0, 1]])
         context, observed, available = train.angular_context(xyz)
         self.assertTrue(available)
         xyz[:2] *= 4
         changed, target, _ = train.angular_context(xyz)
-        np.testing.assert_array_equal(context[:2],changed[:2])
-        self.assertFalse(np.array_equal(observed[:2],target[:2]))
+        np.testing.assert_array_equal(context[:2], changed[:2])
+        self.assertFalse(np.array_equal(observed[:2], target[:2]))
         self.assertFalse(train.angular_context(xyz[:2])[2])
+
+    def test_peak_order_uses_one_eligible_teacher_peak_per_component(self):
+        groups = np.array([0, 0, 0, 1, 1])
+        inside = np.array([False, True, True, True, True])
+        teacher = torch.tensor([9.0, 2.0, 1.0, 1.0, 0.0])
+        student = torch.tensor([-1.0, 2.0, 8.0, 1.0, 4.0], requires_grad=True)
+        self.assertEqual(train.peak_loss(groups, inside, student, teacher).item(), 0.0)
+        swapped = student.flip(0)
+        self.assertGreater(train.peak_loss(groups, inside, swapped, teacher).item(), 0.0)
