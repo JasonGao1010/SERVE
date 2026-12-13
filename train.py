@@ -243,6 +243,9 @@ class SERVE(nn.Module):
         self.context_key = nn.Linear(WIDTH, WIDTH, bias=False)
         self.ray_key = nn.Linear(WIDTH, 2 * WIDTH, bias=False)
         self.initialize()
+        # Cosines alone can change relative odds by at most exp(2). A free
+        # bilinear metric preserves the initial scores without that bound.
+        self.routing = nn.Parameter(torch.eye(WIDTH))
 
     @torch.no_grad()
     def initialize(self):
@@ -279,7 +282,11 @@ class SERVE(nn.Module):
         _, keys, location, scale = dictionary
         c = (context - self.context_mean) / self.context_scale
         query = F.normalize(self.context_encoder(c))
-        prior = self.mass.log() - squared_distance(c, self.context) / (2 * c.shape[1]) + query @ keys.T
+        prior = (
+            self.mass.log()
+            - squared_distance(c, self.context) / (2 * c.shape[1])
+            + (query @ self.routing) @ keys.T
+        )
         if not available:
             prior = self.mass.log().expand_as(prior)
         base = context[:, 3:4]

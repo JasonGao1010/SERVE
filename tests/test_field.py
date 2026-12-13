@@ -80,3 +80,17 @@ class FieldTests(unittest.TestCase):
     def test_detector_checkpoint_cannot_be_used_as_initialization(self):
         with self.assertRaises(ValueError):
             train.restore(dict(kind="function-preserving-atg"), "cpu")
+
+    @torch.no_grad()
+    def test_routing_can_overcome_rare_template_odds(self):
+        model = train.SERVE(self.stats)
+        _, c, _, _ = self.batch
+        dictionary = model.dictionary()
+        x = (c - model.context_mean) / model.context_scale
+        base = model.mass.log() - train.squared_distance(x, model.context) / (2 * x.shape[1])
+        q = torch.nn.functional.normalize(model.context_encoder(x))
+        before = model.conditional(c, dictionary, True)[0]
+        torch.testing.assert_close(before, (base + q @ dictionary[1].T).log_softmax(1), atol=0, rtol=0)
+        model.routing.mul_(1000)
+        change = model.conditional(c, dictionary, True)[0] - base
+        self.assertGreater((change.amax(1) - change.amin(1)).max().item(), 2.0)
