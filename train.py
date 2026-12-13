@@ -14,7 +14,7 @@ from scipy.spatial import cKDTree
 import prepare as p
 import nuscenes_data as nu
 
-KIND = "continuous-template"
+KIND = "angular-continuous-template"
 DEFAULT_CHECKPOINT = p.ROOT / "assets/runs/continuous/model.pt"
 
 
@@ -27,53 +27,75 @@ def directions(xyz):
 
 
 def angular_context(xyz, rows, device, reference=None):
-    """Summarize disjoint angular regions excluding the entire target ray.
+    """Leave out a direction in a fixed equal-solid-angle binary partition.
 
-    Morton order on the unit sphere gives one binary hierarchy per scan.
-    Every other direction appears exactly once, in the sibling of an
-    ancestor of the query leaf. Grouping never reads the target range.
-    For an independent view, hide its nearest registered direction.
+    Azimuth and sin(elevation) have constant solid-angle Jacobian. Split
+    alternately in these coordinates. The same cell has identical boundaries
+    on sparse and dense sensors. Average occupied children equally at each
+    split, without treating unobserved directions as zero-range samples.
     """
     axes, log_range = directions(xyz)
     observed, depth = (axes, log_range) if reference is None else directions(reference)
     rays, inverse = np.unique(observed, axis=0, return_inverse=True)
-    # Interleave the 21 bits needed for [-1,1] at six decimal places.
-    grid = np.rint((1 + rays) * 1e6).astype(np.int64)
-    code = np.zeros(len(grid), np.int64)
-    for bit in range(21):
-        for axis in range(3):
-            code |= ((grid[:, axis] >> bit) & 1) << (3 * bit + axis)
-    order = code.argsort()
     selected = (
         inverse[rows] if reference is None else cKDTree(rays).query(axes[rows])[1]
     )
-    rank = np.empty_like(order)
-    rank[order] = np.arange(len(order))
-    index = torch.as_tensor(rank[selected], device=device)
-    target = torch.as_tensor(axes[rows], dtype=torch.float32, device=device)
+    target = torch.as_tensor(axes[rows], device=device, dtype=torch.float32)
+    # Angular quantization is finer than the input direction rounding.
+    azimuth = np.arctan2(rays[:, 1], rays[:, 0]) / (2 * np.pi) + 0.5
+    uv = np.column_stack((azimuth % 1, (rays[:, 2] + 1) / 2))
+    bits = 26
+    grid = np.minimum((uv * (1 << bits)).astype(np.int64), (1 << bits) - 1)
+    code = np.zeros(len(grid), np.int64)
+    for bit in range(bits):
+        code |= ((grid[:, 0] >> bit) & 1) << (2 * bit + 1)
+        code |= ((grid[:, 1] >> bit) & 1) << (2 * bit)
     avg = np.bincount(inverse, weights=depth) / np.bincount(inverse)
-    sums = torch.as_tensor(
-        np.column_stack((rays, avg, avg**2, np.ones(len(rays))))[order], device=device
-    )
+    values = np.column_stack((rays, avg, rays**2, avg**2))
+    order = code.argsort()
+    keys, start, counts = np.unique(code[order], return_index=True, return_counts=True)
+    values = np.add.reduceat(values[order], start, axis=0) / counts[:, None]
+    index = np.searchsorted(keys, code[selected])
     levels = []
-    while len(sums) > 1:
-        if len(sums) % 2:
-            sums = F.pad(sums, (0, 0, 0, 1))
-        levels.append(sums[index ^ 1])
-        index = index // 2
-        sums = sums[::2] + sums[1::2]
+    for bit in range(2 * bits):
+        if len(keys) == 1:
+            break
+        # Sorted binary cell ids can have at most one adjacent sibling.
+        paired = np.flatnonzero((keys[1:] >> 1) == (keys[:-1] >> 1))
+        keys = keys >> 1
+        if not len(paired):
+            continue
+        sibling = np.full(len(keys), -1, dtype=np.int64)
+        sibling[paired] = paired + 1
+        sibling[paired + 1] = paired
+        other = sibling[index]
+        valid = other >= 0
+        if valid.any():
+            moments = values[other]
+            spread = np.sqrt(np.maximum(0, moments[:, 4:] - moments[:, :4] ** 2))
+            # Sqrt solid angle, not the number of laser returns, defines scale.
+            scale = math.sqrt(4 * math.pi / 2 ** (2 * bits - bit))
+            feature = np.column_stack(
+                (
+                    moments[:, :3] - axes[rows],
+                    moments[:, 3],
+                    spread[:, 3],
+                    np.full(len(rows), scale),
+                    spread[:, :3],
+                )
+            ).astype(np.float32)
+            feature[~valid] = 0
+            levels.append(feature)
+        values[paired] = (values[paired] + values[paired + 1]) / 2
+        keep = np.ones(len(keys), dtype=bool)
+        keep[paired + 1] = False
+        index = keep.cumsum()[index] - 1
+        values, keys = values[keep], keys[keep]
     if not levels:
-        levels.append(sums.new_zeros((len(rows), 6)))
-    regions = torch.stack(levels, 1)
-    n = regions[:, :, 5:]
-    mean = regions[:, :, :5] / n.clamp_min(1)
-    std = (mean[:, :, 4:] - mean[:, :, 3:4].square()).clamp_min(0).sqrt()
-    data = torch.cat(
-        (mean[:, :, :3] - target[:, None], mean[:, :, 3:4], std, n.log1p()), 2
-    )
+        levels.append(np.zeros((len(rows), 9), np.float32))
     return (
         target,
-        data.float(),
+        torch.as_tensor(np.stack(levels, 1), device=device),
         torch.as_tensor(log_range[rows], device=device, dtype=torch.float32),
     )
 
@@ -160,7 +182,9 @@ class SERVE(nn.Module):
         self.config = dict(features=features, classes=classes, width=width, depth=depth)
         self.classes = classes
         d = 1 + features + classes
-        self.region = nn.Sequential(nn.Linear(9, 64), nn.GELU(), nn.Linear(64, 65))
+        self.register_buffer("origin", torch.zeros(d))
+        self.register_buffer("unit", torch.ones(d))
+        self.region = nn.Sequential(nn.Linear(12, 64), nn.GELU(), nn.Linear(64, 65))
         self.context = nn.Sequential(
             nn.Linear(67, width),
             *[Residual(width) for _ in range(depth)],
@@ -180,6 +204,18 @@ class SERVE(nn.Module):
                         v.div_(math.sqrt(depth))
 
     def template(self, axis, regions):
+        # Range statistics and target share the same fitted log-distance units.
+        mean = (regions[:, :, 3:4] - self.origin[0]) / self.unit[0]
+        mean = torch.where(regions[:, :, 5:6] > 0, mean, 0.0)
+        regions = torch.cat(
+            (
+                regions[:, :, :3],
+                mean,
+                regions[:, :, 4:5] / self.unit[0],
+                regions[:, :, 5:],
+            ),
+            2,
+        )
         x = self.region(
             torch.cat((axis[:, None].expand(-1, regions.shape[1], -1), regions), 2)
         )
@@ -201,6 +237,7 @@ class SERVE(nn.Module):
 
     def forward(self, batch, allowed=None, explain=False):
         axis, regions, y = batch
+        y = (y - self.origin) / self.unit
         center, scale, slope, shape = self.template(axis, regions)
         g = y[:, :1] - center[:, :1]
         conditional = center[:, 1:] + g * slope
@@ -215,10 +252,10 @@ class SERVE(nn.Module):
                 score=score,
                 components=parts,
                 precision=precision,
-                expected=center,
+                expected=center * self.unit + self.origin,
                 scale=scale,
                 shape=shape,
-                appearance_given_range=conditional,
+                appearance_given_range=conditional * self.unit[1:] + self.origin[1:],
             )
         if allowed is None:
             return result
@@ -261,17 +298,65 @@ def blocks(batch):
     return zip(*(x.split(16384) for x in batch))
 
 
-def stu_batch(host, record):
+def matched_rows(raw, angles):
+    """Match physical elevations on the organized OS1-128 training scans.
+
+    Only this data reader uses the hardware layout. Return original row
+    identities. Never synthesize a missing return or extend the field of view.
+    """
+    beams = 128
+    columns, rem = divmod(raw["slot_count"], beams)
+    if rem or not columns:
+        raise ValueError("Unrecognized STU scan organization")
+    ring = raw["slots"] // columns
+    x = raw["xyzi"]
+    elevation = np.arctan2(x[:, 2], np.hypot(x[:, 0], x[:, 1]))
+    ids, starts = np.unique(ring, return_index=True)
+    pitch = np.array([np.median(a) for a in np.split(elevation, starts[1:])])
+    if np.any(np.diff(ring) < 0) or np.median(np.diff(pitch)) >= 0:
+        raise ValueError("Expected ordered STU beam rows")
+    overlap = angles[(angles >= pitch.min()) & (angles <= pitch.max())]
+    if not len(overlap):
+        raise ValueError("No common elevation interval")
+    keep = ids[np.abs(pitch[:, None] - overlap).argmin(0)]
+    return np.flatnonzero(np.isin(ring, keep))
+
+
+def append_view(batch, other):
+    # Padding is masked before pooling, never interpreted as a physical ray.
+    levels = max(batch[1].shape[1], other[1].shape[1])
+
+    def pad(x):
+        return F.pad(x, (0, 0, 0, levels - x.shape[1]))
+
+    return (
+        torch.cat((batch[0], other[0])),
+        torch.cat((pad(batch[1]), pad(other[1]))),
+        torch.cat((batch[2], other[2])),
+    )
+
+
+def stu_batch(host, record, angles=None):
     raw = p.read_normal_record(record)
     rows = np.flatnonzero(raw["normal"])
     obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
     if not len(rows) or not np.array_equal(obs.ids, raw["slots"]):
         raise ValueError("Invalid training slot correspondence")
-    return (
-        observations(obs, rows),
-        torch.as_tensor(raw["allowed"][rows], device=obs.features.device),
-        0,
-    )
+    batch = observations(obs, rows)
+    targets = raw["allowed"][rows]
+    extra = 0
+    if angles is not None:
+        keep = matched_rows(raw, angles)
+        valid = np.flatnonzero(raw["normal"][keep])
+        if len(valid):
+            # Recompute both branches on the actual sparse measurements.
+            sparse = p.adapted_observations(host, raw["xyzi"][keep], raw["slots"][keep])
+            if not np.array_equal(sparse.ids[valid], raw["slots"][keep[valid]]):
+                raise ValueError("Sparse slot alignment changed")
+            batch = append_view(batch, observations(sparse, valid))
+            targets = np.concatenate((targets, raw["allowed"][keep[valid]]))
+            extra = len(valid)
+    return batch, torch.as_tensor(targets, device=obs.features.device), extra
 
 
 def external_batch(host, item, mapping, static):
@@ -284,25 +369,17 @@ def external_batch(host, item, mapping, static):
         # The second observation supplies context only. Keep current, measured
         # targets. Pad empty regions for scans with different tree depths.
         other = observations(obs, rows, registered)
-        left, right = batch[1], other[1]
-        levels = max(left.shape[1], right.shape[1])
-
-        def pad(x):
-            return F.pad(x, (0, 0, 0, levels - x.shape[1]))
-
-        batch = (
-            torch.cat((batch[0], other[0])),
-            torch.cat((pad(left), pad(right))),
-            torch.cat((batch[2], other[2])),
-        )
+        batch = append_view(batch, other)
         targets = np.concatenate((targets, mapping[current.labels[rows]]))
     return batch, torch.as_tensor(targets, device=obs.features.device), len(rows)
 
 
 def population(stage, host):
-    if stage == "adapt":
-        return p.normal_populations()[0], lambda item: stu_batch(host, item[1])
     scenes, mapping, static = nu.training_scenes()
+    if stage == "adapt":
+        angles = nu.beam_angles(scenes)
+        print("Training beam elevations (degrees)", np.degrees(angles), flush=True)
+        return p.normal_populations()[0], lambda item: stu_batch(host, item[1], angles)
     pairs = [
         (scan, sequence[j + 1 if j + 1 < len(sequence) else j - 1])
         for sequence in scenes
@@ -372,18 +449,59 @@ def load_model(path=DEFAULT_CHECKPOINT, *, device="cuda"):
     return restore(torch.load(path, map_location="cpu", weights_only=True), device)
 
 
-def initialize(host, record):
-    raw = p.read_normal_record(record)
-    features, logits = host(raw["xyzi"])
-    return SERVE(features.shape[1], logits.shape[1]).cuda()
+@torch.no_grad()
+def initialize(host):
+    """Stream every fit return once. No labels except the official inlier mask.
+
+    The axes of log range, host features and native logits have different
+    units. Use STU fit statistics as a common coordinate system for both
+    domains. Never update these statistics during validation or prediction.
+    """
+    count = 0
+    total = squares = 0
+    for index, (_, record) in enumerate(p.normal_populations()[0], 1):
+        raw = p.read_normal_record(record)
+        features, logits = host(raw["xyzi"])
+        rows = np.flatnonzero(raw["normal"])
+        z = directions(raw["xyzi"][rows, :3])[1]
+        values = torch.cat(
+            (
+                torch.as_tensor(
+                    z[:, None], device=features.device, dtype=features.dtype
+                ),
+                features[rows],
+                logits[rows],
+            ),
+            1,
+        ).double()
+        count += len(rows)
+        total = total + values.sum(0)
+        squares = squares + values.square().sum(0)
+        if index % 50 == 0:
+            print("Coordinate statistics", index, count, flush=True)
+    origin = total / count
+    std = (squares / count - origin.square()).clamp_min(0).sqrt()
+    if not torch.isfinite(std).all() or not torch.isfinite(origin).all():
+        raise ValueError("Nonfinite fitted coordinates")
+    model = SERVE(features.shape[1], logits.shape[1]).cuda()
+    model.origin.copy_(origin)
+    model.unit.copy_(torch.where(std > 0, std, 1.0))
+    return model, count
 
 
 def check(args, host):
     """Exercise the actual data and backward paths without creating an optimizer."""
-    model = initialize(host, p.normal_populations()[0][0][1])
+    start = time.perf_counter()
+    model, count = initialize(host)
+    elapsed = time.perf_counter() - start
     initial = {k: v.detach().clone() for k, v in model.named_parameters()}
     reach = set()
-    report = dict(steps=0, parameters=sum(v.numel() for v in initial.values()))
+    report = dict(
+        steps=0,
+        coordinate_points=count,
+        coordinate_seconds=elapsed,
+        parameters=sum(v.numel() for v in initial.values()),
+    )
     torch.cuda.reset_peak_memory_stats()
     for stage in ("pretrain", "adapt"):
         items, draw = population(stage, host)
@@ -404,7 +522,7 @@ def check(args, host):
                 dict(
                     index=int(idx),
                     points=int(n - extra),
-                    registered=int(extra),
+                    additional_views_points=int(extra),
                     nll=joint / n,
                     semantic=semantic / n,
                     gradient_norm=norm.item(),
@@ -527,7 +645,7 @@ def train(args, host):
                 epoch=epoch,
                 probe=probe,
                 points=int(totals[0] - totals[1]),
-                registered=int(totals[1]),
+                additional_views_points=int(totals[1]),
                 nll=totals[2] / totals[0],
                 semantic=totals[3] / totals[0],
             )

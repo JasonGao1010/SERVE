@@ -44,9 +44,13 @@ class FieldTests(unittest.TestCase):
         torch.testing.assert_close(axis, b, atol=0, rtol=0)
         torch.testing.assert_close(regions, r, atol=0, rtol=0)
         self.assertFalse(torch.equal(t, target))
-        torch.testing.assert_close(
-            regions[:, :, 5].expm1().sum(1), torch.full((2,), 4.0)
-        )
+        self.assertTrue((regions[:, :, 5] > 0).all())
+        # Changing any other ray must affect one and only one sibling.
+        for i in range(2, 6):
+            modified = xyz.copy()
+            modified[i] *= 2
+            _, c, _ = train.angular_context(modified, [0, 1], "cpu")
+            self.assertEqual(int((c[0, :, 3] != regions[0, :, 3]).sum()), 1)
         self.assertTrue(
             torch.isfinite(
                 self.model.template(*train.angular_context(xyz[:2], [0], "cpu")[:2])[0]
@@ -94,6 +98,34 @@ class FieldTests(unittest.TestCase):
         torch.testing.assert_close(nll, changed)
         logits = self.model(self.batch, explain=True)["appearance_given_range"][0, -3:]
         torch.testing.assert_close(label, -logits.softmax(0)[:2].sum().log())
+
+    @torch.no_grad()
+    def test_change_of_units_preserves_scores_and_semantic_likelihood(self):
+        model = train.SERVE(**self.model.config)
+        model.origin.copy_(torch.arange(9) * 2.0)
+        model.unit.copy_(torch.arange(1, 10.0) ** 2)
+        model.origin[0] = 2.0
+        model.unit[0] = 3.0
+        axis, regions, y = self.batch
+        other_regions = regions.clone()
+        other_regions[:, :, 3] = regions[:, :, 3] * model.unit[0] + model.origin[0]
+        other_regions[:, :, 4] = regions[:, :, 4] * model.unit[0]
+        other = (axis, other_regions, y * model.unit + model.origin)
+        allowed = torch.eye(3, dtype=torch.bool)[torch.arange(len(y)) % 3]
+        torch.testing.assert_close(
+            model(other), self.model(self.batch), rtol=1e-5, atol=1e-5
+        )
+        torch.testing.assert_close(
+            model(other, allowed), self.model(self.batch, allowed), rtol=1e-5, atol=1e-5
+        )
+        a = self.model(self.batch, explain=True)
+        b = model(other, explain=True)
+        torch.testing.assert_close(
+            (b["expected"] - model.origin) / model.unit,
+            a["expected"],
+            rtol=1e-5,
+            atol=1e-5,
+        )
 
     def test_complete_block_coverage(self):
         indices = torch.arange(38117)

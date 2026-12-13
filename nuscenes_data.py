@@ -171,3 +171,27 @@ def training_scenes(root=ROOT):
             raise ValueError("Invalid scene length")
         result.append(sequence)
     return result, mapping, static
+
+
+def beam_angles(scenes):
+    """Robust vertical calibration in sensor axes, one scan per train scene."""
+    measurements = []
+    for sequence in scenes:
+        raw = np.fromfile(sequence[0].path, "<f4").reshape(-1, 5)
+        rings = raw[:, 4].astype(int)
+        if not np.array_equal(rings, raw[:, 4]) or rings.min() < 0:
+            raise ValueError("Invalid LiDAR ring ids")
+        elevation = np.arctan2(raw[:, 2], np.hypot(raw[:, 0], raw[:, 1]))
+        order = rings.argsort()
+        ids, start = np.unique(rings[order], return_index=True)
+        measurements.append(
+            dict(
+                zip(ids, [np.median(x) for x in np.split(elevation[order], start[1:])])
+            )
+        )
+    return np.sort(
+        [
+            np.median([x[i] for x in measurements if i in x])
+            for i in set().union(*measurements)
+        ]
+    )
