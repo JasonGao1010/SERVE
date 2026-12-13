@@ -50,17 +50,50 @@ class FieldTests(unittest.TestCase):
         self.assertGreater(model.input.weight.grad[:model.hidden_width,1:].abs().sum().item(),0)
 
 
-@unittest.skipUnless(train.DEFAULT_CHECKPOINT.is_file(), "requires the local research parent")
+@unittest.skipUnless(train.PARENT.is_file(), "requires the local research parent")
 class ParentTests(unittest.TestCase):
-    def test_default_checkpoint_matches_paired_evidence_and_teacher(self):
+    def test_parent_matches_paired_evidence_and_teacher(self):
         import json
 
-        path = train.DEFAULT_CHECKPOINT
+        path = train.PARENT
         report = path.parent.with_name(path.parent.name + "-dev") / "result.json"
         result = json.loads(report.read_text())
         saved = torch.load(path, map_location="cpu", weights_only=True)
         self.assertEqual(train.p.digest(path), result["checkpoint"])
         self.assertEqual(train.p.digest(train.p.ROOT / saved["field_teacher"]), saved["field_teacher_digest"])
-        model = train.load_model(device="cpu")
+        model = train.load_model(path, device="cpu")
         self.assertEqual(sum(p.numel() for p in model.parameters()), result["parameters"])
         torch.testing.assert_close(model.state_dict(), saved["model"], rtol=0, atol=0)
+
+    def test_expansion_is_seed_independent_and_preserves_scores(self):
+        parent = train.load_model(train.PARENT, device="cpu")
+        model = train.migrate(train.load_model(train.PARENT, init_seed=711, device="cpu"))
+        other = train.migrate(train.load_model(train.PARENT, init_seed=913, device="cpu"))
+        torch.testing.assert_close(model.state_dict(),other.state_dict(),rtol=0,atol=0)
+        rng = np.random.default_rng(402)
+        xyz = rng.normal(size=(97,3)).astype(np.float32)
+        xyz[:,0] += 8
+        obs = train.p.PointObservations(xyz, np.arange(len(xyz))*3,
+            torch.randn(len(xyz),model.native_width),torch.randn(len(xyz),model.classes),
+            tuple(map(str,range(model.classes))))
+        before, after = {}, {}
+        with torch.inference_mode():
+            expected = parent.predict(obs,evidence=before)
+            actual = model.predict(obs,evidence=after)
+            for k in ("score","semantic","logits"):
+                self.assertTrue(torch.equal(expected[k],actual[k]))
+            np.testing.assert_array_equal(expected["slots"],actual["slots"])
+            self.assertTrue(torch.equal(before["reference_ids"],after["reference_ids"]))
+            self.assertTrue(after["explanation"]["costs"].isfinite().all())
+
+
+class ExplanationTests(unittest.TestCase):
+    def test_target_and_repeated_ray_do_not_enter_context(self):
+        xyz = np.array([[1.,0,0],[2.,0,0],[3.,1,0],[3.,-1,0],[4.,0,1]])
+        context, observed, available = train.angular_context(xyz)
+        self.assertTrue(available)
+        xyz[:2] *= 4
+        changed, target, _ = train.angular_context(xyz)
+        np.testing.assert_array_equal(context[:2],changed[:2])
+        self.assertFalse(np.array_equal(observed[:2],target[:2]))
+        self.assertFalse(train.angular_context(xyz[:2])[2])
