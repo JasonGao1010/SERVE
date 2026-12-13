@@ -193,8 +193,8 @@ def normal_equations(gram, k, d):
     slope = cov[1:, 0] / cov[0, 0]
     cov[1:, 1:] -= slope[:, None] * cov[0, 1:][None, :]
 
-    # Whiten within each modality. Separate blocks make the withheld
-    # semantic test a true predictive probability under the fitted model.
+    # Separate covariance blocks allow inference of the latent class
+    # using geometry and features before conditioning on the native logits.
     def factor(mat):
         eye = torch.eye(len(mat), dtype=mat.dtype)
         floor = torch.finfo(torch.float32).eps * mat.diag().mean().clamp_min(1)
@@ -310,39 +310,36 @@ class SERVE(nn.Module):
             ce = -joint.log_softmax(1).masked_fill(~mask, -torch.inf).logsumexp(1)
             return nll.double().sum(), ce.double().sum()
 
-        # A normal return can admit several semantic labels. Test whether
-        # even the strongest observed contrast falls short of the support
-        # normally supplied by template k. For a normal replicate L,
-        # P(max_j(L_j-mean(L)) <= u | k) <= P(L_k-mean(L) <= u | k).
-        # Marginalize this conservative bound over explanations inferred
-        # from measured range and features, before inspecting native logits.
-        expected = loc[:, :, -k:] * self.unit[-k:] + self.origin[-k:]
-        reference = expected.diagonal(dim1=1, dim2=2) - expected.mean(2)
-        logits = observed[:, -k:]
-        contrast = (
-            logits.amax(1, keepdim=True) - logits.mean(1, keepdim=True) - reference
-        )
-        root = self.logit_chol[None] * (self.unit[-k:] * multiplier[:, -k:])[:, :, None]
-        spread = (root - root.mean(1, keepdim=True)).norm(dim=2)
-        log_tail = torch.special.log_ndtr((contrast / spread).double())
-        log_q = joint.double().log_softmax(1)
-        log_weight = log_q + log_tail
-        score = -log_weight.logsumexp(1)
+        # Model-relative evidence against a class-neutral observation.
+        # The host returns log prototype support. Subtract its class mean
+        # (log geometric mean support) to remove any common additive offset.
+        # Under a uniform Dirichlet prior on local class proportions, one
+        # latent draw has posterior predictive mass (1+q_k)/(K+1) after
+        # integrating the draw under q. One feature vector and range give
+        # one vote, even if the feature density is extremely concentrated.
+        # This prevents rejection solely because two classifiers disagree.
+        q = joint.double().softmax(1)
+        predictive = (1 + q) / (k + 1)
+        logits = observed[:, -k:].double()
+        contrast = logits - logits.mean(1, keepdim=True)
+        log_joint = predictive.log() + contrast
+        score = -log_joint.logsumexp(1)
         if not explain:
             return score
-        log_r = log_weight + score[:, None]
+        log_r = log_joint + score[:, None]
         r = log_r.exp()
-        # Variational decomposition of the same deployed support. Geometry
-        # changes the distribution of explanations, not a separate penalty.
-        costs = torch.stack((-(r * log_tail).sum(1), (r * (log_r - log_q)).sum(1)), 1)
-        q = log_q.exp()
+        # Exact change of measure for the composite log evidence.
+        costs = torch.stack(
+            (-(r * contrast).sum(1), (r * (log_r - predictive.log())).sum(1)), 1
+        )
         return dict(
             score=score,
             components=costs,
             template=r.argmax(1),
             responsibility=r.max(1).values,
             normal_weights=q,
-            semantic_tail=log_tail.exp(),
+            predictive=predictive,
+            contrast=contrast,
             expected_log_range=(prior.exp() * mean[:, :, 0]).sum(1) * self.unit[0]
             + self.origin[0],
             expected_appearance=(q[:, :, None] * loc).sum(1) * self.unit[1:]
@@ -686,7 +683,9 @@ def normal_probe(model, host):
                     mapped.sum().item(),
                     (k / allowed[mapped].sum(1).double()).log().sum().item(),
                     evidence["score"].sum().item(),
-                    (evidence["score"] > math.log(100)).sum().item(),
+                    (evidence["normal_weights"].argmax(1) == y[:, -k:].argmax(1))
+                    .sum()
+                    .item(),
                 ]
             )
         a = np.sum(totals, axis=0)
@@ -704,7 +703,7 @@ def normal_probe(model, host):
                 label_nll=a[7] / a[8],
                 uniform_nll=a[9] / a[8],
                 mean_point_score=a[10] / a[0],
-                below_one_percent=int(a[11]),
+                matching_mode=int(a[11]),
             )
         )
     return result

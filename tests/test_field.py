@@ -96,7 +96,7 @@ class FieldTests(unittest.TestCase):
             torch.testing.assert_close(a.grad, -b.grad)
 
     @torch.no_grad()
-    def test_projected_probability_and_mixture_likelihood(self):
+    def test_predictive_support_and_mixture_likelihood(self):
         from scipy.stats import multivariate_normal, norm
         from scipy.special import logsumexp
 
@@ -108,7 +108,7 @@ class FieldTests(unittest.TestCase):
         y = batch[2][0].numpy()
         allowed = torch.tensor([[False, True, True]])
         nll, ce = m(batch, allowed)
-        logq, full, tails = [], [], []
+        logq, full = [], []
         cov = (m.logit_chol @ m.logit_chol.T).numpy()
         for k, mu in enumerate(m.offset.numpy()):
             loc = mu[1:] + (y[0] - mu[0]) * m.slope.numpy()
@@ -118,15 +118,12 @@ class FieldTests(unittest.TestCase):
                 - np.log(3)
             )
             full.append(logq[-1] + multivariate_normal.logpdf(y[-3:], loc[-3:], cov))
-            v = np.eye(3)[k] - 1 / 3
-            tails.append(
-                norm.cdf(
-                    (y[-3:].max() - y[-3:].mean() - v @ loc[-3:]) / np.sqrt(v @ cov @ v)
-                )
-            )
         self.assertAlmostEqual(nll.item(), -logsumexp(full), places=9)
         self.assertAlmostEqual((nll + ce).item(), -logsumexp(full[1:]), places=9)
-        expected = -np.log(np.exp(logq - logsumexp(logq)) @ tails)
+        q = np.exp(logq - logsumexp(logq))
+        # Integrate over all possible one-observation posterior distributions.
+        predictive = sum(q[i] * (np.ones(3) + np.eye(3)[i]) / 4 for i in range(3))
+        expected = np.mean(y[-3:]) - np.log(predictive @ np.exp(y[-3:]))
         self.assertAlmostEqual(m(batch).item(), expected, places=9)
 
     @torch.no_grad()
@@ -138,6 +135,17 @@ class FieldTests(unittest.TestCase):
         for key in ("expected_log_range", "normal_weights", "expected_appearance"):
             torch.testing.assert_close(before[key], after[key])
         self.assertFalse(torch.equal(before["score"], after["score"]))
+
+    @torch.no_grad()
+    def test_neutral_reference_and_offset_invariance(self):
+        b = tuple(x.clone() for x in self.batch)
+        reference = self.model(b)
+        b[2][:, -3:] += 2
+        torch.testing.assert_close(self.model(b), reference, atol=1e-6, rtol=1e-6)
+        b[2][:, -3:] = 7
+        torch.testing.assert_close(
+            self.model(b), torch.zeros_like(reference), atol=1e-10, rtol=0
+        )
 
     def test_unmapped(self):
         allowed = torch.zeros(67, 3, dtype=torch.bool)
