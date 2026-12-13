@@ -306,14 +306,14 @@ def matched_rows(raw, angles):
     """
     beams = 128
     columns, rem = divmod(raw["slot_count"], beams)
-    if rem or not columns:
+    if rem or columns != 1024:
         raise ValueError("Unrecognized STU scan organization")
     ring = raw["slots"] // columns
     x = raw["xyzi"]
     elevation = np.arctan2(x[:, 2], np.hypot(x[:, 0], x[:, 1]))
     ids, starts = np.unique(ring, return_index=True)
     pitch = np.array([np.median(a) for a in np.split(elevation, starts[1:])])
-    if np.any(np.diff(ring) < 0) or np.median(np.diff(pitch)) >= 0:
+    if np.any(np.diff(ring) < 0) or np.any(np.diff(pitch) >= 0):
         raise ValueError("Expected ordered STU beam rows")
     overlap = angles[(angles >= pitch.min()) & (angles <= pitch.max())]
     if not len(overlap):
@@ -364,28 +364,60 @@ def external_batch(host, item, mapping, static):
     rows, registered = nu.registered(current, adjacent, static)
     obs = p.adapted_observations(host, current.points, np.arange(len(current.points)))
     batch = observations(obs, current.rows)
-    targets = mapping[current.labels[current.rows]]
+    targets = nu.semantic_targets(item[0], current, mapping)
     if len(rows):
         # The second observation supplies context only. Keep current, measured
         # targets. Pad empty regions for scans with different tree depths.
         other = observations(obs, rows, registered)
         batch = append_view(batch, other)
-        targets = np.concatenate((targets, mapping[current.labels[rows]]))
+        targets = np.concatenate(
+            (targets, targets[np.searchsorted(current.rows, rows)])
+        )
     return batch, torch.as_tensor(targets, device=obs.features.device), len(rows)
 
 
-def population(stage, host):
-    scenes, mapping, static = nu.training_scenes()
-    if stage == "adapt":
-        angles = nu.beam_angles(scenes)
-        print("Training beam elevations (degrees)", np.degrees(angles), flush=True)
-        return p.normal_populations()[0], lambda item: stu_batch(host, item[1], angles)
+def population(stage, host, data):
+    scenes, mapping, static = data
     pairs = [
         (scan, sequence[j + 1 if j + 1 < len(sequence) else j - 1])
         for sequence in scenes
         for j, scan in enumerate(sequence)
     ]
-    return pairs, lambda item: external_batch(host, item, mapping, static)
+    fit = p.normal_populations()[0] if stage == "adapt" else []
+    if fit:
+        angles = nu.beam_angles(scenes)
+        print("Training beam elevations (degrees)", np.degrees(angles), flush=True)
+
+    def draw(index):
+        if index < len(fit):
+            return stu_batch(host, fit[index][1], angles)
+        return external_batch(host, pairs[index - len(fit)], mapping, static)
+
+    return len(fit), len(pairs), draw
+
+
+def epoch_order(target, source, seed, epoch):
+    """The paper replay cadence is a training budget, never a scoring weight.
+
+    Shuffle all target scans and visit source scans without replacement.
+    Shuffling a fresh source cycle is deterministic on resume.
+    """
+    order = np.random.default_rng([seed, epoch]).permutation(target or source)
+    if not target:
+        return order
+    visits = []
+    position = epoch * (target // 4)
+    previous = None
+    for j, idx in enumerate(order, 1):
+        visits.append(idx)
+        if j % 4 == 0:
+            cycle, offset = divmod(position, source)
+            if previous != cycle:
+                replay = np.random.default_rng([seed, cycle, 1]).permutation(source)
+                previous = cycle
+            visits.append(target + replay[offset])
+            position += 1
+    return np.array(visits)
 
 
 def objective(model, sample, backward):
@@ -412,7 +444,9 @@ def validation(model, host):
         for _, r in p.normal_populations()[1]
     )
     model.train()
-    return dict(count=int(count), nll=joint / count, semantic=semantic / count)
+    return dict(
+        count=int(count), nll=float(joint / count), semantic=float(semantic / count)
+    )
 
 
 def save(path, model, stage, **state):
@@ -489,28 +523,92 @@ def initialize(host):
     return model, count
 
 
+@torch.no_grad()
+def beam_probe(model, host):
+    """Paper-style resolution diagnostic, restricted to the first normal probe.
+
+    Independently re-encode four interleaved views and scatter using the
+    original slots. This holds identity fixed, not field of view matching.
+    """
+    frame, record = p.normal_populations()[1][0]
+    raw = p.read_normal_record(record)
+    if raw["slot_count"] != 128 * 1024:
+        raise ValueError("Unrecognized STU probe layout")
+    slots = raw["slots"]
+    scores = np.full(raw["slot_count"], np.nan)
+
+    accounting = {}
+
+    def score(ids, native=False):
+        obs = p.adapted_observations(host, raw["xyzi"][ids], slots[ids])
+        evidence = {} if native else None
+        out = model.predict(obs, evidence=evidence)
+        if native:
+            difference = evidence["components"].sum(1) - out["score"]
+            torch.testing.assert_close(
+                evidence["components"].sum(1), out["score"], rtol=1e-6, atol=1e-5
+            )
+            accounting["max_abs_error"] = difference.abs().max().item()
+        if not np.array_equal(out["slots"], slots[ids]) or not torch.equal(
+            obs.logits, out["logits"]
+        ):
+            raise ValueError("Native identity changed under beam thinning")
+        return out["score"].cpu().numpy()
+
+    native = score(np.arange(len(slots)), native=True)
+    for phase in range(4):
+        ids = np.flatnonzero((slots // 1024) % 4 == phase)
+        if not np.isnan(scores[slots[ids]]).all():
+            raise ValueError("Duplicate probe observation")
+        scores[slots[ids]] = score(ids)
+    thin = scores[slots]
+    if not np.isfinite(native).all() or not np.isfinite(thin).all():
+        raise ValueError("Missing or nonfinite paired score")
+    normal = raw["normal"]
+    delta = thin[normal] - native[normal]
+    return dict(
+        frame=frame,
+        accounting=accounting,
+        observed=len(slots),
+        eligible=int(normal.sum()),
+        mean_native=float(native[normal].mean()),
+        mean_thin=float(thin[normal].mean()),
+        median_absolute_shift=float(np.median(np.abs(delta))),
+        score_correlation=float(np.corrcoef(native[normal], thin[normal])[0, 1]),
+    )
+
+
 def check(args, host):
     """Exercise the actual data and backward paths without creating an optimizer."""
     start = time.perf_counter()
-    model, count = initialize(host)
+    if args.checkpoint:
+        saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        if saved["stage"] != "initial" or saved["steps"] != 0:
+            raise ValueError("Expected a zero-update checkpoint")
+        model = restore(saved, "cuda").train()
+        count = None
+    else:
+        model, count = initialize(host)
     elapsed = time.perf_counter() - start
     initial = {k: v.detach().clone() for k, v in model.named_parameters()}
     reach = set()
     report = dict(
         steps=0,
         coordinate_points=count,
-        coordinate_seconds=elapsed,
+        coordinate_seconds=elapsed if count is not None else None,
+        checkpoint=str(args.checkpoint) if args.checkpoint else None,
         parameters=sum(v.numel() for v in initial.values()),
     )
     torch.cuda.reset_peak_memory_stats()
+    data = nu.training_scenes()
     for stage in ("pretrain", "adapt"):
-        items, draw = population(stage, host)
+        target, source, draw = population(stage, host, data)
         history = []
-        order = np.random.default_rng(args.seed).permutation(len(items))
+        order = np.random.default_rng(args.seed).permutation(target or source)
         for idx in order[: args.check]:
             start = time.perf_counter()
             model.zero_grad(set_to_none=True)
-            sample = draw(items[idx])
+            sample = draw(idx)
             torch.cuda.synchronize()
             ready = time.perf_counter()
             n, extra, joint, semantic = objective(model, sample, True)
@@ -536,7 +634,7 @@ def check(args, host):
                 for k, v in model.named_parameters()
                 if v.grad is not None and v.grad.abs().max().item() > 0
             )
-        report[stage] = dict(history=history, scans=len(items))
+        report[stage] = dict(history=history, scans=target or source)
     if reach != initial.keys() or any(
         not torch.equal(v, initial[k]) for k, v in model.named_parameters()
     ):
@@ -546,7 +644,9 @@ def check(args, host):
     report.update(
         gradient_tensors=len(reach), peak_cuda_bytes=torch.cuda.max_memory_allocated()
     )
-    save(args.destination / "initial.pt", model, "initial", steps=0)
+    report["beam_probe"] = beam_probe(model.eval(), host)
+    if not args.checkpoint:
+        save(args.destination / "initial.pt", model, "initial", steps=0)
     p.write_json(args.destination / "check.json", report)
 
 
@@ -568,7 +668,7 @@ def train(args, host):
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0)
     epoch = index = steps = 0
     best = None
-    totals = np.zeros(4)
+    totals = np.zeros((2, 4))
     history = []
     elapsed = 0.0
     if args.resume:
@@ -584,7 +684,7 @@ def train(args, host):
         epoch, index, steps = saved["epoch"], saved["index"], saved["steps"]
         best, history, elapsed = saved["best"], saved["history"], saved["seconds"]
         totals = np.array(saved["totals"])
-    items, draw = population(stage, host)
+    target, source, draw = population(stage, host, nu.training_scenes())
     start = time.perf_counter()
     torch.cuda.reset_peak_memory_stats()
 
@@ -615,24 +715,26 @@ def train(args, host):
             save(dest / "model.pt", model, stage, steps=0)
         persist(False)
     while epoch < args.epochs:
-        order = np.random.default_rng([args.seed, epoch]).permutation(len(items))
-        while index < len(items):
+        order = epoch_order(target, source, args.seed, epoch)
+        while index < len(order):
             optimizer.zero_grad(set_to_none=True)
-            totals += objective(model, draw(items[order[index]]), True)
+            totals[int(order[index] >= target)] += objective(
+                model, draw(order[index]), True
+            )
             norm = nn.utils.clip_grad_norm_(
                 model.parameters(), 1.0, error_if_nonfinite=True
             )
             optimizer.step()
             index += 1
             steps += 1
-            if steps % 100 == 0 or index == len(items):
+            if steps % 100 == 0 or index == len(order):
                 print(
                     stage,
                     epoch + 1,
                     index,
-                    len(items),
+                    len(order),
                     "NLL",
-                    totals[2] / totals[0],
+                    totals[:, 2].sum() / totals[:, 0].sum(),
                     "gradient",
                     norm.item(),
                     flush=True,
@@ -644,10 +746,13 @@ def train(args, host):
             dict(
                 epoch=epoch,
                 probe=probe,
-                points=int(totals[0] - totals[1]),
-                additional_views_points=int(totals[1]),
-                nll=totals[2] / totals[0],
-                semantic=totals[3] / totals[0],
+                stu_points=int(totals[0, 0] - totals[0, 1]),
+                sparse_points=int(totals[0, 1]),
+                source_points=int(totals[1, 0] - totals[1, 1]),
+                registered_points=int(totals[1, 1]),
+                source_scans=int((order >= target).sum()),
+                nll=float(totals[:, 2].sum() / totals[:, 0].sum()),
+                semantic=float(totals[:, 3].sum() / totals[:, 0].sum()),
             )
         )
         print(history[-1], flush=True)
@@ -706,6 +811,7 @@ if __name__ == "__main__":
         cmd.add_argument("destination", type=Path)
         cmd.add_argument("--seed", type=int, default=207)
         if name == "check":
+            cmd.add_argument("--checkpoint", type=Path)
             cmd.add_argument("--check", type=int, default=8, metavar="SCANS")
         else:
             cmd.add_argument("--stage", required=True, choices=("pretrain", "adapt"))

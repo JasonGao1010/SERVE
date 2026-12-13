@@ -14,18 +14,22 @@ ROOT = Path(os.environ.get("NUSCENES_ROOT", Path.home() / "Data/Nuscenes"))
 # surfaces have set-valued supervision. No generic debris or obstacle class.
 CLASSES = {
     "vehicle.car": (0,),
-    "vehicle.bicycle": (1,),
-    "vehicle.motorcycle": (2,),
+    "vehicle.bicycle": (1, 6),
+    "vehicle.motorcycle": (2, 4, 7),
+    "vehicle.construction": (4,),
+    "vehicle.emergency.ambulance": (0, 3, 4),
+    "vehicle.emergency.police": (0, 1, 2, 3, 4, 6, 7),
+    "vehicle.trailer": (4,),
     "vehicle.truck": (3,),
     "vehicle.bus.bendy": (4,),
     "vehicle.bus.rigid": (4,),
-    "human.pedestrian.adult": (5,),
-    "human.pedestrian.child": (5,),
-    "human.pedestrian.construction_worker": (5,),
-    "human.pedestrian.police_officer": (5,),
-    "flat.driveable_surface": (8, 9),
+    "human.pedestrian.adult": (5, 6, 7),
+    "human.pedestrian.child": (5, 6, 7),
+    "human.pedestrian.construction_worker": (5, 6, 7),
+    "human.pedestrian.police_officer": (5, 6, 7),
+    "flat.driveable_surface": (8, 9, 10, 11),
     "flat.sidewalk": (10,),
-    "flat.terrain": (16,),
+    "flat.terrain": (10, 14, 16),
     "static.vegetation": (14, 15),
 }
 
@@ -43,6 +47,7 @@ class Scan:
     label: Path
     orientation: np.ndarray
     world: np.ndarray
+    cycles: tuple = ()
 
 
 @dataclass
@@ -71,6 +76,29 @@ def read(scan, mapping):
     if not len(rows) or not np.all(distance > 0):
         raise ValueError(f"No eligible targets or invalid ranges in {scan.path}")
     return Frame(points, labels, rows, scan.world)
+
+
+def semantic_targets(scan, frame, mapping):
+    """Keep ambiguous source labels unless a unique official rider box resolves them."""
+    targets = mapping[frame.labels[frame.rows]]
+    for category in {box[0] for box in scan.cycles}:
+        boxes = [box for box in scan.cycles if box[0] == category]
+        selected = np.flatnonzero(frame.labels[frame.rows] == category)
+        if not len(selected):
+            continue
+        xyz = frame.points[frame.rows[selected], :3]
+        world = xyz @ frame.pose[:3, :3].T + frame.pose[:3, 3]
+        hits = []
+        for _, _, pose, size in boxes:
+            local = (world - pose[:3, 3]) @ pose[:3, :3]
+            hits.append((np.abs(local) < size / 2).all(1))
+        unique = np.sum(hits, axis=0) == 1
+        for (_, fine, _, _), inside in zip(boxes, hits):
+            if fine:
+                ids = selected[unique & inside]
+                targets[ids] = False
+                targets[np.ix_(ids, fine)] = True
+    return targets
 
 
 def registered(frame, other, static):
@@ -128,6 +156,35 @@ def training_scenes(root=ROOT):
             static[r["index"]] = name.startswith(("flat.", "static."))
     scenes = {r["token"]: r for r in table("scene") if r["name"] in train}
     samples = {r["token"]: r for r in table("sample") if r["scene_token"] in scenes}
+    # Official nuScenes boxes are in world coordinates, with width first.
+    cycle_names = {"vehicle.bicycle": (6,), "vehicle.motorcycle": (4, 7)}
+    cycles = {
+        r["token"]: (r["index"], cycle_names[r["name"]])
+        for r in categories
+        if r["name"] in cycle_names
+    }
+    instances = {
+        r["token"]: cycles[r["category_token"]]
+        for r in table("instance")
+        if r["category_token"] in cycles
+    }
+    attributes = {r["token"]: r["name"] for r in table("attribute")}
+    boxes = {}
+    for r in stream("sample_annotation"):
+        if r["sample_token"] not in samples or r["instance_token"] not in instances:
+            continue
+        category, fine = instances[r["instance_token"]]
+        names = {attributes[k] for k in r["attribute_tokens"]}
+        if {"cycle.with_rider", "cycle.without_rider"} <= names:
+            raise ValueError("Contradictory cycle attributes")
+        boxes.setdefault(r["sample_token"], []).append(
+            (
+                category,
+                fine if "cycle.with_rider" in names else (),
+                transform(r),
+                np.array(r["size"])[[1, 0, 2]],
+            )
+        )
     labels = {r["sample_data_token"]: root / r["filename"] for r in table("lidarseg")}
     sensors = {r["token"] for r in table("sensor") if r["channel"] == "LIDAR_TOP"}
     calibration = {
@@ -165,7 +222,9 @@ def training_scenes(root=ROOT):
                 or not label.stat().st_size
             ):
                 raise ValueError(f"Unpaired lidarseg file {path}")
-            sequence.append(Scan(path, label, extrinsic[:3, :3], pose))
+            sequence.append(
+                Scan(path, label, extrinsic[:3, :3], pose, tuple(boxes.get(token, ())))
+            )
             token = samples[token]["next"]
         if token or len(sequence) < 2:
             raise ValueError("Invalid scene length")

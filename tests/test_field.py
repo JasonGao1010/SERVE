@@ -168,3 +168,51 @@ class FieldTests(unittest.TestCase):
         np.testing.assert_array_equal(registered, points[:, :3])
         self.assertNotIn("movable_object.debris", nu.CLASSES)
         self.assertNotIn("movable_object.trafficcone", nu.CLASSES)
+
+    def test_source_replay_preserves_full_target_pass(self):
+        pre = train.epoch_order(0, 28130, 207, 0)
+        np.testing.assert_array_equal(np.sort(pre), np.arange(28130))
+        used = []
+        for epoch in range(3):
+            order = train.epoch_order(315, 28130, 207, epoch)
+            np.testing.assert_array_equal(
+                order, train.epoch_order(315, 28130, 207, epoch)
+            )
+            np.testing.assert_array_equal(np.sort(order[order < 315]), np.arange(315))
+            np.testing.assert_array_equal(
+                np.flatnonzero(order >= 315), np.arange(4, 393, 5)
+            )
+            used.extend(order[order >= 315])
+        self.assertEqual(len(set(used)), 234)
+
+    def test_unique_rider_and_coarse_category(self):
+        mapping = np.zeros((15, 19), bool)
+        mapping[14, [1, 6]] = True
+        frame = nu.Frame(
+            np.array([[0, 0, 0, 0], [1, 0, 0, 0], [3, 0, 0, 0]]),
+            np.full(3, 14),
+            np.arange(3),
+            np.eye(4),
+        )
+        rider = (14, (6,), np.eye(4), np.array([4.0, 2.0, 2.0]))
+        pose = np.eye(4)
+        pose[0, 3] = 1
+        unresolved = (14, (), pose, np.array([1.0, 1.0, 1.0]))
+        scan = nu.Scan(
+            Path("scan"), Path("label"), np.eye(3), np.eye(4), (rider, unresolved)
+        )
+        out = nu.semantic_targets(scan, frame, mapping)
+        np.testing.assert_array_equal(
+            out[:, [1, 6]], [[False, True], [True, True], [True, True]]
+        )
+
+    def test_matching_uses_original_slots_with_holes(self):
+        pitch = np.linspace(0.4, -0.4, 128)
+        slots = np.arange(128) * 1024 + np.arange(128)
+        cloud = np.stack((np.cos(pitch), np.zeros(128), np.sin(pitch), np.ones(128)), 1)
+        sample = dict(slots=slots, slot_count=128 * 1024, xyzi=cloud)
+        retained = train.matched_rows(
+            sample, np.array([-0.6, pitch[87], pitch[19], 0.7])
+        )
+        np.testing.assert_array_equal(retained, [19, 87])
+        np.testing.assert_array_equal(slots[retained] // 1024, [19, 87])
