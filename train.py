@@ -310,11 +310,18 @@ class SERVE(nn.Module):
             ce = -joint.log_softmax(1).masked_fill(~mask, -torch.inf).logsumexp(1)
             return nll.double().sum(), ce.double().sum()
 
-        # Query k tests the native logit of k relative to the mean of all
-        # classes. The location and variance of this contrast follow exactly
-        # from its conditional Gaussian. Only a deficit counts against k.
-        delta = a[:, :, -k:] * self.unit[-k:]
-        contrast = delta.diagonal(dim1=1, dim2=2) - delta.mean(2)
+        # A normal return can admit several semantic labels. Test whether
+        # even the strongest observed contrast falls short of the support
+        # normally supplied by template k. For a normal replicate L,
+        # P(max_j(L_j-mean(L)) <= u | k) <= P(L_k-mean(L) <= u | k).
+        # Marginalize this conservative bound over explanations inferred
+        # from measured range and features, before inspecting native logits.
+        expected = loc[:, :, -k:] * self.unit[-k:] + self.origin[-k:]
+        reference = expected.diagonal(dim1=1, dim2=2) - expected.mean(2)
+        logits = observed[:, -k:]
+        contrast = (
+            logits.amax(1, keepdim=True) - logits.mean(1, keepdim=True) - reference
+        )
         root = self.logit_chol[None] * (self.unit[-k:] * multiplier[:, -k:])[:, :, None]
         spread = (root - root.mean(1, keepdim=True)).norm(dim=2)
         log_tail = torch.special.log_ndtr((contrast / spread).double())
@@ -648,6 +655,61 @@ def beam_probe(model, host):
     )
 
 
+@torch.no_grad()
+def normal_probe(model, host):
+    """Independent of the analytic fit. Never update model statistics here."""
+    result = []
+    for frame, r in p.normal_populations()[1]:
+        batch, labels, _ = stu_batch(host, r)
+        totals = []
+        for ax, c, y, allowed in blocks((*batch, labels)):
+            z = (y - model.origin) / model.unit
+            nll, ce = model((ax, c, y), allowed)
+            evidence = model((ax, c, y), explain=True)
+            k = model.classes
+            predg = (evidence["expected_log_range"] - model.origin[0]) / model.unit[0]
+            predl = (
+                evidence["expected_appearance"][:, -k:] - model.origin[-k:]
+            ) / model.unit[-k:]
+            mapped = allowed.any(1)
+            baseline = (z.double().square() + math.log(2 * math.pi)).sum() / 2
+            totals.append(
+                [
+                    len(y),
+                    nll.item(),
+                    baseline.item(),
+                    (z[:, 0] - predg).double().square().sum().item(),
+                    z[:, 0].double().square().sum().item(),
+                    (z[:, -k:] - predl).double().square().mean(1).sum().item(),
+                    z[:, -k:].double().square().mean(1).sum().item(),
+                    ce.item(),
+                    mapped.sum().item(),
+                    (k / allowed[mapped].sum(1).double()).log().sum().item(),
+                    evidence["score"].sum().item(),
+                    (evidence["score"] > math.log(100)).sum().item(),
+                ]
+            )
+        a = np.sum(totals, axis=0)
+        result.append(
+            dict(
+                frame=frame,
+                points=int(a[0]),
+                nll=a[1] / a[0],
+                unit_nll=a[2] / a[0],
+                range_mse=a[3] / a[0],
+                zero_range_mse=a[4] / a[0],
+                logits_mse=a[5] / a[0],
+                zero_logits_mse=a[6] / a[0],
+                mapped=int(a[8]),
+                label_nll=a[7] / a[8],
+                uniform_nll=a[9] / a[8],
+                mean_point_score=a[10] / a[0],
+                below_one_percent=int(a[11]),
+            )
+        )
+    return result
+
+
 def check(args, host):
     """Exercise the actual data and backward paths without creating an optimizer."""
     start = time.perf_counter()
@@ -656,7 +718,7 @@ def check(args, host):
         if saved["stage"] != "initial" or saved["steps"] != 0:
             raise ValueError("Expected a zero-update checkpoint")
         model = restore(saved, "cuda").train()
-        count = None
+        count = saved.get("coordinate_points")
     else:
         model, count = initialize(host)
     elapsed = time.perf_counter() - start
@@ -665,7 +727,7 @@ def check(args, host):
     report = dict(
         steps=0,
         coordinate_points=count,
-        coordinate_seconds=elapsed if count is not None else None,
+        coordinate_seconds=elapsed if not args.checkpoint else None,
         checkpoint=str(args.checkpoint) if args.checkpoint else None,
         parameters=sum(v.numel() for v in initial.values()),
     )
@@ -716,7 +778,14 @@ def check(args, host):
     )
     report["beam_probe"] = beam_probe(model.eval(), host)
     if not args.checkpoint:
-        save(args.destination / "initial.pt", model, "initial", steps=0)
+        save(
+            args.destination / "initial.pt",
+            model,
+            "initial",
+            steps=0,
+            coordinate_points=count,
+        )
+    report["probe"] = normal_probe(model, host)
     p.write_json(args.destination / "check.json", report)
 
 

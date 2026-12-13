@@ -119,7 +119,11 @@ class FieldTests(unittest.TestCase):
             )
             full.append(logq[-1] + multivariate_normal.logpdf(y[-3:], loc[-3:], cov))
             v = np.eye(3)[k] - 1 / 3
-            tails.append(norm.cdf(v @ (y[-3:] - loc[-3:]) / np.sqrt(v @ cov @ v)))
+            tails.append(
+                norm.cdf(
+                    (y[-3:].max() - y[-3:].mean() - v @ loc[-3:]) / np.sqrt(v @ cov @ v)
+                )
+            )
         self.assertAlmostEqual(nll.item(), -logsumexp(full), places=9)
         self.assertAlmostEqual((nll + ce).item(), -logsumexp(full[1:]), places=9)
         expected = -np.log(np.exp(logq - logsumexp(logq)) @ tails)
