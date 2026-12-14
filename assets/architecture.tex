@@ -1,0 +1,133 @@
+\documentclass[tikz,border=0pt]{standalone}
+\usepackage{fix-cm,amsmath,amssymb}
+\usepackage[no-math]{fontspec}
+\setmainfont{Times New Roman}
+\usetikzlibrary{arrows.meta}
+\definecolor{ink}{HTML}{162D43}
+\definecolor{detail}{HTML}{425C71}
+\definecolor{rule}{HTML}{ACBFCC}
+\definecolor{sheet}{HTML}{F5F8FA}
+\definecolor{blue}{HTML}{224E87}
+\definecolor{sky}{HTML}{E7EFFA}
+\definecolor{sea}{HTML}{00685F}
+\definecolor{foam}{HTML}{E1F3EE}
+\definecolor{ocher}{HTML}{884917}
+\definecolor{sand}{HTML}{FFF1DA}
+\definecolor{plum}{HTML}{653986}
+\definecolor{lilac}{HTML}{F2EDFA}
+\newcommand{\fs}[1]{\fontsize{#1}{#1}\selectfont}
+\newcommand{\card}[6]{\path[rounded corners=4pt,draw=#5,fill=#6,line width=.65pt] (#1,#2) rectangle (#3,#4);}
+\newcommand{\atleft}[3]{\node[anchor=west] at (#1,#2) {#3};}
+\newcommand{\atcenter}[3]{\node at (#1,#2) {#3};}
+\newcommand{\titleline}[4]{\node[anchor=west,font=\fs{16}\bfseries,text=#3] at (#1,#2) {#4};}
+\begin{document}
+\begin{tikzpicture}[x=1cm,y=-1cm,every node/.style={inner sep=0pt,text=ink,font=\fs{12.8}},
+edge/.style={draw=detail,line width=.95pt},go/.style={edge,-{Stealth[length=2.5mm,width=2mm]}}]
+\fill[sheet] (0,0) rectangle (30,22.25);
+\fill[ink] (0,0) rectangle (30,1.52);
+\node[anchor=west,font=\fs{24}\bfseries,text=white] at (.62,.75) {ATGFormer};
+\node[anchor=west,font=\fs{16},text=white] at (6.35,.76) {Pointwise anomaly detection from a single LiDAR scan};
+\node[anchor=east,font=\fs{13},text=white] at (29.35,.76) {Experiments 1 and 2};
+
+\card{.6}{2.02}{29.4}{3.32}{rule}{white}
+\titleline{.97}{2.66}{ink}{XYZI}
+\draw[go] (2.75,2.67)--(3.60,2.67);
+\atcenter{7.72}{2.42}{\textbf{Native and rotated views}}
+\atcenter{7.72}{2.93}{Half-turn and half-voxel shift}
+\draw[go] (11.70,2.67)--(12.61,2.67);
+\atcenter{16.42}{2.42}{\textbf{Shared frozen LitePT}}
+\atcenter{16.42}{2.93}{Decoder and encoder taps}
+\draw[go] (20.12,2.67)--(21.05,2.67);
+\atcenter{25.15}{2.42}{\textbf{Align by return index}}
+\atcenter{25.15}{2.93}{Keep the original point order}
+
+\foreach \cx in {4.05,11.35,18.65,25.95}{\draw[go] (\cx,3.32)--(\cx,3.92);}
+\card{.60}{3.92}{7.50}{6.10}{blue}{sky}
+\titleline{.91}{4.36}{blue}{Appearance}
+\atleft{.91}{5.02}{Two 48-D embeddings}
+\atleft{.91}{5.60}{Less ambiguous posterior}
+\card{7.90}{3.92}{14.80}{6.10}{sea}{foam}
+\titleline{8.21}{4.36}{sea}{Geometry}
+\atleft{8.21}{5.02}{64-D two-view descriptor}
+\atleft{8.21}{5.60}{Fine residual, shape code $k$}
+\card{15.20}{3.92}{22.10}{6.10}{ocher}{sand}
+\titleline{15.51}{4.36}{ocher}{Scene}
+\atleft{15.51}{5.02}{Up to twelve adjacent cells}
+\atleft{15.51}{5.60}{0.75 m and 2.25 m grids}
+\card{22.5}{3.92}{29.40}{6.10}{plum}{lilac}
+\titleline{22.81}{4.36}{plum}{Local relations}
+\atleft{22.81}{5.02}{Eight neighboring returns}
+\atleft{22.81}{5.60}{Range, remission, features}
+
+\foreach \cx in {4.05,11.35,18.65}{\draw[go] (\cx,6.10)--(\cx,6.70);}
+\card{.6}{6.70}{14.8}{8.22}{rule}{white}
+\atleft{.94}{7.14}{\textbf{Center features and 512 paired normal references}}
+\atleft{.94}{7.77}{Four nearest IDs for joint, appearance and geometry keys $J,J_A,J_G$}
+\card{15.20}{6.70}{22.10}{8.22}{rule}{white}
+\atleft{15.51}{7.14}{\textbf{Context $N$ and range $r$}}
+\atleft{15.51}{7.77}{Exclude both center cells}
+\draw[go] (25.95,6.10)--(25.95,8.86);
+\node[fill=sheet,align=center,text=plum,inner sep=2pt] at (25.95,7.44) {Real normal region labels\\[-1pt]during fitting only};
+
+\foreach \cx in {4.05,11.35,18.65}{\draw[go] (\cx,8.22)--(\cx,8.86);}
+\draw[edge] (11.35,8.50)--(18.65,8.50);
+\foreach \cx in {11.35,18.65}{\fill[detail] (\cx,8.50) circle (.047);}
+\card{.60}{8.86}{7.50}{15.53}{blue}{white}
+\titleline{.94}{9.39}{blue}{Absolute support}
+\atleft{.94}{10.13}{\textbf{Appearance and geometry}}
+\atleft{.94}{10.81}{Separate prototype banks}
+\atleft{.94}{11.45}{Scale ambiguity and paired}
+\atleft{.94}{12.01}{radius by range spread}
+\atleft{.94}{12.72}{$G$ takes the larger excess}
+\atleft{.94}{13.27}{of distance and fine error}
+\atleft{.94}{13.98}{$D$ uses the closest joint row}
+\atleft{.94}{14.73}{\color{blue}\textbf{Outputs} \quad $A_0,\ G,\ D$}
+
+\card{7.90}{8.86}{14.80}{15.53}{sea}{white}
+\titleline{8.24}{9.39}{sea}{Scene prediction}
+\atleft{8.24}{10.13}{\textbf{Attend to occupied cells}}
+\atleft{8.24}{10.81}{Scene posterior $q(j\mid N,r)$}
+\atleft{8.24}{11.45}{$E$ measures center error}
+\atleft{8.24}{12.08}{$C$ compares mass on $J$}
+\atcenter{11.35}{12.84}{$\displaystyle \log\frac{p(J\mid r)}{q(J\mid N,r)}$}
+\atleft{8.24}{13.98}{$L$ tests $k$ using $q$ on $J$}
+\atleft{8.24}{14.73}{\color{sea}\textbf{Outputs} \quad $E,\ C,\ L$}
+
+\card{15.20}{8.86}{22.10}{15.53}{ocher}{white}
+\titleline{15.54}{9.39}{ocher}{Paired prediction}
+\atleft{15.54}{10.13}{\textbf{Withhold one stream}}
+\atleft{15.54}{10.81}{Reveal $V$, predict $J_W$}
+\atleft{15.54}{11.45}{$A\to G$ and $G\to A$}
+\atleft{15.54}{12.08}{Compare two forecasts}
+\atcenter{18.65}{12.84}{$\displaystyle \log\frac{p_0(J_W\mid N,r)}{p_1(J_W\mid N,r,V)}$}
+\atleft{15.54}{13.98}{Average both directions}
+\atleft{15.54}{14.73}{\color{ocher}\textbf{Output} \quad $U$}
+
+\card{22.5}{8.86}{29.40}{15.53}{plum}{white}
+\titleline{22.84}{9.39}{plum}{Region attention}
+\atleft{22.84}{10.13}{\textbf{Compare incoming edges}}
+\atleft{22.84}{10.81}{Two membership estimates}
+\atleft{22.84}{11.45}{start at the original masks}
+\atleft{22.84}{12.08}{$p_A$ starts at one}
+\atleft{22.84}{12.72}{Class agreement initializes}
+\atleft{22.84}{13.27}{the joint mask $p_M$}
+\atleft{22.84}{13.98}{Always include the center}
+\atleft{22.84}{14.73}{\color{plum}\textbf{Outputs} \quad $p_A,\ p_M$}
+
+\foreach \cx in {4.05,11.35,18.65,25.95}{\draw[go] (\cx,15.53)--(\cx,16.17);}
+\card{.6}{16.17}{29.4}{18.06}{rule}{white}
+\atleft{.96}{16.74}{\textbf{Spatial readout}\quad $A$ applies an expected median and maximum to $A_0$, then scan normalization. $M$ takes the expected median of joint evidence.}
+\atleft{.96}{17.46}{The masks limit medians to 1 m and the maximum to 0.25 m. $G,D,E,C,L,U$ use separate normal excess calibrations.}
+
+\foreach \cx in {7.65,22.35}{\draw[go] (\cx,18.06)--(\cx,18.70);}
+\card{.6}{18.70}{14.70}{21.26}{blue}{sky}
+\titleline{.99}{19.24}{blue}{SERVE and zero updates}
+\atcenter{7.65}{20.04}{\fs{16}$A+G+M\bigl(D+\max(E,C,L)\bigr)$}
+\atcenter{7.65}{20.82}{Original masks, identical forecasts, $U=0$}
+\card{15.30}{18.70}{29.4}{21.26}{sea}{foam}
+\titleline{15.69}{19.24}{sea}{Learned models under evaluation}
+\atcenter{22.35}{20.04}{\fs{16}$A+G+M\bigl(D+E+C+L+U\bigr)$}
+\atcenter{22.35}{20.82}{Experiment 1 keeps the masks. Experiment 2 learns them.}
+\node[anchor=west,text=detail,font=\fs{11.8}] at (.66,21.77) {$N$ denotes surrounding semantic mixtures and occupancy. The fixed additive control keeps the original measurements and sets $U=0$.};
+\end{tikzpicture}
+\end{document}

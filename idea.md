@@ -70,6 +70,10 @@ The first implementation should make scene prediction, retrieval, center predict
 
 ## First complete architecture
 
+![Two-view feature acquisition, absolute support, scene and paired forecasts, regional membership and the two readouts](assets/architecture.png)
+
+The [diagram source](assets/architecture.tex) follows the inference code. The two contextual predictors share the observed surroundings. Only the directional prediction can also inspect one of the two center streams before predicting the other.
+
 The frozen sensor supplies both full scans and sampled normal targets. It runs the two original views, lifts the encoder taps, and computes absolute support on actual LiDAR returns. Its 512 paired rows are real observations. The separate appearance, geometry and shallow-shape memories remain distinct. No nearest-neighbor search is replaced by an approximate learned assignment at initialization.
 
 **Scene query.** Each of the two context widths supplies the occupied face cells in the six signed axis directions. Use the existing 41-to-64 context and range projection for a seed. Lift each face with the corresponding 20 columns, add its direction and scale embedding, and use four 16-dimensional attention heads with an occupancy mask. Empty cells never participate. The scene query is the seed plus a projected message from the faces. Zero initialization of the output projection reproduces the complete context seed while retaining a gradient to that projection. With no faces, the template posterior reduces to the range prior.
