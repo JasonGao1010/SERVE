@@ -1,6 +1,8 @@
-# Rethinking SERVE
+# Improving the original SERVE method
 
-I have completed the SERVE manuscript and implemented the full method. What I want to keep is the way SERVE reasons about anomalies. What still concerns me is how much of that reasoning I had to specify by hand, how many stages I had to fit separately, and how much later models inherited from earlier detectors.
+I want to build on the completed SERVE paper and its implementation. The original paper sets out the scientific argument I want to develop further. Its implementation gives me a concrete way to trace how each design choice contributes to anomaly detection. Later models such as Reliability 207 provide comparison evidence.
+
+For each proposed change, start with the corresponding part of the paper. Explain what problem it solves, how the current implementation solves it, and where that approach falls short. Then describe the improvement and what evidence would show that it works.
 
 **Any hand-designed rule is open to revision. Before removing an implementation, demonstrate that its replacement preserves the discrimination it provides.**
 
@@ -100,4 +102,4 @@ The paper should express the common decision mathematically and explain why each
 | Learning uses real normal observations | Anomaly teachers and synthetic anomalies |
 | Demonstrated detection performance survives | Accumulating corrective stages |
 
-The ambition is to exceed the existing detection performance while explaining how a single end-to-end model acquires these capabilities independently. The first unresolved issue is how to establish a strong common normal explanation from the available observations before training begins.
+The ambition is to exceed the existing detection performance while explaining how a single end-to-end model acquires these capabilities independently.
