@@ -451,13 +451,153 @@ def errors(scores, meta, report):
     return diagnostic
 
 
+def diagnose():
+    """Bound possible recoveries at fixed cutoffs and check failure strata."""
+    report = json.loads((SERVE / "ablation.json").read_text())
+    ops = report["readouts"]["full"]["ceilings"]
+    limits = {key: row["threshold"] for key, row in ops.items()}
+    config = json.loads((PAPER.parent / "config.json").read_text())
+    limits["normal"] = config["normal_score_cutoff"]["threshold"]
+    chunks = []
+    for i, key in enumerate(DEV):
+        x, y, mask, z = trace_frame(key)
+        # Keep all positives and enough negatives to count all alerts.
+        selected = mask & (((y & 65535) == 2) | (z["score"] > min(limits.values())))
+        raw = y[selected]
+        block = {
+            k: z[k][selected]
+            for k in [
+                "A",
+                "G",
+                "interaction",
+                "score",
+                "semantic",
+                "confidence",
+                "slots",
+                *"DECL",
+            ]
+        }
+        block.update(
+            unknown=(raw & 65535) == 2,
+            instance=identity(raw, i),
+            drive=np.full(len(raw), key[0]),
+            distance=np.linalg.norm(x[selected, :3], axis=1),
+        )
+        chunks.append(block)
+    z = {k: np.concatenate([r[k] for r in chunks]) for k in chunks[0]}
+    pos = z["unknown"]
+    high = z["confidence"] >= 0.95
+    obj = z["instance"]
+    _, index, count = np.unique(obj, return_inverse=True, return_counts=True)
+    size = np.digitize(count[index], [5, 20, 100])
+    bands = np.digitize(z["distance"], [10.0, 20.0, 35.0])
+    active = sum((1 << i) * (z[k] > 0).astype(np.int8) for i, k in enumerate("ECL"))
+    limits_a = (z["A"] + 3).astype(np.float32)
+    limits_ag = (z["A"] + z["G"] + 2).astype(np.float32)
+    if np.any(z["score"] > limits_ag) or np.any(limits_ag > limits_a):
+        raise ArithmeticError("Violates the deployed upper bound")
+    result = {}
+    for label, cut in limits.items():
+        hit = z["score"] > cut
+        tp, fp = int((hit & pos).sum()), int((hit & ~pos).sum())
+        if label in ops and (tp, fp) != (ops[label]["tp"], ops[label]["fp"]):
+            raise ValueError("Cutoff mismatch")
+
+        def cohort(mask):
+            return dict(
+                n=int(mask.sum()),
+                hits=int((mask & hit).sum()),
+                bounded_by_A=int((mask & (limits_a <= cut)).sum()),
+                bounded_by_AG=int((mask & (limits_ag <= cut)).sum()),
+                active_ECL=np.bincount(active[mask], minlength=8).tolist(),
+            )
+
+        cases = {
+            name: cohort(mask)
+            for name, mask in [
+                ("unknown", pos),
+                ("confident", pos & high),
+                ("other", pos & ~high),
+                ("correct", pos & hit),
+                ("false", ~pos & hit),
+                ("miss", pos & ~hit),
+            ]
+        }
+        for k in range(4):
+            cases[f"size{k}"] = cohort(pos & (obj != 0) & (size == k))
+            cases[f"range{k}"] = cohort(pos & (bands == k))
+        for drive in np.unique(z["drive"]):
+            cases[f"drive{drive}"] = cohort(pos & (z["drive"] == drive))
+        # Standardize the other-confidence group to the confident group
+        # within shared drive, object-size and range strata. Descriptive only.
+        shared = []
+        stratum = z["drive"] * 16 + size * 4 + bands
+        for group in np.unique(stratum[pos & high & (obj != 0)]):
+            member = pos & (obj != 0) & (stratum == group)
+            hi = member & high
+            lo = member & ~high
+            if lo.any():
+                shared.append(
+                    [
+                        int(group),
+                        int(hi.sum()),
+                        int(lo.sum()),
+                        int((hi & hit).sum()),
+                        int((lo & hit).sum()),
+                    ]
+                )
+        if not shared:
+            raise ValueError("No overlapping confidence strata")
+        _, n, m, a, b = np.asarray(shared).T
+        result[label] = dict(
+            cutoff=cut,
+            tp=tp,
+            fp=fp,
+            cohorts=cases,
+            shared=shared,
+            matched=dict(
+                confident=int(n.sum()),
+                others=int(m.sum()),
+                strata=len(n),
+                recall_confident=float(a.sum() / n.sum()),
+                recall_others=float((n * b / m).sum() / n.sum()),
+            ),
+        )
+    cases = json.loads((SERVE / "diagnostics.json").read_text())["objects"]
+    result["cases"] = {}
+    for name, predicate in [
+        ("miss", lambda h: not h["full"]),
+        ("recover", lambda h: h["D+C"] and not h["D only"]),
+        ("lose", lambda h: h["D only"] and not h["D+C"]),
+    ]:
+        cohort = [r for r in cases if predicate(r["hit"])]
+        if not cohort:
+            result["cases"][name] = None
+            continue
+        case = max(cohort, key=lambda r: r["points"])
+        i = DEV.index(tuple(case["file"]))
+        mask = obj == ((i + 1) * 65536 + case["instance"])
+        numeric = ["A", "G", "interaction", "score", "distance", "confidence", *"DECL"]
+        result["cases"][name] = dict(
+            **case,
+            cohort=len(cohort),
+            quantiles={
+                k: np.quantile(z[k][mask], [0.1, 0.5, 0.9]).tolist() for k in numeric
+            },
+            predicted_counts=np.bincount(z["semantic"][mask], minlength=19).tolist(),
+        )
+    p.write_json(SERVE / "limits.json", result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["ablate"])
+    parser.add_argument("action", choices=["ablate", "diagnose"])
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
     p.configure_runtime()
     with threadpool_limits(limits=p.THREADS):
+        if args.action == "diagnose":
+            return diagnose()
         scores, meta = build_controls(args.workers)
         result = report(scores, meta)
         p.write_json(SERVE / "ablation.json", result)
