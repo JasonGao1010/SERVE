@@ -1,5 +1,18 @@
 # What the recovered SERVE detector can distinguish
 
+## Full validation replay
+
+The reconstructed paper program at [6469daa](https://github.com/JasonGao1010/SERVE/tree/6469daaf) scored all 1,965 STU validation scans in native order, including empty slots. The unchanged evaluation protocol retained 1,960 scans, 193,792,470 inliers and 87,499 unknown returns. Five scans had fewer than five eligible unknowns.
+
+| Source | AP (%) | AUROC (%) | FPR95 (%) | FPR95 threshold |
+| --- | ---: | ---: | ---: | ---: |
+| [Archived full run](https://github.com/JasonGao1010/SERVE/blob/6469daaf/reference/result.json) | 50.51238473269822 | 99.09401732344057 | 3.548394837013017 | 1.9731273651123047 |
+| Reconstructed detector | 50.51238473269822 | 99.09401732344057 | 3.548394837013017 | 1.9731273651123047 |
+
+All four stored numbers compare equal. Independent inclusive ranks gave identical AP and an AUROC difference below 2×10⁻¹⁴ percentage points. The archived checkpoint digest starts with `64e0d3a9`. The reconstructed final state starts with `4f5215d2`. Two independent reconstructions agreed on all 359 memory-stage tensors and all 380 final tensors. The complete detector runs without the original serialized bytes. Exact metrics alone would not establish per-return equality to the original export.
+
+The scoring loop took 3,598.7 s after warmup and peaked at 1.63 GB of allocated GPU memory. The official and independent metric pass took 85.5 s with 11.88 GiB peak process RSS. Local outputs are `assets/runs/serve/{prediction.json,scores.npy,metrics.json}`. The hidden test AP in the manuscript belongs to the original submission only.
+
 ## Experiment
 
 Read the [score definition](../idea.md) alongside the [32 fixed-weight readouts](../assets/ablation.tsv). We used an untouched paper forward for the archived verification scan, then the historical instrumented forward at `d0cfb62` to capture evidence on Dev-192. Dev is an exposed set of 192 scans from 14 drives. It contains 18,896,229 eligible known points, 8,450 unknowns and 273 nonzero unknown (file, instance) pairs. A hit on one eligible unknown point counts as a scan-instance hit. A physical obstacle observed for several frames counts more than once.
