@@ -131,3 +131,18 @@ $$U_{\rm shared}=\log\frac{(\sum_t\pi_t a_t(I))(\sum_t\pi_t g_t(K))}{\sum_t\pi_t
 By Bayes' rule this equals the change in negative log mass of $K$ when revealing $I$, and also the reverse change. The two factors are no longer free to predict conflicting changes. The comparison asks whether a *single distribution of explanations* supports both observations. The retrieved marginal sets can be disjoint even at high shared probability. If the scene selects one row with certainty, the two probabilities coincide and this term contributes no evidence. Absolute appearance, geometry and joint support still have to handle a poor fit to that row.
 
 The local code provides a further check. The predicted distribution of $k$ uses the same scene weights, optionally updated by the appearance event, the geometry event, both or the actual joint set. The code is withheld when constructing the predictor. It is computed from related shallow encoder features, so predictive success does not imply physical independence. Test whether combining observations improves a measured third outcome beyond either one in isolation. See the [conditional dependence controls](program.md) and [prior work on multi-view latent variables](docs/related.md).
+
+### How the shared model changes inference
+
+A measurement can sharpen *which* normal row to test without contributing an extra anomaly score. Let $w_t=a_t(I)g_t(K)$ be the probability of seeing the two measured marginal sets given template $t$. The changed comparisons are
+
+$$C^*=\log\frac{\sum_{t\in J} b_t w_t}{\sum_{t\in J}\pi_t w_t},
+\qquad
+L^*=\log\frac{b_L(k)\sum_{t\in J}\pi_t w_t}
+{\sum_{t\in J}\pi_t w_t h_t(k)}.$$
+
+The event under the prior and scene is identical. If every row assigns the same probability to the observed marginal sets, even if that probability is tiny, both comparisons reduce to SERVE's. If one row assigns much higher probability, its contextual odds and its local shape law carry more weight. This tests whether two *independently informative* measurements can disambiguate the actual joint matches. Rarity of the joint measurement still has its own absolute distance. A global lack of support must remain visible even when relative weights are uninformative.
+
+The key counterexample is a wrong joint shortlist. If all four matches omit an excellent explanation, no relative weighting among them can recover it. [The count experiment](docs/experiments.md) found that using the two marginal sets improved shape prediction within the joint shortlist on all three normal samples. Retaining every row improved the absolute shape forecast further on 201 and CUDAL but hurt the 206 diagnostic. This makes restriction itself a testable question. The first joint optimization retains the original shortlist so its changes are identifiable.
+
+A center-blind scene query predicts the distribution over rows before the actual matches are introduced. Its mean template predicts the center and conditions the edge attention. The center, retrieved identities, shallow code and labeled region relations are all real normal targets. Revealing two sets changes the posterior used to predict the shallow code. The center and edge targets can update the common scene network. An independent-template control uses the same parameterization and supervision, with separate draws for the observed identities. This tests an explicit probability factorization, beyond whether a larger network improves a score.

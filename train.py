@@ -545,9 +545,12 @@ class RegionAttention(nn.Module):
         self.output = nn.Parameter(torch.zeros(32, 2))
         self.offset = nn.Parameter(torch.zeros(2))
 
-    def forward(self, edges, nearby):
+    def forward(self, edges, nearby, scene=None):
         """Predict two conditional means. Clamp only for deployment and evaluation."""
-        x = ((edges - self.center) / self.scale) * nearby.unsqueeze(-1)
+        x = (edges - self.center) / self.scale
+        if scene is not None:
+            x = x + scene[:, None, :]
+        x = x * nearby.unsqueeze(-1)
 
         def heads(matrix):
             return (x @ matrix).reshape(-1, 8, 4, 4).transpose(1, 2)
@@ -574,22 +577,22 @@ class RegionAttention(nn.Module):
             data["semantic"],
         )
         valid = torch.as_tensor(space.local[:, 1:], device=edges.device)
-        probability = torch.cat(
-            [self(e, mask) for e, mask in zip(edges.split(CHUNK), valid.split(CHUNK))]
-        )
+        scene = data.get("region_context")
+        parts = []
+        for start in range(0, len(edges), CHUNK):
+            sl = slice(start, start + CHUNK)
+            parts.append(
+                self(edges[sl], valid[sl], None if scene is None else scene[sl])
+            )
+        probability = torch.cat(parts)
         probability = probability.clamp(0, 1) * valid[:, :, None]
         return F.pad(probability, (0, 0, 1, 0), value=1.0)
 
 
-class TemplateAttention(nn.Module):
-    """One scene query and two conditional queries into a paired dictionary.
+class Scene(nn.Module):
+    """Shared scene query, absolute center forecast and observed-set likelihoods."""
 
-    N contains only surrounding cells. The scene branch predicts the center
-    and a distribution over joint reference identities. Each directional
-    branch sees N and just one central feature, then scores held-out matches.
-    """
-
-    def __init__(self):
+    def __init__(self, channels):
         super().__init__()
         self.region = RegionAttention()
         self.stem = nn.Linear(41, 64)
@@ -600,13 +603,91 @@ class TemplateAttention(nn.Module):
         self.register_buffer("prior", torch.zeros(4, NREF))
         self.register_buffer("local_prior", torch.zeros(4, 76))
         self.register_buffer("local_table", torch.zeros(4, NREF, 76))
-        self.register_buffer("quantiles", torch.zeros(4, 4, dtype=torch.float64))
+        self.register_buffer("quantiles", torch.zeros(channels, 4, dtype=torch.float64))
         # The shared scene projection gives each face token a meaningful basis.
         # Distinct positions retain the signed direction and the cell width.
         self.position = nn.Parameter(torch.eye(12, 64))
         self.mix = nn.Parameter(torch.zeros(64, 64))
         self.keys = nn.Parameter(torch.zeros(112, 64))
         self.values = nn.Parameter(torch.zeros(112, 112))
+
+    def attend(self, hidden, tokens):
+        """Four heads attend to the same twelve faces. Empty faces carry no mass."""
+        mask = tokens[:, :, 19] > 0
+        cells = torch.cat(
+            [
+                F.linear(t, self.stem.weight[:, s : s + 20])
+                for s, t in zip((0, 20), tokens.split(6, dim=1))
+            ],
+            dim=1,
+        )
+        cells = F.gelu(cells + self.position)
+        q = F.layer_norm(hidden, (64,)).view(-1, 4, 1, 16)
+        v = cells.view(-1, 12, 4, 16).transpose(1, 2)
+        k = F.layer_norm(v, (16,))
+        logits = (q * k).sum(-1) / 4
+        probability = logits.masked_fill(~mask[:, None], -1e4).softmax(-1)
+        weight = probability * mask[:, None]
+        message = (weight[..., None] * v).sum(2).flatten(1)
+        return hidden + F.gelu(message) @ self.mix
+
+    def scene_distribution(self, data):
+        n, r = data["context"], data["range"]
+        band = torch.bucketize(r.contiguous(), r.new_tensor(BANDS), right=True)
+        seen = (n[:, 19] > 0) | (n[:, 39] > 0)
+        distance = torch.log1p(r.clamp(2.5, 50.0)) / math.log(51.0)
+        seed = F.gelu(self.stem(torch.cat((n, distance[:, None]), 1)))
+        hidden = self.attend(seed, data["tokens"])
+        prior = self.prior[band]
+        logits = (
+            prior
+            + (self.scene(hidden) + hidden @ (self.rows @ self.keys).T) * seen[:, None]
+        )
+        return band, seen, hidden, prior, logits
+
+    def explain(
+        self, data, expected, band, prior, logits, center, *, update=None, shape=None
+    ):
+        """The same event and row factors enter both terms of the odds ratio."""
+        refs, local = data["reference_ids"], data["local"]
+        selected = logits.gather(1, refs)
+        base = prior.gather(1, refs)
+        logp = logits.log_softmax(1).gather(1, refs)
+        joint_loss = -logp.mean(1)
+        joint_event = -torch.logsumexp(logp, 1)
+        if update is not None:
+            selected = selected + update
+            base = base + update
+            logp = logp + update
+        surprise = torch.logsumexp(base, 1) - torch.logsumexp(logp, 1)
+        if shape is None:
+            shape = self.local_table[band[:, None], refs, local[:, None]]
+        likelihood = (shape * selected.softmax(1)).sum(1)
+        shape_loss = -likelihood.log()
+        if expected is None:
+            expected = data["context"] @ self.ridge + self.bias
+        estimate = expected + center @ self.values
+        error = (data["feature"] - estimate).square().sum(1)
+        return dict(
+            feature_error=error,
+            reference_surprise=surprise,
+            shape_surprise=self.local_prior[band, local].log() + shape_loss,
+            joint_loss=joint_loss,
+            joint_event=joint_event,
+            shape_loss=shape_loss,
+        )
+
+
+class TemplateAttention(Scene):
+    """One scene query and two conditional queries into a paired dictionary.
+
+    N contains only surrounding cells. The scene branch predicts the center
+    and a distribution over joint reference identities. Each directional
+    branch sees N and just one central feature, then scores held-out matches.
+    """
+
+    def __init__(self):
+        super().__init__(4)
         # The ordering below is by *visible* stream, first A, then G.
         self.base = nn.ModuleList([nn.Linear(64, NREF) for _ in range(2)])
         self.query = nn.ParameterList(
@@ -637,26 +718,6 @@ class TemplateAttention(nn.Module):
         net.quantiles[3, 2] = 1
         return net
 
-    def attend(self, hidden, tokens):
-        """Four heads attend to the same twelve faces. Empty faces carry no mass."""
-        mask = tokens[:, :, 19] > 0
-        cells = torch.cat(
-            [
-                F.linear(t, self.stem.weight[:, s : s + 20])
-                for s, t in zip((0, 20), tokens.split(6, dim=1))
-            ],
-            dim=1,
-        )
-        cells = F.gelu(cells + self.position)
-        q = F.layer_norm(hidden, (64,)).view(-1, 4, 1, 16)
-        v = cells.view(-1, 12, 4, 16).transpose(1, 2)
-        k = F.layer_norm(v, (16,))
-        logits = (q * k).sum(-1) / 4
-        probability = logits.masked_fill(~mask[:, None], -1e4).softmax(-1)
-        weight = probability * mask[:, None]
-        message = (weight[..., None] * v).sum(2).flatten(1)
-        return hidden + F.gelu(message) @ self.mix
-
     def correction(self, i, visible, projection, order):
         """Only V enters this correction. W and J_W first enter in the loss."""
         reference = self.rows[:, :48] if i == 0 else self.rows[:, 48:]
@@ -675,37 +736,10 @@ class TemplateAttention(nn.Module):
         return base, conditional
 
     def forward(self, data, expected=None, *, control=None):
-        x, n, r = data["feature"], data["context"], data["range"]
-        refs, local = data["reference_ids"], data["local"]
-        band = torch.bucketize(r.contiguous(), r.new_tensor(BANDS), right=True)
-        seen = (n[:, 19] > 0) | (n[:, 39] > 0)
-        distance = torch.log1p(r.clamp(2.5, 50.0)) / math.log(51.0)
-        seed = F.gelu(self.stem(torch.cat((n, distance[:, None]), 1)))
-        hidden = self.attend(seed, data["tokens"])
-        prior = self.prior[band]
-        logits = (
-            prior
-            + (self.scene(hidden) + hidden @ (self.rows @ self.keys).T) * seen[:, None]
-        )
-        joint_loss, joint_event = set_loss(logits, refs)
-        surprise = torch.logsumexp(prior.gather(1, refs), 1) + joint_event
-        restricted = logits.gather(1, refs).softmax(1)
-        likelihood = (
-            self.local_table[band[:, None], refs, local[:, None]] * restricted
-        ).sum(1)
-        shape_loss = -likelihood.log()
-        if expected is None:
-            expected = n @ self.ridge + self.bias
-        estimate = expected + (logits.softmax(1) @ self.rows) @ self.values
-        error = (x - estimate).square().sum(1)
-        y = dict(
-            feature_error=error,
-            reference_surprise=surprise,
-            shape_surprise=self.local_prior[band, local].log() + shape_loss,
-            joint_loss=joint_loss,
-            joint_event=joint_event,
-            shape_loss=shape_loss,
-        )
+        x = data["feature"]
+        band, seen, hidden, prior, logits = self.scene_distribution(data)
+        center = logits.softmax(1) @ self.rows
+        y = self.explain(data, expected, band, prior, logits, center)
         for i, (name, visible) in enumerate((("g", x[:, :48]), ("a", x[:, 48:]))):
             base, cond = self.forecast(i, hidden, band, seen, visible)
             ids = data[name + "_ids"]
@@ -717,6 +751,90 @@ class TemplateAttention(nn.Module):
                 other = base.detach() + self.correction(i, visible, query[i], order)
                 y[name + "_control"], _ = set_loss(other, ids)
         y["cross_surprise"] = (y["g_change"] + y["a_change"]) * 0.5
+        return y
+
+
+class SharedAttention(Scene):
+    """One scene query generates joint, A, G, shape and region predictions.
+
+    The control draws an independent latent row for each observed stream.
+    A unit-weight uniform draw from each measured four-entry set is the
+    target distribution. Each observation thus contributes sixteen pairs.
+    """
+
+    def __init__(self, codes, *, shared=True):
+        super().__init__(3)
+        self.shared = shared
+        self.register_buffer("profiles", torch.zeros(2, NREF, NREF))
+        self.strength = nn.Parameter(torch.zeros(2))
+        self.appearance = nn.Parameter(torch.zeros(112, 48))
+        self.geometry = nn.Parameter(torch.zeros(112, 64))
+        self.shape = nn.Parameter(torch.zeros(112, codes))
+        self.region_input = nn.Parameter(torch.zeros(112, 16))
+
+    @torch.no_grad()
+    def inherit(self, parent):
+        """Copy every common parameter directly. No directional head is deployed."""
+        old = parent.state_dict()
+        for name, tensor in self.state_dict().items():
+            if name in old:
+                src = old[name][:3] if name == "quantiles" else old[name]
+                tensor.copy_(src)
+        if self.local_table[:, :, : self.shape.shape[1]].min() <= 0:
+            raise ValueError("Missing local emissions")
+
+    def laws(self):
+        """Two trainable row distributions and a range-specific shape law."""
+        z = (self.rows - self.rows.mean(0)) / self.rows.std(0).clamp_min(1e-6)
+        result = []
+        for i, (w, key) in enumerate(
+            ((self.appearance, z[:, :48]), (self.geometry, z[:, 48:]))
+        ):
+            change = (z @ w) @ key.T / math.sqrt(key.shape[1])
+            logits = self.strength[i] * self.profiles[i] + change
+            result.append(logits.softmax(1).T.contiguous())
+        base = self.local_table[:, :, : self.shape.shape[1]]
+        # A normalized logit tilt relative to the original probability law.
+        # The ratio is exactly 1 when the projection is zero, including all
+        # original FP32 rounding in the historical local table.
+        before = base.log()
+        ratio = (before + z @ self.shape).log_softmax(-1) - before.log_softmax(-1)
+        return *result, base * ratio.exp()
+
+    def forward(self, data, expected=None, *, laws=None, report=False, condition=None):
+        band, _, _, prior, logits = self.scene_distribution(data)
+        pi = logits.softmax(1)
+        center = pi @ self.rows
+        a, g, local_table = self.laws() if laws is None else laws
+        ids = data["reference_ids"]
+        update = None
+        coupled = self.shared if condition is None else condition
+        if coupled:
+            # Restrict only the posterior, never the absolute distance. Divide
+            # each set mass by its value under a uniform law. The constant
+            # cancels from both ratios and produces an exact initial zero.
+            update = 0
+            for key, table in (("a_ids", a), ("g_ids", g)):
+                k = table[data[key][:, :, None], ids[:, None, :]].sum(1)
+                update = update + (k * (NREF / 4)).log()
+        shape = local_table[band[:, None], ids, data["local"][:, None]]
+        y = self.explain(
+            data, expected, band, prior, logits, center, update=update, shape=shape
+        )
+        y["region_context"] = center @ self.region_input
+        if report:
+            # Full marginals of a 512 x 512 probability law evaluated at the
+            # two four-element target sets, without a dense matrix per point.
+            av = a[data["a_ids"]]
+            gv = g[data["g_ids"]]
+            pa = av @ pi.unsqueeze(2)
+            pg = gv @ pi.unsqueeze(2)
+            shared = (av * pi[:, None, :]) @ gv.transpose(1, 2)
+            independent = pa * pg.transpose(1, 2)
+            for k, prob in (("shared", shared), ("independent", independent)):
+                y[k + "_loss"] = -prob.log().mean((1, 2))
+                y[k + "_event"] = -prob.sum((1, 2)).log()
+            y["pair_loss"] = y["shared_loss" if self.shared else "independent_loss"]
         return y
 
 
@@ -742,13 +860,15 @@ def gather(data, idx):
 
 
 @torch.inference_mode()
-def measure(network, data):
+def measure(network, data, **options):
     """Preserve the original full-scan regression and 8,192-row query layout."""
     expected = data["context"] @ network.ridge + network.bias
+    if isinstance(network, SharedAttention):
+        options["laws"] = network.laws()
     parts = []
     for start in range(0, len(expected), CHUNK):
         idx = slice(start, start + CHUNK)
-        parts.append(network(gather(data, idx), expected[idx]))
+        parts.append(network(gather(data, idx), expected[idx], **options))
     return {k: torch.cat([part[k] for part in parts]) for k in parts[0]}
 
 
@@ -766,13 +886,13 @@ def readout(values, space, mode, membership=None):
     """Return FP64 spatial evidence and FP32 scores for the actual returns."""
     if mode not in READOUTS:
         raise ValueError(f"Unknown readout {mode}")
-    a, g, d, e, c, local, u = (values[k].cpu().numpy() for k in "AGDECLU")
+    a, g, d, e, c, local = (values[k].cpu().numpy() for k in "AGDECL")
     if mode in ("maximum", "paired-maximum"):
         interaction = d + np.maximum(e, np.maximum(c, local))
     else:
         interaction = d + e + c + local
     if mode in ("paired", "paired-maximum"):
-        interaction = interaction + u
+        interaction = interaction + values["U"].cpu().numpy()
     if membership is None:
         pooled = space.median(interaction)
     else:
@@ -782,8 +902,8 @@ def readout(values, space, mode, membership=None):
     return pooled, (a + g + pooled).astype(np.float32)
 
 
-def support(network, data):
-    measured = measure(network, data)
+def support(network, data, **options):
+    measured = measure(network, data, **options)
     for name, key, q in zip("ECLU", MEASUREMENTS, network.quantiles):
         measured[name] = excess(measured[key], q)
     return measured
@@ -796,6 +916,7 @@ def save_model(path, weights, network, mode):
     disk_save(
         {
             "sensor": weights,
+            "shared": network.shared if isinstance(network, SharedAttention) else None,
             "network": {k: v.detach().cpu() for k, v in network.state_dict().items()},
             "readout": mode,
         },
@@ -825,7 +946,12 @@ def load_model(path):
     the FP32 linear kernel. Training and deployment both use ordinary weights.
     """
     model = torch.load(path, map_location="cpu", weights_only=True)
-    network = TemplateAttention()
+    if model.get("shared") is None:
+        network = TemplateAttention()
+    else:
+        network = SharedAttention(
+            int(model["sensor"]["fine_support.count"]), shared=model["shared"]
+        )
     network.load_state_dict(model["network"], strict=True)
     return model["sensor"], network.cuda().eval(), model["readout"]
 
@@ -837,10 +963,10 @@ class ATGFormer:
         weights, self.network, self.mode = load_model(path)
         self.sensor = Sensor(p.FrozenHost(), weights).cuda().eval()
 
-    def pool(self, data, points, space, region):
+    def pool(self, data, points, space, region, *, mode=None):
         membership = region.memberships(data, points, space)
         data["A"] = pool_appearance(data["scaled"], membership, space)
-        return readout(data, space, self.mode, membership)
+        return readout(data, space, self.mode if mode is None else mode, membership)
 
     @torch.inference_mode()
     def predict(self, xyzi, *, trace=None):
@@ -1013,10 +1139,10 @@ def collect_normal():
             raise ValueError("Historical support calibration sample changed")
 
 
-def normal_data(part, *, relations=False):
+def normal_observations(part):
+    """Check identity and feature producer before reading an observation."""
     keys = normal_partitions()[part]
     version = normal_version()
-    batches = []
     for key in keys:
         path = OBSERVATIONS / f"{key[0]}-{key[1]}.pt"
         obs = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
@@ -1029,12 +1155,25 @@ def normal_data(part, *, relations=False):
                 and meta["source"] != p.STU_RECORDS[key][1]
             ):
                 raise ValueError("Different normal scan or annotation")
-        batches.append(obs["data"])
-    fields = (
-        ("edges", "nearby", "relation", "frame")
-        if relations
-        else (*INPUTS, "tokens", "frame", "semantic", "confidence", "label", "slot")
-    )
+        if key not in p.STU_RECORDS or p.STU_RECORDS[key][0] != 131072:
+            _, _, slots, _, _, source, annotation = normal_points(
+                key, part == "calibration"
+            )
+            if (source, annotation) != (
+                meta["source"],
+                meta["annotation"],
+            ) or not np.array_equal(slots, obs["data"]["slot"].numpy()):
+                raise ValueError(f"Normal identity or export changed at {key}")
+        yield key, obs
+
+
+def normal_data(part, *, relations=False, joint=False):
+    batches = [obs["data"] for _, obs in normal_observations(part)]
+    fields = ["frame"]
+    if not relations or joint:
+        fields.extend((*INPUTS, "tokens", "semantic", "confidence", "label", "slot"))
+    if relations or joint:
+        fields.extend(("edges", "nearby", "relation"))
     return {k: torch.cat([b[k] for b in batches]).cuda() for k in fields}
 
 
@@ -1049,6 +1188,7 @@ LOSSES = (
 )
 PAIRED = INITIAL.parent / "paired"
 REGIONS = INITIAL.parent / "regions"
+SHARED = INITIAL.parent / "shared"
 
 
 @torch.no_grad()
@@ -1096,7 +1236,12 @@ def calibration_values(net, data):
 def audit_initial(net, data):
     """Check the original calibration sample and the new zero contribution."""
     y = calibration_values(net, data)
-    for k in ("a_change", "g_change", "cross_surprise"):
+    neutral = (
+        ("region_context",)
+        if isinstance(net, SharedAttention)
+        else ("a_change", "g_change", "cross_surprise")
+    )
+    for k in neutral:
         if torch.count_nonzero(y[k]):
             raise ValueError(f"Untrained comparison changed scores: {k}")
     q = calibration(y, MEASUREMENTS[:3])
@@ -1330,13 +1475,18 @@ def fit():
 
 
 @torch.inference_mode()
-def region_report(model, data):
-    outputs = torch.cat(
-        [
-            model(x, m)
-            for x, m in zip(data["edges"].split(CHUNK), data["nearby"].split(CHUNK))
-        ]
-    )
+def region_report(model, data, context=None):
+    parts = []
+    for start in range(0, len(data["edges"]), CHUNK):
+        s = slice(start, start + CHUNK)
+        parts.append(
+            model(
+                data["edges"][s],
+                data["nearby"][s],
+                None if context is None else context[s],
+            )
+        )
+    outputs = torch.cat(parts)
     p = outputs.clamp(0, 1)
     y = data["relation"]
     valid = y >= 0
@@ -1352,6 +1502,15 @@ def region_report(model, data):
     )
 
 
+@torch.no_grad()
+def set_region_scale(model, data):
+    valid = data["relation"] >= 0
+    std, mean = torch.std_mean(data["edges"][valid].double(), dim=0)
+    model.center.copy_(mean)
+    model.scale.copy_(std.clamp_min(1e-6))
+    return valid
+
+
 def fit_regions():
     """Fit region relations under two initial masks with identical batches."""
     from copy import deepcopy
@@ -1365,12 +1524,7 @@ def fit_regions():
     diagnostic = normal_data("diagnostic", relations=True)
     initial = net.region
     start = time.monotonic()
-    valid = train["relation"] >= 0
-    values = train["edges"][valid].double()
-    std, mean = torch.std_mean(values, dim=0)
-    initial.center.copy_(mean)
-    initial.scale.copy_(std.clamp_min(1e-6))
-    del values
+    valid = set_region_scale(initial, train)
     pointwise = deepcopy(initial)
     pointwise.context.zero_()
     models = {"attention": initial, "individual": pointwise}
@@ -1440,6 +1594,202 @@ def fit_regions():
     print(f"Selected {step}, peak {result['peak_gpu_bytes'] / 1e9:.2f} GB", flush=True)
 
 
+@torch.no_grad()
+def initialize_shared():
+    """Fit normal frequency information. Zero projections keep the detector exact."""
+    from templates import estimate
+
+    weights, parent, _ = load_model(INITIAL)
+    codes = int(weights["fine_support.count"])
+    net = SharedAttention(codes).cuda()
+    net.inherit(parent)
+    sample = normal_data("train", joint=True)
+    set_region_scale(net.region, sample)
+    ids = {
+        k: sample[k].cpu().numpy() for k in ("a_ids", "g_ids", "reference_ids", "local")
+    }
+    ids["band"] = np.searchsorted(BANDS, sample["range"].cpu().numpy(), side="right")
+    tables, concentrations = estimate(ids, NREF, codes)
+    for i, k in enumerate(("a", "g")):
+        net.profiles[i].copy_(torch.from_numpy(np.log(tables[k])))
+    audit_initial(net, normal_data("calibration"))
+    save_model(SHARED / "initial.pt", weights, net, "maximum")
+    print(
+        f"Initialized {sum(p.numel() for p in net.parameters()):,} parameters. "
+        f"Normal concentrations {concentrations}.",
+        flush=True,
+    )
+
+
+SHARED_LOSSES = ("feature_error", "joint_loss", "pair_loss", "shape_loss")
+
+
+def shared_step(net, data, idx):
+    y = net(gather(data, idx), report=True)
+    edges, nearby, target = (data[k][idx] for k in ("edges", "nearby", "relation"))
+    raw = net.region(edges, nearby, y["region_context"])
+    ok = target >= 0
+    residual = (raw - target[:, :, None]).square()
+    brier = (residual * ok[:, :, None]).sum() / (2 * ok.sum())
+    return {**{k: y[k].mean() for k in SHARED_LOSSES}, "brier": brier}
+
+
+@torch.inference_mode()
+def shared_metrics(net, data, *, condition=None):
+    y = measure(net, data, report=True, condition=condition)
+    result = {
+        k: float(v.double().mean()) for k, v in y.items() if k != "region_context"
+    }
+    result["region"] = region_report(net.region, data, y["region_context"])
+    result["objective"] = (
+        sum(result[k] for k in SHARED_LOSSES) + result["region"]["brier"]
+    )
+    result["strength"] = net.strength.tolist()
+    result["rows"] = len(data["local"])
+    for k, mask in (
+        ("thing", data["label"] < 8),
+        ("wrong", data["label"] != data["semantic"]),
+    ):
+        result[k] = {
+            name: float(y[name][mask].double().mean())
+            for name in (
+                "feature_error",
+                "shape_loss",
+                "joint_loss",
+                "shared_loss",
+                "independent_loss",
+                "shared_event",
+                "independent_event",
+            )
+        }
+    return result
+
+
+def check_shared_learning(net, data):
+    """Confirm that spatial, observation and shape gradients reach the common scene."""
+    part = slice(0, 1024)
+    values = shared_step(net, data, part)
+    probes = {}
+    for name, parameters in {
+        "brier": ("region_input", "stem.weight", "mix"),
+        "pair_loss": ("strength", "appearance", "geometry", "keys", "stem.weight"),
+        "shape_loss": ("shape", "appearance", "geometry", "stem.weight"),
+        "feature_error": ("values", "stem.weight"),
+        "joint_loss": ("keys", "stem.weight"),
+    }.items():
+        grads = torch.autograd.grad(
+            values[name], [net.get_parameter(k) for k in parameters], retain_graph=True
+        )
+        sizes = {k: float(g.double().norm()) for k, g in zip(parameters, grads)}
+        if not all(math.isfinite(v) and v > 0 for v in sizes.values()):
+            raise ArithmeticError(f"Gradient failed on {name}: {sizes}")
+        probes[name] = sizes
+    # Changing the withheld input cannot change a pre-observation prediction.
+    with torch.no_grad():
+        d = gather(data, part)
+        new = dict(d, feature=d["feature"].roll(1, 0), local=d["local"].roll(1))
+        a = net(d, report=True)
+        b = net(new, report=True)
+        for k in ("pair_loss", "joint_loss", "reference_surprise", "region_context"):
+            torch.testing.assert_close(a[k], b[k], atol=0, rtol=0)
+        if torch.equal(a["shape_loss"], b["shape_loss"]) or torch.equal(
+            a["feature_error"], b["feature_error"]
+        ):
+            raise ArithmeticError("A target did not enter its measurement")
+        for k in ("a_ids", "g_ids"):
+            other = net(dict(d, **{k: d[k].roll(1, 0)}))
+            if torch.equal(a["shape_loss"], other["shape_loss"]):
+                raise ArithmeticError(f"Shape ignored {k}")
+    return probes
+
+
+def fit_shared():
+    """Fit the joint and factorized alternatives from an identical verified start."""
+    from copy import deepcopy
+
+    if (SHARED / "normal.json").exists():
+        raise FileExistsError(SHARED / "normal.json")
+    weights, model, _ = load_model(SHARED / "initial.pt")
+    calib = normal_data("calibration")
+    audit_initial(model, calib)
+    training = normal_data("train", joint=True)
+    selection = normal_data("selection", joint=True)
+    diagnostic = normal_data("diagnostic", joint=True)
+    other = deepcopy(model)
+    other.shared = False
+    models = {"shared": model, "independent": other}
+    opt = torch.optim.Adam(
+        [v for net in models.values() for v in net.parameters()], lr=0.001
+    )
+    stream = batches(len(training["local"]), max(p.UPDATES), 1024)
+    history = {}
+    best = None
+    start = time.monotonic()
+    for step in range(max(p.UPDATES) + 1):
+        if step:
+            idx = next(stream)
+            opt.zero_grad(set_to_none=True)
+            for net in models.values():
+                net.train()
+                loss = sum(shared_step(net, training, idx).values())
+                loss.backward()
+            opt.step()
+        if step not in p.UPDATES:
+            continue
+        for net in models.values():
+            net.eval()
+        history[step] = {
+            k: dict(
+                selection=shared_metrics(net, selection),
+                diagnostic=shared_metrics(net, diagnostic),
+            )
+            for k, net in models.items()
+        }
+        err, control = [z["selection"]["objective"] for z in history[step].values()]
+        if not math.isfinite(err + control):
+            raise ArithmeticError(f"Invalid normal objective at {step}")
+        print(
+            f"Update {step}, normal selection shared {err:.6f} independent {control:.6f}, {time.monotonic() - start:.1f}s",
+            flush=True,
+        )
+        if best is None or err < best[1]:
+            best = step, err, deepcopy(models)
+    step, _, selected = best
+    row = dict(selected=step, history=history, training=len(training["local"]))
+    if not step:
+        p.write_json(SHARED / "normal.json", row)
+        print("Normal objective favored the initializer.")
+        return
+    row["gradients"] = check_shared_learning(selected["shared"], diagnostic)
+    transfer = normal_data("transfer", joint=True)
+    for name, net in selected.items():
+        net.quantiles.copy_(
+            calibration(calibration_values(net, calib), MEASUREMENTS[:3])
+        )
+        row[name] = dict(
+            quantiles=net.quantiles.tolist(), transfer=shared_metrics(net, transfer)
+        )
+        save_model(SHARED / f"{name}.pt", weights, net, "additive")
+    net = selected["shared"]
+    row["unconditioned"] = {
+        k: shared_metrics(net, d, condition=False)
+        for k, d in (
+            ("selection", selection),
+            ("diagnostic", diagnostic),
+            ("transfer", transfer),
+        )
+    }
+    row.update(
+        seconds=time.monotonic() - start,
+        peak_gpu_bytes=torch.cuda.max_memory_allocated(),
+    )
+    p.write_json(SHARED / "normal.json", row)
+    print(
+        f"Selected update {step}. Peak GPU {row['peak_gpu_bytes'] / 1e9:.2f} GB",
+        flush=True,
+    )
+
+
 def check_region_parent(network, parent):
     state = parent.state_dict()
     for key, value in network.state_dict().items():
@@ -1447,20 +1797,30 @@ def check_region_parent(network, parent):
             raise ValueError(f"Spatial comparison changed {key}")
 
 
-def score_with_parent(model, directory, checkpoint):
-    """Share sensor and query measurements for locked models and readout interventions."""
+def score_with_controls(model, directory, checkpoint):
+    """Evaluate locked controls on the same native returns and sensor weights."""
+    directory, checkpoint = directory.resolve(), checkpoint.resolve()
+    use_shared = directory == SHARED
+    if use_shared and checkpoint == SHARED / "shared.pt":
+        companion_path = SHARED / "independent.pt"
+        exports = {"shared-hard": "additive", "independent": "additive"}
+    elif directory == REGIONS and checkpoint == REGIONS / "attention.pt":
+        companion_path = PAIRED / "aligned.pt"
+        exports = {"paired": "paired", "context": "additive", "context-max": "maximum"}
+    else:
+        raise ValueError("Control export requires the corresponding fitted primary")
+    weights, parent, mode = load_model(companion_path)
+    if use_shared:
+        if not model.network.shared or parent.shared:
+            raise ValueError("Incorrect factorization")
+    else:
+        check_region_parent(model.network, parent)
     if (
-        directory.resolve() != REGIONS
-        or checkpoint.resolve() != REGIONS / "attention.pt"
-    ):
-        raise ValueError("The paired export is defined for the fitted region model")
-    weights, parent, mode = load_model(PAIRED / "aligned.pt")
-    check_region_parent(model.network, parent)
-    if mode != model.mode or any(
-        not torch.equal(model.sensor.weights[k], v) for k, v in weights.items()
+        mode != model.mode
+        or weights.keys() != model.sensor.weights.keys()
+        or any(not torch.equal(model.sensor.weights[k], v) for k, v in weights.items())
     ):
         raise ValueError("Unmatched readout or sensor")
-    exports = {"paired": mode, "context": "additive", "context-max": "maximum"}
     state = directory / "prediction.json"
     i = json.loads(state.read_text())["scans"] if state.exists() else 0
     n = sum(p.STU_RECORDS[k][0] for k in p.VALIDATION)
@@ -1484,11 +1844,25 @@ def score_with_parent(model, directory, checkpoint):
         trace = {}
         primary = model.predict(x, trace=trace)
         slots, space = trace["slots"], trace["space"]
-        # Only the two reductions differ between the three parent readouts.
-        membership = parent.region.memberships(trace, x[slots], space)
-        trace["A"] = pool_appearance(trace["scaled"], membership, space)
-        for name, read in exports.items():
-            _, score = readout(trace, space, read, membership)
+        if use_shared:
+            # Before changing the network, retain its hard-mask counterfactual.
+            raw = trace["scaled"].numpy()
+            trace["A"] = torch.from_numpy(
+                scan_iqr(space.dilate(space.median(raw, same=False)))
+            )
+            results = {"shared-hard": readout(trace, space, mode)[1]}
+            trace.update(support(parent, trace))
+            results["independent"] = model.pool(trace, x[slots], space, parent.region)[
+                1
+            ]
+        else:
+            membership = parent.region.memberships(trace, x[slots], space)
+            trace["A"] = pool_appearance(trace["scaled"], membership, space)
+            results = {
+                name: readout(trace, space, read, membership)[1]
+                for name, read in exports.items()
+            }
+        for name, score in results.items():
             if not np.isfinite(score).all():
                 raise ValueError(f"Invalid {name} scores")
             output = companion[name]
@@ -1515,7 +1889,9 @@ def score_with_parent(model, directory, checkpoint):
             dict(
                 scans=i,
                 model=dict(
-                    checkpoint=p.digest(PAIRED / "aligned.pt"),
+                    checkpoint=p.digest(
+                        checkpoint if name == "shared-hard" else companion_path
+                    ),
                     program=p.digest(__file__),
                     environment=p.digest(p.__file__),
                     pilot=False,
@@ -1528,9 +1904,20 @@ def score_with_parent(model, directory, checkpoint):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=("initialize", "collect", "fit", "regions", "score")
+        "action",
+        choices=(
+            "initialize",
+            "collect",
+            "fit",
+            "regions",
+            "initialize-shared",
+            "joint",
+            "score",
+        ),
     )
-    parser.add_argument("--include-parent", action="store_true")
+    parser.add_argument(
+        "--include-parent", action="store_true", help="Also export registered controls."
+    )
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--directory", type=Path)
     args = parser.parse_args()
@@ -1539,6 +1926,10 @@ def main():
         return initialize()
     if args.action == "collect":
         return collect_normal()
+    if args.action == "initialize-shared":
+        return initialize_shared()
+    if args.action == "joint":
+        return fit_shared()
     if args.action == "regions":
         return fit_regions()
     if args.action == "fit":
@@ -1547,7 +1938,7 @@ def main():
         parser.error("Scoring requires --checkpoint and --directory")
     model = ATGFormer(args.checkpoint)
     if args.include_parent:
-        return score_with_parent(model, args.directory, args.checkpoint)
+        return score_with_controls(model, args.directory, args.checkpoint)
     p.score_validation(model.predict, args.directory, args.checkpoint)
 
 

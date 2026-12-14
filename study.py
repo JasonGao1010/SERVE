@@ -868,8 +868,55 @@ def submission():
     print({k: v for k, v in result.items() if k != "members"}, flush=True)
 
 
+def load_sensor_match(detector, path):
+    import train
+
+    weights, net, _ = train.load_model(path)
+    original = detector.sensor.weights
+    if weights.keys() != original.keys() or not all(
+        torch.equal(weights[k], original[k]) for k in weights
+    ):
+        raise ValueError("Changed sensor requires fresh measurements")
+    return net
+
+
 class ForecastStudy:
     """Matched query changes on one set of inherited measurements."""
+
+    outputs = ("paired", "regions")
+    anchors = ("paper", "additive")
+    extra = ("context", "context-max")
+    primary = [
+        ("additive", "paper"),
+        ("context-max", "paper"),
+        ("context", "additive"),
+        ("context", "paper"),
+        ("context", "context-max"),
+        ("paired", "context"),
+        ("paired", "additive"),
+        ("paired", "paper"),
+        ("regions", "paired"),
+        ("regions", "additive"),
+        ("regions", "paper"),
+    ]
+    pairs = [
+        ("additive", "paper"),
+        ("context-max", "paper"),
+        ("paired-max", "context-max"),
+        ("context", "additive"),
+        ("paired", "context"),
+        ("paired", "permuted"),
+        ("paired", "additive"),
+        ("paired", "paper"),
+        ("appearance-region", "paired"),
+        ("joint-region", "paired"),
+        ("fixed-region", "additive"),
+        ("regions", "paired"),
+        ("regions", "individual"),
+        ("regions", "fixed-region"),
+        ("regions", "additive"),
+        ("regions", "paper"),
+    ]
 
     def __init__(self):
         import train
@@ -878,24 +925,14 @@ class ForecastStudy:
         self.detector = train.ATGFormer(train.INITIAL)
         self.initial = self.detector.network
         self.fitted, self.other = [
-            self.load(self.output / f"{name}.pt") for name in ("aligned", "permuted")
+            load_sensor_match(self.detector, self.output / f"{name}.pt")
+            for name in ("aligned", "permuted")
         ]
         self.regions = {}
         for name in ("attention", "individual"):
-            model = self.load(train.REGIONS / f"{name}.pt")
+            model = load_sensor_match(self.detector, train.REGIONS / f"{name}.pt")
             train.check_region_parent(model, self.fitted)
             self.regions[name] = model.region
-
-    def load(self, path):
-        import train
-
-        weights, net, _ = train.load_model(path)
-        original = self.detector.sensor.weights
-        if weights.keys() != original.keys() or not all(
-            torch.equal(weights[k], original[k]) for k in weights
-        ):
-            raise ValueError("Changed sensor requires fresh measurements")
-        return net
 
     def readouts(self, data, space, xyzi):
         import train
@@ -933,6 +970,83 @@ class ForecastStudy:
         scores["individual"] = train.readout(
             dict(data, A=point), space, "paired", individual
         )[1]
+        return scores
+
+
+class SharedStudy:
+    """Compare coupling at identical weights and after matched independent fitting."""
+
+    outputs = ("shared", "independent", "shared-hard")
+    extra = ()
+    anchors = ("paper", "additive", "context", "paired", "regions")
+    primary = [
+        ("shared", "paper"),
+        ("shared", "additive"),
+        ("shared", "context"),
+        ("shared", "paired"),
+        ("shared", "regions"),
+        ("shared", "independent"),
+        ("shared", "shared-hard"),
+        ("shared-hard", "additive"),
+        ("shared-hard", "context"),
+        ("independent", "additive"),
+    ]
+    pairs = primary + [
+        ("shared", "uncoupled"),
+        ("shared-hard", "independent-hard"),
+        ("shared-max", "paper"),
+        ("shared-hard", "shared-max"),
+    ]
+
+    def __init__(self):
+        import train
+
+        self.output = train.SHARED
+        self.detector = train.ATGFormer(train.INITIAL)
+        self.old = load_sensor_match(self.detector, train.REGIONS / "attention.pt")
+        self.shared, self.independent = [
+            load_sensor_match(self.detector, self.output / f"{k}.pt")
+            for k in ("shared", "independent")
+        ]
+
+    def readouts(self, data, space, xyzi):
+        import train
+
+        def score(
+            network, *, hard=None, learned=None, condition=None, spatial_mode="additive"
+        ):
+            options = {} if condition is None else dict(condition=condition)
+            batch = dict(data, **train.support(network, data, **options))
+            if hard:
+                for name, mode in hard.items():
+                    scores[name] = train.readout(batch, space, mode)[1]
+            if learned:
+                scores[learned] = self.detector.pool(
+                    batch, xyzi, space, network.region, mode=spatial_mode
+                )[1]
+
+        scores = {}
+        score(
+            self.detector.network,
+            hard={"paper": "paired-maximum", "additive": "additive"},
+        )
+        score(
+            self.old,
+            hard={"context": "additive", "paired": "paired"},
+            learned="regions",
+            spatial_mode="paired",
+        )
+        score(
+            self.shared,
+            hard={"shared-hard": "additive", "shared-max": "maximum"},
+            learned="shared",
+        )
+        score(
+            self.independent,
+            hard={"independent-hard": "additive"},
+            learned="independent",
+        )
+        score(self.shared, learned="uncoupled", condition=False)
         return scores
 
 
@@ -1088,6 +1202,10 @@ def compare(scores, meta, cuts, pairs, metrics=None):
     return result
 
 
+def run_directory(name):
+    return SERVE if name == "paper" else OBSERVED.parent / name
+
+
 def native_sections():
     offset = 0
     for key in p.VALIDATION:
@@ -1105,8 +1223,8 @@ def development(study):
     transfer(study, cuts)
     sections = dict(native_sections())
     anchors = {
-        k: np.load(d / "scores.npy", mmap_mode="r")
-        for k, d in (("paper", SERVE), ("additive", ADDITIVE))
+        k: np.load(run_directory(k) / "scores.npy", mmap_mode="r")
+        for k in study.anchors
     }
     length = 18_904_679
     scores = {k: np.empty(length, np.float32) for k in cuts}
@@ -1145,30 +1263,12 @@ def development(study):
             )
     if offset != length or meta["positive"].sum() != 8450:
         raise ValueError("Dev population changed")
-    pairs = [
-        ("additive", "paper"),
-        ("context-max", "paper"),
-        ("paired-max", "context-max"),
-        ("context", "additive"),
-        ("paired", "context"),
-        ("paired", "permuted"),
-        ("paired", "additive"),
-        ("paired", "paper"),
-        ("appearance-region", "paired"),
-        ("joint-region", "paired"),
-        ("fixed-region", "additive"),
-        ("regions", "paired"),
-        ("regions", "individual"),
-        ("regions", "fixed-region"),
-        ("regions", "additive"),
-        ("regions", "paper"),
-    ]
-    result = compare(scores, meta, cuts, pairs)
+    result = compare(scores, meta, cuts, study.pairs)
     result.update(
         seconds=time.monotonic() - start,
         peak_gpu_bytes=torch.cuda.max_memory_allocated(),
     )
-    for name in ("paired", "regions"):
+    for name in study.outputs:
         np.save(study.output / f"{name}.npy", scores[name])
     p.write_json(study.output / "dev.json", result)
 
@@ -1194,27 +1294,20 @@ def check_context_controls(directory, scores):
             print(f"Checked {idx + 1} paired context scans", flush=True)
 
 
-def complete(directory):
+def complete(directory, study):
     """Compare native full runs. Recheck cached development scores on the raw path."""
     if DEV != sorted(DEV):
         raise ValueError("Unexpected development order")
-    paths = dict(
-        paper=SERVE,
-        additive=ADDITIVE,
-        paired=directory,
-        regions=directory.parent / "regions",
-    )
-    for name in ("context", "context-max"):
-        paths[name] = directory.parent / name
+    names = (*study.anchors, *study.outputs, *study.extra)
+    paths = {k: run_directory(k) for k in names}
     metrics = {
         k: json.loads((d / "metrics.json").read_text()) for k, d in paths.items()
     }
     source = {k: np.load(d / "scores.npy", mmap_mode="r") for k, d in paths.items()}
-    check_context_controls(directory, source)
+    if study is ForecastStudy:
+        check_context_controls(directory, source)
     cuts = json.loads((directory / "calibration.json").read_text())
-    cached = {
-        k: np.load(directory / f"{k}.npy", mmap_mode="r") for k in ("paired", "regions")
-    }
+    cached = {k: np.load(directory / f"{k}.npy", mmap_mode="r") for k in study.outputs}
     n = 193792470 + 87499
     meta = {
         k: np.empty(n, dtype)
@@ -1250,23 +1343,10 @@ def complete(directory):
         n,
         1960,
         87499,
-        len(cached["paired"]),
+        len(cached[study.outputs[0]]),
     ):
         raise ValueError("Full population or subset changed")
-    pairs = [
-        ("additive", "paper"),
-        ("context-max", "paper"),
-        ("context", "additive"),
-        ("context", "paper"),
-        ("context", "context-max"),
-        ("paired", "context"),
-        ("paired", "additive"),
-        ("paired", "paper"),
-        ("regions", "paired"),
-        ("regions", "additive"),
-        ("regions", "paper"),
-    ]
-    result = compare(scores, meta, cuts, pairs, metrics)
+    result = compare(scores, meta, cuts, study.primary, metrics)
     ref = result["readouts"]["paper"]["calibrated"]
     if (ref["tp"], ref["fp"]) != (74459, 991452):
         raise ValueError("Full normal-cutoff reference differs from the archive")
@@ -1467,15 +1547,10 @@ def normal_identities(part):
     """Stream the sampled IDs and context modes without loading dense features."""
     import train
 
-    version = train.normal_version()
     fields = ("a_ids", "g_ids", "reference_ids", "local", "semantic", "label", "frame")
     result = {k: [] for k in (*fields, "band", "modes")}
-    for key in train.normal_partitions()[part]:
-        path = train.OBSERVATIONS / f"{key[0]}-{key[1]}.pt"
-        obs = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+    for key, obs in train.normal_observations(part):
         meta = obs["meta"]
-        if meta["key"] != key or meta["version"] != version:
-            raise ValueError(f"Stale identity observations {key}")
         _, _, slots, _, _, source, annotation = train.normal_points(key, False)
         d = obs["data"]
         if (source, annotation) != (meta["source"], meta["annotation"]):
@@ -1659,6 +1734,156 @@ def shared():
     p.write_json(train.INITIAL.parent / "shared.json", result)
 
 
+@torch.inference_mode()
+def inherit():
+    """Check the shared scene before the forecast and spatial losses are fitted."""
+    import train
+
+    start = time.monotonic()
+    path = train.SHARED / "initial.pt"
+    model = train.ATGFormer(path)
+    weights, parent, _ = train.load_model(train.INITIAL)
+    for k, v in weights.items():
+        torch.testing.assert_close(model.sensor.weights[k], v, rtol=0, atol=0)
+    train.audit_initial(model.network, train.normal_data("calibration"))
+    a, g, h = model.network.laws()
+    if not (torch.all(a == 1 / train.NREF) and torch.all(g == 1 / train.NREF)):
+        raise ValueError("Initial law depends on the observed identities")
+    torch.testing.assert_close(
+        h, parent.local_table[:, :, : h.shape[-1]], rtol=0, atol=0
+    )
+    version = dev_version()
+    files = dict(native_sections())
+    primary = np.load(SERVE / "scores.npy", mmap_mode="r")
+    control = np.load(ADDITIVE / "scores.npy", mmap_mode="r")
+    comparisons = (
+        "reference_ids",
+        "feature_error",
+        "reference_surprise",
+        "shape_surprise",
+        "A",
+        "G",
+        "D",
+        "E",
+        "C",
+        "L",
+        "interaction",
+        "score",
+    )
+    total = alarms = 0
+    for i, key in enumerate(DEV):
+        x = np.frombuffer(p.read_bytes(*key), "<f4").reshape(-1, 4)
+        sl = files[key]
+        if i == 0:
+            z = {}
+            live = model.predict(x, trace=z)
+            check_output(
+                "live scores", live.view(np.uint32), primary[sl].view(np.uint32)
+            )
+            with np.load(SERVE / "dev" / f"{key[0]}-{key[1]}.npz") as old:
+                for k in old.files:
+                    v = z[k]
+                    check_output(
+                        k, v.cpu().numpy() if torch.is_tensor(v) else v, old[k]
+                    )
+            del z
+        slots, data, space = observation(key, x, version)
+        data.update(train.support(model.network, data))
+        if torch.count_nonzero(data["region_context"]):
+            raise ValueError("Nonzero region signal before fitting")
+        membership = model.network.region.memberships(data, x[slots], space)
+        data["A"] = train.pool_appearance(data["scaled"], membership, space)
+        data["interaction"], raw = train.readout(data, space, model.mode, membership)
+        data["score"] = raw
+        _, added = train.readout(data, space, "additive", membership)
+        with np.load(SERVE / "dev" / f"{key[0]}-{key[1]}.npz") as old:
+            check_output("slots", slots, old["slots"])
+            for k in comparisons:
+                v = data[k]
+                check_output(
+                    f"{key} {k}", v.cpu().numpy() if torch.is_tensor(v) else v, old[k]
+                )
+        check_output(
+            f"{key} original", raw.view(np.uint32), primary[sl][slots].view(np.uint32)
+        )
+        check_output(
+            f"{key} fixed sum",
+            added.view(np.uint32),
+            control[sl][slots].view(np.uint32),
+        )
+        total += len(slots)
+        alarms += int((raw > 3.386042833328247).sum())
+        if (i + 1) % 48 == 0:
+            print(
+                f"Shared initializer exact on {i + 1} scans and {total:,} returns",
+                flush=True,
+            )
+    if total != 22825494:
+        raise ValueError("Incomplete shared inheritance study")
+    record = dict(
+        actual=total,
+        alarms=alarms,
+        scans=len(DEV),
+        live=DEV[0],
+        measurements=list(comparisons),
+        parameters=sum(v.numel() for v in model.network.parameters()),
+        state_bytes=sum(
+            v.numel() * v.element_size() for v in model.network.state_dict().values()
+        ),
+        seconds=time.monotonic() - start,
+        peak_gpu_bytes=torch.cuda.max_memory_allocated(),
+    )
+    p.write_json(train.SHARED / "parity.json", record)
+    print(record, flush=True)
+
+
+@torch.inference_mode()
+def neural():
+    """Run the same fixed-emission test under the fitted experiment 1 scene."""
+    from templates import estimate
+    import train
+
+    start = time.monotonic()
+    weights, net, _ = train.load_model(train.PAIRED / "aligned.pt")
+    tables, concentration = estimate(
+        normal_identities("train"), train.NREF, int(weights["fine_support.count"])
+    )
+    result = dict(concentration=concentration)
+    for part in ("diagnostic", "selection", "transfer"):
+        data = train.normal_data(part)
+        x = {
+            k: data[k].cpu().numpy()
+            for k in (
+                "reference_ids",
+                "a_ids",
+                "g_ids",
+                "local",
+                "frame",
+                "label",
+                "semantic",
+            )
+        }
+        n = len(x["frame"])
+        x["band"] = np.searchsorted(
+            train.BANDS, data["range"].cpu().numpy(), side="right"
+        )
+        x["index"] = np.arange(n)
+        forecasts = np.empty((n, train.NREF))
+        for j in range(0, n, train.CHUNK):
+            sl = slice(j, j + train.CHUNK)
+            logits = net.scene_distribution(train.gather(data, sl))[-1]
+            forecasts[sl] = logits.softmax(1).cpu().numpy()
+        # The count experiment integrates proper probabilities in double
+        # precision. Normalize the stored FP32 probabilities in that arithmetic.
+        forecasts /= forecasts.sum(1, keepdims=True)
+        values = shared_losses(x, tables, dict(index=forecasts))["index"]
+        result[part] = shared_report(x, values)
+        print(part, result[part]["all"]["mean"], flush=True)
+        del forecasts
+    result["seconds"] = time.monotonic() - start
+    p.write_json(train.SHARED / "neural.json", result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1674,6 +1899,10 @@ def main():
             "associations",
             "strata",
             "shared",
+            "inherit",
+            "neural",
+            "joint-dev",
+            "joint-full",
         ],
     )
     parser.add_argument("--workers", type=int, default=3)
@@ -1686,18 +1915,28 @@ def main():
             return spatial_support()
     p.configure_runtime()
     with threadpool_limits(limits=p.THREADS):
+        if args.action == "inherit":
+            return inherit()
+        if args.action == "neural":
+            return neural()
         if args.action == "strata":
             return strata()
         if args.action == "associations":
             return associations()
         if args.action == "submission":
             return submission()
+        if args.action == "joint-dev":
+            return development(SharedStudy())
+        if args.action == "joint-full":
+            import train
+
+            return complete(train.SHARED, SharedStudy)
         if args.action == "development":
             return development(ForecastStudy())
         if args.action == "complete":
             import train
 
-            return complete(train.PAIRED)
+            return complete(train.PAIRED, ForecastStudy)
         if args.action == "verify":
             return verify()
         if args.action == "diagnose":

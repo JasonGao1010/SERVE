@@ -96,6 +96,28 @@ python study.py complete
 ```
 
 
+## One shared forecast
+
+[Experiment 3](program.md#experiment-3-predicting-a-shared-template) replaces the two free directional forecasts by two normalized observation laws over one common latent row. The first command tests the assumption directly with real sampled identities. The next three convert the strong start, verify preservation and repeat the count experiment with the learned scene from experiment 1. The joint training objective uses normal reference, center, local code and region targets. Both the coupled and independent models see the same inputs and losses.
+
+```bash
+python study.py shared
+python train.py initialize-shared
+python study.py inherit
+python study.py neural
+python train.py joint
+python study.py joint-dev
+run=assets/runs/atg/shared
+python train.py score --checkpoint "$run/shared.pt" --directory "$run" --include-parent
+for name in shared independent shared-hard
+do
+    python -c "import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / 'atg/$name'))"
+done
+python study.py joint-full
+```
+
+The controls compare a retrained factorized model, the same fitted weights without row conditioning and the effects of retaining hard spatial masks. The five previous full runs for paper, additive, context, paired and regions supply fixed comparisons. The metric commands require the corresponding complete native files. Large tensors and the sampled normal inputs remain local.
+
 ## Provenance and scope
 
 The Git repositories exclude the original initializer, intermediate and final checkpoints. The retained semantic parameters were extracted from the original detector. The other active parameters were reconstructed from historical training code, records and normal scans. Original and reconstructed checkpoint byte identities differ. The detector path includes a constructor dependency on the initializer, even though its state is replaced by the final checkpoint.
