@@ -99,3 +99,24 @@ The paper should express the common decision mathematically and explain why each
 | Demonstrated detection performance survives | Accumulating corrective stages |
 
 The ambition is to improve on the original SERVE method's detection performance while explaining how a single end-to-end model acquires these capabilities independently.
+
+## Proposed discussion order
+
+Follow a point through the original detector. Start with input alignment and appearance (A), then examine geometry (G), normal references (T), joint verification, context and local structure, and spatial aggregation and calibration. A and G share inputs and can be computed in parallel. For each change, discuss its normal-only learning signal and its effect on the final score. Revisit joint training and checkpoint selection once the components are clear.
+
+### 1. Input alignment and appearance
+
+**Original computation.** The [paper implementation](https://github.com/JasonGao1010/SERVE/blob/6469daaf7464824283cb52978fb7dea0a1104fac/train.py#L2657-L2706) processes the same returns twice. The second view rotates the scan by 180 degrees around the vertical axis and shifts the voxel grid by half a cell. Both views map back to the same point identities. They are two representations of one observation.
+
+The [appearance head](https://github.com/JasonGao1010/SERVE/blob/6469daaf7464824283cb52978fb7dea0a1104fac/train.py#L602-L641) combines decoded features with point coordinates, remission and subvoxel offsets. Each 48-dimensional embedding yields energies for 19 classes with four modes per class. Two different questions contribute to the appearance score.
+
+- **Does one class stand out?** The ambiguity score is a smooth minimum of the class energies minus their mean. Adding the same constant to every energy leaves it unchanged. The detector takes the less ambiguous view and retains its class energies. The winning class also affects spatial verification.
+- **Does a normal reference explain both views?** The [reference search](https://github.com/JasonGao1010/SERVE/blob/6469daaf7464824283cb52978fb7dea0a1104fac/train.py#L2768-L2798) measures the root mean square distance from both embeddings to the same reference in the fitted metric. This can expose a poor match even when one class wins decisively.
+
+The original model scales and sums these signals before spatial processing. High-dimensional appearance also enters joint verification. The question is where the scalar reduction discards useful distinctions.
+
+**Proposed first change.** Preserve the point mapping, frozen host, two views and original scoring behavior at initialization. Give joint verification access to both class-energy vectors and both embeddings before view selection. Keep class identity attached to each vector entry. Test whether the second view supplies useful alternative explanations when the views disagree. A possible training signal is support for the annotated known class across both views of a normal return. This signal alone could reward confident classification even for poor reference matches. Preserve the reference evidence and test that failure mode separately.
+
+**How to judge the change.** First check that exposing the extra features alone preserves point order, scores and alarms. Then compare the selected view with both views under matched training and evaluation, holding the geometry and reference computations fixed. Inspect normal false alarms on view disagreements and confidently misclassified unknowns, alongside pooled AP, AUROC and FPR95 for the complete detector. If the class prediction changes, check the effect on same-class spatial neighborhoods.
+
+The [archived original validation run](https://github.com/JasonGao1010/SERVE/blob/6469daaf7464824283cb52978fb7dea0a1104fac/reference/result.json) reports 50.51% AP, 99.09% AUROC and 3.55% FPR95 on 1,960 STU scans. Compare variants on identical scans with the same evaluator. The acceptable performance margin remains open. No proposed change has been evaluated here.
