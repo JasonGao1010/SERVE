@@ -4,6 +4,7 @@ import argparse
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from itertools import batched, chain
 
 import numpy as np
 import torch
@@ -176,9 +177,9 @@ def build_controls(workers):
     start = time.monotonic()
     offset = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for i, (readouts, info) in enumerate(
-            pool.map(process, range(len(DEV)), buffersize=workers + 1)
-        ):
+        chunks = batched(range(len(DEV)), 3 * workers)
+        groups = (pool.map(process, batch) for batch in chunks)
+        for i, (readouts, info) in enumerate(chain.from_iterable(groups)):
             stop = offset + len(info["slot"])
             for out, values in ((scores, readouts), (meta, info)):
                 for k, v in values.items():
