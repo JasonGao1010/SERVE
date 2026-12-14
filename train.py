@@ -1,6 +1,7 @@
 """Single-scan semantic OOD segmentation by normal appearance and geometry variation."""
 
 import argparse
+import json
 import math
 import time
 from pathlib import Path
@@ -8,6 +9,8 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial import cKDTree
 import torch
+from torch import nn
+from torch.nn import functional as F
 
 import prepare as p
 import revisits
@@ -339,13 +342,838 @@ def study(host, destination):
     print("Study", result["seconds"], "seconds", flush=True)
 
 
+MODES = (
+    "spatial_static",
+    "full",
+    "appearance",
+    "geometry",
+    "independent",
+    "static",
+    "shared",
+    "reversed",
+    "spatial_reversed",
+    "constant",
+)
+
+
+def segment_cost(query, endpoints, weights, mode="full"):
+    """Profile one shared position over all active evidence, without a search grid.
+
+    For block v, ||x - a - u(b-a)||² = C - 2uB + u²A. Summing the
+    coefficients before projecting enforces the same physical state. Swapping
+    just the G endpoints preserves each marginal segment and its endpoints.
+    A singleton contributes a constant term and never requires division by zero.
+    """
+    coefficients = []
+    for j, (x, t) in enumerate(zip(query, endpoints)):
+        if mode == "appearance" and j != 0 or mode == "geometry" and j != 1:
+            continue
+        if j == 2 and mode not in (
+            "full",
+            "spatial_static",
+            "spatial_reversed",
+            "constant",
+        ):
+            continue
+        # Expanded distances subtract norms of large rare-class vectors.
+        x = x.double()
+        a, b = t.double().unbind(1)
+        if j == 1 and mode in ("reversed", "spatial_reversed"):
+            a, b = b, a
+        d = b - a
+        c = x.square().sum(1, keepdim=True) + a.square().sum(1) - 2 * (x @ a.T)
+        linear = x @ d.T - (a * d).sum(1)
+        curvature = d.square().sum(1)
+        scale = weights[j].double() / x.shape[1]
+        coefficients.append((c * scale, linear * scale, curvature * scale))
+
+    def minimize(c, h, g):
+        if mode in ("static", "spatial_static"):
+            u = (2 * h > g).to(c)
+        else:
+            u = (h / g.clamp_min(torch.finfo(g.dtype).tiny)).clamp(0, 1)
+        return (c + u * (u * g - 2 * h)).clamp_min(0), u
+
+    if mode == "independent":
+        # Each marginal may choose a different normal observation and state.
+        return [minimize(*abc)[0] for abc in coefficients], None
+    return minimize(*(sum(group) for group in zip(*coefficients)))
+
+
+class SERVE(nn.Module):
+    """A joint normal-support metric. The host and measured endpoints stay intact."""
+
+    def __init__(self, features, classes, templates, mode="spatial_static"):
+        super().__init__()
+        if mode not in MODES:
+            raise ValueError("Unknown comparison")
+        self.config = dict(
+            features=features, classes=classes, templates=templates, mode=mode
+        )
+        self.features, self.classes, self.mode = features, classes, mode
+        dims = (features + classes, 20, 2 * (classes + 2))
+        width = sum(dims) + 4
+        self.register_buffer("center", torch.zeros(width))
+        self.register_buffer("unit", torch.ones(width))
+        self.register_buffer("bank", torch.zeros(templates, 2, width))
+        self.register_buffer("sources", torch.zeros(templates, 2, 4, dtype=torch.long))
+        self.register_buffer("labels", torch.full((templates,), -1, dtype=torch.long))
+        self.register_buffer("boundary", torch.ones(()))
+        # Each learned map is a contraction added to identity. It cannot
+        # erase the measured coordinates by mapping the whole input to zero.
+        self.maps = nn.ParameterList([nn.Parameter(torch.zeros(d, d)) for d in dims])
+        self.edge = nn.Parameter(torch.zeros(2, 11))
+        self.reliability = nn.Parameter(torch.zeros(3, 4))
+        self.template_precision = nn.Parameter(torch.zeros(templates, 3))
+
+    def encode(self, x):
+        a, g, c, q = parts((x - self.center) / self.unit, self.features, self.classes)
+        predicted = F.linear(edge_design(x, self.features, self.classes), self.edge)
+        c = c.unflatten(-1, (2, -1))
+        # Each ring's measured semantic context is gated by its predicted
+        # local coherence. An isolated point still has its own A and G.
+        c = (c * predicted.sigmoid().unsqueeze(-1)).flatten(-2)
+        codes = tuple(
+            t + F.linear(t, w) / (1 + w.norm()) for t, w in zip((a, g, c), self.maps)
+        )
+        return codes, q, predicted
+
+    def distances(self, x):
+        z, q, edge = self.encode(x)
+        t = self.encode(self.bank)[0]
+        # Log precision is bounded in fitted normal units. No unconstrained
+        # uncertainty can make all residuals arbitrarily small.
+        log_precision = F.linear(q, self.reliability).tanh()
+        if self.mode == "constant":
+            log_precision = torch.zeros_like(log_precision)
+        weights = [
+            a[:, None].exp() * b.tanh().exp()[None]
+            for a, b in zip(log_precision.T, self.template_precision.T)
+        ]
+        costs, position = segment_cost(z, t, weights, self.mode)
+        return costs, position, (z, t, weights, edge)
+
+    def forward(self, x, *, explain=False):
+        costs, u, (z, t, weights, _) = self.distances(x)
+        if self.mode == "independent":
+            if explain:
+                raise ValueError("Independent diagnostic has two different witnesses")
+            return sum(d.min(1).values for d in costs)
+        score, ids = costs.min(1)
+        if not explain:
+            return score
+        position = u.gather(1, ids[:, None])
+        components = []
+        for j, (v, templates) in enumerate(zip(z, t)):
+            a, b = templates[ids].double().unbind(1)
+            if j == 1 and self.mode in ("reversed", "spatial_reversed"):
+                a, b = b, a
+            use = (
+                j == 0
+                and self.mode != "geometry"
+                or j == 1
+                and self.mode != "appearance"
+                or j == 2
+                and self.mode
+                in ("full", "spatial_static", "spatial_reversed", "constant")
+            )
+            components.append(
+                (v.double() - a.lerp(b, position)).square().mean(1)
+                * weights[j].gather(1, ids[:, None])[:, 0]
+                if use
+                else torch.zeros_like(score)
+            )
+        return dict(
+            score=score,
+            components=torch.stack(components, 1),
+            template=ids,
+            sources=self.sources[ids],
+            label=self.labels[ids],
+            position=position[:, 0],
+        )
+
+    def predict(self, obs, *, evidence=None):
+        x, _ = observations(obs)
+        data = [self(b, explain=evidence is not None) for b in x.split(BLOCK)]
+        if evidence is None:
+            scores = torch.cat(data)
+        else:
+            merged = {k: torch.cat([d[k] for d in data]) for k in data[0]}
+            scores = merged.pop("score")
+            evidence.update(merged)
+        return dict(
+            score=scores,
+            logits=obs.logits,
+            semantic=obs.logits.argmax(1),
+            slots=obs.ids,
+        )
+
+    def permitted(self, seq, idx):
+        # Withhold an entire neighborhood in time, including both endpoints.
+        return ~(
+            (self.sources[:, :, 0] == seq) & ((self.sources[:, :, 1] - idx).abs() <= 10)
+        ).any(1)
+
+    def support(self, costs, truth, permitted):
+        """Reject incorrect class *hypotheses*, never their normal observations.
+
+        Unmapped inliers and missing class coverage have only an absolute
+        normal target. Untyped references cannot serve as wrong-class negatives.
+        """
+        labels = self.labels
+        costs = costs.masked_fill(~permitted, torch.inf)
+        same = truth[:, None] == labels
+        own = costs.masked_fill(~same, torch.inf).min(1).values
+        best = costs.min(1).values
+        other = costs.masked_fill(same | (labels < 0), torch.inf).min(1).values
+        mapped = (truth >= 0) & own.isfinite()
+        pos = torch.where(mapped, own, best)
+        neg = torch.where(mapped, other, torch.inf)
+        return pos, neg, best
+
+    def losses(self, x, truth, edges, permitted):
+        costs, _, (_, _, _, pred) = self.distances(x)
+        pos, neg, _ = self.support(costs, truth, permitted)
+        # The positive term is absolute, not a softmax over the known classes.
+        positive = F.softplus(pos - self.boundary)
+        negative = F.softplus(self.boundary - neg)
+        correct, total = edges.to(pred).unbind(-1)
+        spatial = ((pred - correct / total.clamp_min(1)).square() * (total > 0)).mean(1)
+        return torch.stack((positive, negative, spatial), 1)
+
+
+def selected_candidates(stat, capacity):
+    """Deterministic class and endpoint stratification with real representatives.
+
+    Choose the closest measured pair to each centroid. Centroids are obtained
+    by recursively splitting the most variable standardized coordinate at
+    its median. No class is removed because the host predicted another one.
+    """
+    mean, unit = centered(stat["gram"])
+    features = ((stat["bank"].double().mean(1) - mean) / unit).numpy()
+    repeated = (stat["sources"][:, 0, 1] != stat["sources"][:, 1, 1]).long()
+    groups = (stat["labels"] + 1) * 2 + repeated
+    cells = [np.flatnonzero(groups.numpy() == g) for g in np.unique(groups)]
+    if capacity < len(cells) or capacity > len(groups):
+        raise ValueError("Template capacity must cover every observed stratum")
+
+    def split_cost(ids):
+        if len(ids) < 2:
+            return -1, 0
+        var = features[ids].var(0)
+        return float(var.max() * len(ids)), int(var.argmax())
+
+    costs = [split_cost(ids) for ids in cells]
+    while len(cells) < capacity:
+        j = max(range(len(cells)), key=lambda j: costs[j][0])
+        ids = cells[j]
+        order = np.argsort(features[ids, costs[j][1]], kind="stable")
+        cut = len(ids) // 2
+        cells[j] = ids[order[:cut]]
+        cells.append(ids[order[cut:]])
+        costs[j] = split_cost(cells[j])
+        costs.append(split_cost(cells[-1]))
+
+    def medoid(ids):
+        values = features[ids]
+        return ids[np.square(values - values.mean(0)).sum(1).argmin()]
+
+    return torch.from_numpy(np.asarray([medoid(ids) for ids in cells]))
+
+
+@torch.no_grad()
+def initialize(stat, capacity, device):
+    if stat["host"] != p.HOST_SHA:
+        raise ValueError("Unexpected semantic host")
+    model = SERVE(stat["features"], stat["classes"], capacity)
+    mean, unit = centered(stat["gram"])
+    model.center.copy_(mean)
+    model.unit.copy_(unit)
+    chosen = selected_candidates(stat, capacity)
+    for name in ("bank", "sources", "labels"):
+        getattr(model, name).copy_(stat[name][chosen])
+    # Weighted least squares on observed edge counts, using the minimum-norm
+    # solution for redundant coordinates.
+    for row, gram in zip(model.edge, stat["edges"]):
+        row.copy_(
+            torch.linalg.lstsq(gram[:, :-1], gram[:, -1], driver="gelsd").solution
+        )
+    codes, q, _ = model.encode(stat["repeats"])
+    condition = q[:, 1].double()
+    condition -= condition.mean(0)
+    # Regress log residual variation around the measured midpoint on acquisition
+    # conditions. Only the slopes are needed for relative reliability.
+    for row, v in zip(model.reliability, codes):
+        residual = (v[:, 1] - (v[:, 0] + v[:, 2]) / 2).double().square().mean(1)
+        response = residual.log1p()
+        row.copy_(
+            -torch.linalg.lstsq(
+                condition, response - response.mean(), driver="gelsd"
+            ).solution
+        )
+    model.to(device)
+    # Candidate rows used here are real single observations. Exclude references
+    # from their own time block and the adjacent ten frames.
+    single = stat["sources"][:, 0, 1] == stat["sources"][:, 1, 1]
+    points = stat["bank"][single, 0].to(device)
+    source = stat["sources"][single, 0].to(device)
+    labels = stat["labels"][single].to(device)
+    positives = []
+    for x, s, y in zip(points.split(BLOCK), source.split(BLOCK), labels.split(BLOCK)):
+        forbidden = (
+            (s[:, None, 0, None] == model.sources[:, :, 0])
+            & ((s[:, None, 1, None] - model.sources[:, :, 1]).abs() <= 10)
+        ).any(2)
+        costs = model.distances(x)[0]
+        forbidden |= (
+            (s[:, None, 3] > 0)
+            & (s[:, None, 0] == model.sources[:, 0, 0])
+            & (s[:, None, 3] == model.sources[:, 0, 3])
+            & (y[:, None] == model.labels)
+        )
+        pos, _, _ = model.support(costs, y, ~forbidden)
+        positives.append(pos)
+    pos = torch.cat(positives)
+    if not torch.isfinite(pos).all():
+        raise ValueError("Insufficient disjoint normal observations")
+    model.boundary.copy_(pos.median())
+    return model
+
+
+def save(path, model, stage, **state):
+    tmp = path.with_suffix(".tmp")
+    try:
+        torch.save(
+            dict(
+                kind=KIND,
+                host=p.HOST_SHA,
+                config=model.config,
+                model=model.state_dict(),
+                stage=stage,
+                **state,
+            ),
+            tmp,
+        )
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def restore(saved, device):
+    if (
+        saved.get("kind") != KIND
+        or saved["host"] != p.HOST_SHA
+        or saved.get("stage") not in ("initial", "joint")
+        or (saved["stage"] == "initial" and saved.get("steps") != 0)
+    ):
+        raise ValueError(
+            "Expected a normal variation detector checkpoint with the fixed host"
+        )
+    model = SERVE(**saved["config"])
+    model.load_state_dict(saved["model"], strict=True)
+    return model.to(device).eval()
+
+
+def load_model(path=DEFAULT_CHECKPOINT, *, device="cuda"):
+    p.configure_runtime()
+    return restore(torch.load(path, map_location="cpu", weights_only=True), device)
+
+
+def epoch_order(size, seed, epoch):
+    return np.random.default_rng([seed, epoch]).permutation(size)
+
+
+def labeled_sample(host, seq, idx, record):
+    if seq == 206:
+        raw = revisits.read(record)
+    else:
+        import cudal
+
+        raw = cudal.read(seq, idx)
+    obs, (x, edges) = frame(host, raw)
+    rows = np.flatnonzero(raw["normal"])
+    valid = raw["allowed"][rows]
+    truth = np.where(valid.any(1), valid.argmax(1), -1)
+    return (
+        x[rows],
+        torch.as_tensor(truth, device=x.device),
+        edges[rows],
+        obs.logits[rows].argmax(1),
+        torch.as_tensor(raw["instance"][rows].astype(np.int64), device=x.device),
+    )
+
+
+def objective(model, sample, seq, idx, backward):
+    x, truth, edges, _, instances = sample
+    permitted = model.permitted(seq, idx)
+    total = x.new_zeros(3, dtype=torch.float64)
+    for z, y, e, ids in zip(
+        x.split(BLOCK), truth.split(BLOCK), edges.split(BLOCK), instances.split(BLOCK)
+    ):
+        same_instance = (
+            (ids[:, None] > 0)
+            & (model.sources[:, 0, 0] == seq)
+            & (ids[:, None] == model.sources[:, 0, 3])
+            & (y[:, None] == model.labels)
+        )
+        losses = model.losses(z, y, e, permitted[None] & ~same_instance)
+        total += losses.detach().double().sum(0)
+        if backward:
+            (losses.sum() / len(x)).backward()
+    if not torch.isfinite(total).all():
+        raise ValueError("Invalid normal objective")
+    return np.array([len(x), *total.tolist()])
+
+
+@torch.no_grad()
+def validation(model, host):
+    """Track all probe observations, unmapped returns and mapped host errors.
+
+    The sampled tail is descriptive only. The deployment threshold is obtained
+    by prepare.py on sequence 201. Never refit on the 35 probe frames.
+    """
+    model.eval()
+    rows = []
+    totals = np.zeros(4)
+    for idx, r in p.normal_populations()[1]:
+        sample = labeled_sample(host, 206, idx, r)
+        x, y, _, native, instance = sample
+        totals += objective(model, sample, 206, idx, False)
+        frame_scores = []
+        for z, t, ins in zip(x.split(BLOCK), y.split(BLOCK), instance.split(BLOCK)):
+            cost, _, _ = model.distances(z)
+            score, winner = cost.min(1)
+            # Exclude identical source instance and nearby frames for the
+            # cross-instance diagnostic. Class identity is not a deployment input.
+            use = model.permitted(206, idx)[None] & ~(
+                (ins[:, None] > 0)
+                & (model.sources[:, 0, 0] == 206)
+                & (ins[:, None] == model.sources[:, 0, 3])
+                & (t[:, None] == model.labels)
+            )
+            own = (
+                cost.masked_fill(~use | (model.labels != t[:, None]), torch.inf)
+                .min(1)
+                .values
+            )
+            frame_scores.append(
+                torch.stack((score, own, model.labels[winner].float()), 1)
+            )
+        s, own, winner = torch.cat(frame_scores).T
+        rows.append(torch.stack((s, own, winner, y, native, instance), 1).cpu())
+    scores, own, winner, y, native, instance = torch.cat(rows).T
+    if not scores.isfinite().all():
+        raise ValueError("Nonfinite probe")
+    wrong = (y >= 0) & (y != native)
+    top = scores > scores.kthvalue(len(scores) - len(scores) // 10000).values
+    result = {}
+    for name, mask in dict(
+        all=torch.ones_like(wrong),
+        mapped_error=wrong,
+        correct=(y == native),
+        unmapped=(y < 0),
+        instance=(instance > 0) & (y >= 0),
+    ).items():
+        eligible = mask & own.isfinite() & (y >= 0)
+        result[name] = dict(
+            points=int(mask.sum()),
+            tail=int(top[mask].sum()),
+            mean=scores[mask].mean().item() if mask.any() else None,
+            accepted_true_winner=int(((winner == y) & (y >= 0) & mask).sum()),
+            distinct_reference=int(eligible.sum()),
+            own_cost=own[eligible].mean().item() if eligible.any() else None,
+        )
+    return dict(
+        count=int(totals[0]),
+        positive=totals[1] / totals[0],
+        negative=totals[2] / totals[0],
+        spatial=totals[3] / totals[0],
+        groups=result,
+    )
+
+
+def score_gradients(model, x):
+    z = x[:BLOCK].detach().requires_grad_()
+    grad, *values = torch.autograd.grad(model(z).mean(), (z, *model.parameters()))
+    channels = [g.norm().item() for g in parts(grad, model.features, model.classes)]
+    if not all(g.isfinite().all() and g.abs().max() > 0 for g in values) or not all(
+        math.isfinite(c) and c > 0 for c in channels
+    ):
+        raise ValueError("Inactive deployment parameters or input channels")
+    return dict(tensors=len(values), input_norms=channels)
+
+
+def combine(stat, extra):
+    for key in ("features", "classes", "host"):
+        if stat[key] != extra[key]:
+            raise ValueError("Incompatible semantic providers")
+    result = dict(stat)
+    for name in ("gram", "edges", "counts"):
+        result[name] = stat[name] + extra[name]
+    for name in ("bank", "sources", "labels"):
+        result[name] = torch.cat((stat[name], extra[name]))
+    return result
+
+
+def check(args, host):
+    """Build the analytic model and test both objectives without an optimizer."""
+    dest = args.destination
+    start = time.perf_counter()
+    study_dir = args.study
+    stat = torch.load(study_dir / "normal.pt", weights_only=True, map_location="cpu")
+    audit = json.loads(args.cudal.read_text()) if args.cudal else None
+    external = []
+    if audit is not None:
+        if audit["duplicate_frames"] or audit["frames"] != 14688:
+            raise ValueError("Unresolved CUDAL manifest")
+        external = audit["representatives"]
+        if not external or len(set(map(tuple, external))) != len(external):
+            raise ValueError("Invalid CUDAL scan selection")
+        stat = combine(stat, collect(host, external, external=True))
+    model = initialize(stat, args.templates, "cuda")
+    initial = {k: v.detach().clone() for k, v in model.named_parameters()}
+    report = dict(
+        steps=0,
+        source_counts=stat["counts"].tolist(),
+        seconds=time.perf_counter() - start,
+        parameters=sum(x.numel() for x in initial.values()),
+        external=external,
+        templates=args.templates,
+        by_class=torch.bincount(model.labels + 1, minlength=model.classes + 1).tolist(),
+        segments=int((model.sources[:, 0, 1] != model.sources[:, 1, 1]).sum()),
+        boundary=model.boundary.item(),
+        reliability=model.reliability.tolist(),
+    )
+    fit = p.normal_populations()[0]
+    history = []
+    reached = set()
+    for number in epoch_order(len(fit), args.seed, 0)[: args.check]:
+        before = time.perf_counter()
+        idx, rec = fit[number]
+        sample = labeled_sample(host, 206, idx, rec)
+        model.zero_grad(set_to_none=True)
+        totals = objective(model, sample, 206, idx, True)
+        reached.update(
+            k
+            for k, v in model.named_parameters()
+            if v.grad is not None and v.grad.abs().max() > 0
+        )
+        norm = nn.utils.clip_grad_norm_(model.parameters(), 1, error_if_nonfinite=True)
+        history.append(
+            dict(
+                frame=idx,
+                points=int(totals[0]),
+                loss=(totals[1:] / totals[0]).tolist(),
+                gradient_norm=norm.item(),
+                seconds=time.perf_counter() - before,
+            )
+        )
+        print("Backward", history[-1], flush=True)
+    if reached != initial.keys() or any(
+        not torch.equal(v, initial[k]) for k, v in model.named_parameters()
+    ):
+        raise ValueError(
+            f"Unexpected update or inactive parameters: {initial.keys() - reached}"
+        )
+    report.update(
+        history=history,
+        gradient_tensors=len(reached),
+        score_gradients=score_gradients(model, sample[0]),
+    )
+    report["beam_probe"] = beam_probe(model.eval(), host)
+    report["probe"] = validation(model, host)
+    report["peak_cuda_bytes"] = torch.cuda.max_memory_allocated()
+    report["wall_seconds"] = time.perf_counter() - start
+    save(dest / "initial.pt", model, "initial", steps=0, external=external)
+    p.write_json(dest / "check.json", report)
+    print("Normal probe", report["probe"], flush=True)
+
+
+def control(checkpoint, mode, output):
+    """Only the stated decision constraint changes, with fixed measured references."""
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if (
+        saved["stage"] != "initial"
+        or saved["config"]["mode"] != "spatial_static"
+        or output.exists()
+    ):
+        raise ValueError("Expected a new diagnostic of an intact initial model")
+    saved["config"]["mode"] = mode
+    model = restore(saved, "cpu")
+    save(output, model, "initial", steps=0, external=saved["external"])
+
+
+def train(args, host):
+    dest = args.destination
+    saved = torch.load(
+        dest / "last.pt" if args.resume else args.checkpoint,
+        map_location="cpu",
+        weights_only=True,
+    )
+    if (
+        saved["stage"] != ("joint" if args.resume else "initial")
+        or saved["config"]["mode"] != "spatial_static"
+    ):
+        raise ValueError("Training requires a complete normal-variation model")
+    model = restore(saved, "cuda").train()
+    external = saved["external"]
+    fit = [(206, i, r) for i, r in p.normal_populations()[0]] + [
+        (s, i, None) for s, i in external
+    ]
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0)
+    steps = epoch = index = 0
+    history = []
+    start = time.perf_counter()
+    totals = np.zeros(4)
+    elapsed = 0.0
+    if args.resume:
+        if saved["finished"] or (args.seed, args.lr, args.epochs) != (
+            saved["seed"],
+            saved["lr"],
+            saved["epochs"],
+        ):
+            raise ValueError("Resume requires the original unfinished configuration")
+        opt.load_state_dict(saved["optimizer"])
+        epoch, index, steps = saved["epoch"], saved["index"], saved["steps"]
+        best, history = saved["best"], saved["history"]
+        totals = np.array(saved["totals"])
+        elapsed = saved["seconds"]
+    else:
+        best = validation(model, host)
+        history.append(dict(epoch=0, probe=best))
+        save(dest / "model.pt", model, "joint", steps=0, external=external)
+
+    def persist(finished):
+        state = dict(
+            epoch=epoch,
+            index=index,
+            steps=steps,
+            external=external,
+            seed=args.seed,
+            lr=args.lr,
+            epochs=args.epochs,
+            best=best,
+            history=history,
+            totals=totals.tolist(),
+            finished=finished,
+            seconds=elapsed + time.perf_counter() - start,
+        )
+        save(dest / "last.pt", model, "joint", optimizer=opt.state_dict(), **state)
+        p.write_json(dest / "fit.json", state)
+
+    persist(False)
+    while epoch < args.epochs:
+        order = epoch_order(len(fit), args.seed, epoch)
+        model.train()
+        while index < len(order):
+            seq, idx, rec = fit[order[index]]
+            opt.zero_grad(set_to_none=True)
+            totals += objective(
+                model, labeled_sample(host, seq, idx, rec), seq, idx, True
+            )
+            nn.utils.clip_grad_norm_(model.parameters(), 1, error_if_nonfinite=True)
+            opt.step()
+            index += 1
+            steps += 1
+            if steps % 100 == 0 or index == len(order):
+                print("Joint", steps, totals[1:] / totals[0], flush=True)
+                persist(False)
+        probe = validation(model, host)
+        epoch += 1
+        index = 0
+        history.append(
+            dict(
+                epoch=epoch,
+                points=int(totals[0]),
+                loss=(totals[1:] / totals[0]).tolist(),
+                probe=probe,
+            )
+        )
+        totals.fill(0)
+        improved = (
+            probe["positive"] + probe["negative"] < best["positive"] + best["negative"]
+            and probe["spatial"] <= best["spatial"]
+            and probe["groups"]["mapped_error"]["tail"]
+            <= best["groups"]["mapped_error"]["tail"]
+        )
+        if improved:
+            best = probe
+            save(dest / "model.pt", model, "joint", steps=steps, external=external)
+        persist(not improved or epoch == args.epochs)
+        if not improved:
+            return
+
+
+@torch.no_grad()
+def beam_probe(model, host):
+    """Paper-style resolution diagnostic, restricted to the first normal probe.
+
+    Independently re-encode four interleaved views and scatter using the
+    original slots. This holds identity fixed, not field of view matching.
+    """
+    frame, record = p.normal_populations()[1][0]
+    raw = p.read_normal_record(record)
+    if raw["slot_count"] != 128 * 1024:
+        raise ValueError("Unrecognized STU probe layout")
+    slots = raw["slots"]
+    scores = np.full(raw["slot_count"], np.nan)
+
+    accounting = {}
+
+    def score(ids, native=False):
+        obs = p.adapted_observations(host, raw["xyzi"][ids], slots[ids])
+        evidence = {} if native else None
+        out = model.predict(obs, evidence=evidence)
+        if native:
+            difference = evidence["components"].sum(1) - out["score"]
+            torch.testing.assert_close(
+                evidence["components"].sum(1), out["score"], rtol=1e-6, atol=1e-5
+            )
+            accounting["max_abs_error"] = difference.abs().max().item()
+        if not np.array_equal(out["slots"], slots[ids]) or not torch.equal(
+            obs.logits, out["logits"]
+        ):
+            raise ValueError("Native identity changed under beam thinning")
+        return out["score"].cpu().numpy()
+
+    native = score(np.arange(len(slots)), native=True)
+    for phase in range(4):
+        ids = np.flatnonzero((slots // 1024) % 4 == phase)
+        if not np.isnan(scores[slots[ids]]).all():
+            raise ValueError("Duplicate probe observation")
+        scores[slots[ids]] = score(ids)
+    thin = scores[slots]
+    if not np.isfinite(native).all() or not np.isfinite(thin).all():
+        raise ValueError("Missing or nonfinite paired score")
+    normal = raw["normal"]
+    delta = thin[normal] - native[normal]
+    return dict(
+        frame=frame,
+        accounting=accounting,
+        observed=len(slots),
+        eligible=int(normal.sum()),
+        mean_native=float(native[normal].mean()),
+        mean_thin=float(thin[normal].mean()),
+        median_absolute_shift=float(np.median(np.abs(delta))),
+        score_correlation=float(np.corrcoef(native[normal], thin[normal])[0, 1]),
+    )
+
+
+@torch.inference_mode()
+def predict_scan(model, scan, output, native_output):
+    p.check_inference_path(scan)
+    points = np.frombuffer(scan.read_bytes(), dtype="<f4").reshape(-1, 4)
+    if not len(points) or not np.isfinite(points).all():
+        raise ValueError("Expected finite, nonempty XYZI data")
+    ids = np.flatnonzero(np.any(points[:, :3] != 0, axis=1))
+    scores = np.zeros(len(points), "<f4")
+    if not len(ids):
+        raise ValueError("Scan contains no observed returns")
+    if native_output and (
+        native_output.exists() or native_output.resolve() == output.resolve()
+    ):
+        raise FileExistsError(native_output)
+    obs = p.adapted_observations(p.FrozenHost(), points[ids], ids)
+    evidence = {}
+    result = model.predict(obs, evidence=evidence if native_output else None)
+    scores[ids] = result["score"].cpu().numpy()
+    if not np.isfinite(scores).all():
+        raise ValueError("Nonfinite prediction")
+    with output.open("xb") as stream:
+        scores.tofile(stream)
+    if native_output:
+        with native_output.open("xb") as stream:
+            np.savez(
+                stream,
+                slots=ids,
+                slot_count=len(points),
+                logits=result["logits"].cpu().numpy(),
+                semantic=result["semantic"].cpu().numpy(),
+                score=scores[ids],
+                **{k: v.cpu().numpy() for k, v in evidence.items()},
+            )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    evidence = commands.add_parser("study")
-    evidence.add_argument("destination", type=Path)
+    for name in ("check", "train"):
+        cmd = commands.add_parser(name)
+        cmd.add_argument("destination", type=Path)
+        cmd.add_argument("--seed", type=int, default=207)
+        if name == "check":
+            cmd.add_argument("--study", type=Path, required=True)
+            cmd.add_argument("--cudal", type=Path)
+            cmd.add_argument("--templates", type=int, default=512)
+            cmd.add_argument("--check", type=int, default=8, metavar="SCANS")
+        else:
+            source = cmd.add_mutually_exclusive_group(required=True)
+            source.add_argument("--checkpoint", type=Path)
+            source.add_argument("--resume", action="store_true")
+            cmd.add_argument("--lr", type=float, default=1e-4)
+            cmd.add_argument("--epochs", type=int, default=1)
+    predict = commands.add_parser("predict")
+    predict.add_argument("scan", type=Path)
+    predict.add_argument("output", type=Path)
+    predict.add_argument("--native-output", type=Path)
+    predict.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
+    for name in ("study", "audit"):
+        cmd = commands.add_parser(name)
+        cmd.add_argument("destination", type=Path)
+    cmd = commands.add_parser("control")
+    cmd.add_argument("checkpoint", type=Path)
+    cmd.add_argument("mode", choices=MODES[1:])
+    cmd.add_argument("output", type=Path)
+    cmd = commands.add_parser("compare")
+    cmd.add_argument("destination", type=Path)
+    cmd.add_argument("checkpoint", type=Path)
+    cmd.add_argument("--with-control", type=Path, nargs=2, action="append", default=[])
+    cmd = commands.add_parser("cohorts")
+    cmd.add_argument("output", type=Path)
+    cmd.add_argument("directories", type=Path, nargs="+")
     args = parser.parse_args()
     p.configure_runtime()
-    p.disk_check(500_000_000, args.destination)
-    args.destination.mkdir(parents=True, exist_ok=False)
-    study(p.FrozenHost(), args.destination)
+    if args.command == "predict":
+        predict_scan(
+            load_model(args.checkpoint), args.scan, args.output, args.native_output
+        )
+    elif args.command == "control":
+        control(args.checkpoint, args.mode, args.output)
+    elif args.command in ("cohorts", "compare"):
+        import comparisons
+
+        if args.command == "cohorts":
+            if args.output.exists():
+                raise FileExistsError(args.output)
+            p.write_json(
+                args.output,
+                comparisons.cohorts(
+                    p.FrozenHost(), [*comparisons.CONTROLS, *args.directories]
+                ),
+            )
+        else:
+            controls = {**comparisons.CONTROLS, **dict(args.with_control)}
+            p.write_json(
+                args.destination / "comparisons.json",
+                comparisons.compare(args.destination, args.checkpoint, controls),
+            )
+    else:
+        if args.command == "check" and not 1 <= args.check <= 315:
+            parser.error("Select between 1 and 315 backward checks")
+        if args.command == "train" and (
+            args.epochs < 1 or not math.isfinite(args.lr) or args.lr <= 0
+        ):
+            parser.error("Expected positive epochs and learning rate")
+        p.disk_check(500_000_000, args.destination)
+        if not getattr(args, "resume", False):
+            args.destination.mkdir(parents=True, exist_ok=False)
+        if args.command == "audit":
+            import cudal
+
+            p.write_json(args.destination / "result.json", cudal.audit())
+        else:
+            host = p.FrozenHost()
+            if args.command == "study":
+                study(host, args.destination)
+            else:
+                (check if args.command == "check" else train)(args, host)
