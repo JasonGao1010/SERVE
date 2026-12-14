@@ -75,3 +75,218 @@ pairs. Use the same mixed-model scale and zero-update precision, excluding
 the same frame block and same labeled instance throughout. This checks
 coverage loss on selected normal points only. It cannot estimate how adding
 more templates affects anomalies or the full ranking.
+
+## What was fitted
+
+The primary mixed model and STU-only control have 12,015 trainable
+parameters each. Every one of the six parameter tensors had a finite,
+nonzero gradient in the score and was reached by the loss across three
+real backward checks (frames 96, 297 and 286). All parameters stayed
+unchanged. Reconstructing the mixed score from its winning A, G and
+context costs on probe frame 9 gave a maximum error of 1.46e-13.
+Re-encoding four interleaved beam subsets on this frame changed the
+median absolute score by 0.329 and correlation with the full scan was
+0.622. This checks sensitivity to thinning on one scan only.
+
+The normal study took 262.7 s and peaked at 1.76 GB of CUDA tensors.
+It retained 110,027 STU candidate pairs including 37,673 registered
+triples. Training triples used consecutive scans. The probes are ten
+frames apart. Probe matches were dominated by building (34,458) and
+vegetation (13,780), with just 328 poles and 18 people. World-space
+reciprocal three-way nearest matches used a 0.15 m radius and a 0.8
+nearest-to-runner-up ratio. A repeated return need not be the same
+material point. Replacing the last scan with another patch of the same
+raw label and meter range bin preserves that endpoint multiset. Errors
+below are mean squared residuals per standardized coordinate, pooled
+over the 64,988 exchangeable rows. Self-projection and donor projection
+choose a position using the target itself. True projection had lower
+residuals than donor projection in both blocks on all 11 triples.
+
+| Target | First | Last | Midpoint | Position from other block | Reversed | Self-projection | Donor projection |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G | 0.496918 | 0.479509 | 0.305671 | 0.348858 | 0.366405 | 0.256595 | 0.365581 |
+| A | 0.194897 | 0.201398 | 0.135598 | 0.150184 | 0.155680 | 0.116973 | 0.146669 |
+
+### Panoptic-CUDAL
+
+Use the [released training split](https://omnomnom.vision.rwth-aachen.de/data/panoptic-cudal/CUDAL_README.md)
+with sequences 30, 31, 32, 36, 40 and 41. This includes sequence 32.
+The [paper](https://arxiv.org/html/2503.16378v2#S3) describes fewer
+training sequences. Validation sequence 34 was excluded. Follow the
+[SemanticKITTI mapping](https://github.com/PRBonn/semantic-kitti-api/blob/master/config/semantic-kitti.yaml)
+for outliers. In particular CUDAL code 1 is ignored while STU code 1
+is a binary inlier. Only mapped fine labels between 2.5 and 50 m are
+eligible externally. This is a taxonomy-based filter. It cannot certify
+the correctness of every annotation.
+
+The audit read all 14,688 training frames and counted 1,230,694,762
+eligible returns. Sequence 30 had 26 double exports. The second half
+was retained after matching XYZ, packed labels and integer intensity
+readings under the two source scales. No exact normalized scan matched
+the allowed STU manifests. That test cannot exclude shared locations.
+Of 143 sequence-local instance numbers, 42 appeared with multiple mapped
+classes. External IDs support within-frame edges only. A shared ID
+across frames is insufficient to establish correspondence.
+
+Select the highest-count frame per available class in each sequence,
+then deduplicate the list. These 88 frames change the moments, spatial
+fit and template allocation together. Their effect cannot be attributed
+only to adding two missing categories. Neither motorcycle nor motorcyclist
+was present in eligible external points. There were just 72 bicycles.
+
+| Selected references | STU only | With CUDAL |
+| --- | ---: | ---: |
+| Typed classes represented | 17 | 19 |
+| Untyped templates | 66 | 74 |
+| Paired states | 119 | 107 |
+| Unique endpoint returns | 629 | 619 |
+| External templates | 0 | 67 |
+| Person | 52 | 26 |
+| Pole | 21 | 17 |
+| Bicycle | 49 | 42 |
+| Bicyclist | 0 | 14 |
+| Parking | 0 | 1 |
+
+All 2,048 serialized endpoint entries were checked against measured
+source slots, labels and instances. The 42 mixed bicycle templates still
+represent a single STU instance. For 81 of the 438 typed mixed templates,
+the first endpoint's host winner differed from the true class.
+
+## Complete Dev-192 results
+
+All 18,904,679 eligible points, including 8,450 positives, have identical
+slot and native-output signatures across the two formal initializations
+and three controls. AP, AUROC and FPR95 are percentages. Budget columns
+give detected points / scan-instances at inlier FPR ceilings. A hit can
+be a single return. Historical training and exposure differ across models.
+
+| Model | AP | AUROC | FPR95 | 0.01% | 0.1% | 1% |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mixed, observed states | 1.8559 | 90.989 | 33.570 | 199 / 11 | 1099 / 53 | 2520 / 151 |
+| STU only | 1.8678 | 91.859 | 32.274 | 207 / 9 | 887 / 43 | 2918 / 162 |
+| Reliability 207 | 52.0761 | 98.636 | 7.132 | 3990 / 131 | 5660 / 169 | 7072 / 225 |
+| Direct Field | 48.3105 | 98.787 | 5.840 | 3771 / 134 | 5316 / 160 | 7260 / 219 |
+| Predictive Evidence | 7.2322 | 97.413 | 14.077 | 441 / 32 | 2443 / 119 | 5515 / 206 |
+
+The point and instance columns below give retained / gained / lost at
+the strict cutoff. Deltas are mixed minus comparison in percentage
+points, with 95% paired percentile intervals from 1,000 draws over
+14 sequences (seed 206). Adaptive development use, sequence overlap
+and historical full-validation exposure limit generalization claims.
+
+| Comparison | AP delta | Strict recall delta | Points | Scan-instances |
+| --- | ---: | ---: | ---: | ---: |
+| Reliability 207 | -50.220 [-59.259, -34.701] | -44.864 [-61.021, -35.382] | 153 / 46 / 3837 | 11 / 0 / 120 |
+| Direct Field | -46.455 [-55.148, -31.596] | -42.272 [-57.722, -33.227] | 159 / 40 / 3612 | 11 / 0 / 123 |
+| Predictive Evidence | -5.376 [-11.054, -2.035] | -2.864 [-9.639, +1.558] | 1 / 198 / 440 | 2 / 9 / 30 |
+| STU only | -0.012 [-0.233, +0.358] | -0.095 [-0.410, +0.462] | 161 / 38 / 46 | 7 / 4 / 2 |
+
+Both new models used 1,889, 18,896 and 188,962 false alarms, with
+strict exceedance and one normal tie per cutoff. The mixed model
+recovered none of the five original Direct Field scan-instances that
+Reliability 207 missed. Local `variation-dev/comparisons.json` lists
+the identities at all budgets, with IDs encoded as
+`(scan_index + 1) * 65536 + instance`. Retaining just one strict
+point in common with Predictive Evidence shows very different
+rankings, despite poor absolute performance in both.
+
+The sampled 201 calibration pool has 2,304,711 points. The higher
+99th percentile rule transferred as follows. This is a separate
+diagnostic from the empirical Dev-192 FPR ceilings.
+
+| Fit | Threshold | Opposite-half FPR (%) | Dev false alarms / hits | Check (s) | Calibration (s) | Dev prediction (s) | Evaluation total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mixed, observed states | 6.34397 | 1.062 / 0.925 | 8760 / 755 | 95.3 | 34.4 | 127.1 | 172.4 |
+| STU only | 6.95004 | 0.965 / 1.035 | 19862 / 913 | 42.0 | 34.1 | 129.4 | 174.5 |
+
+Checks include analytic initialization (55.7 s mixed, 2.4 s STU only)
+after the shared STU study. Both evaluations peaked at 1.11 GB of
+CUDA tensors on the RTX 5080 Laptop GPU. Peak RSS was about 4.09 GB.
+Dev prediction includes the frozen host and averages 0.662 s per
+mixed-model scan.
+
+### Fixed-weight diagnostics
+
+All 192 primary score vectors agreed bitwise before conversion to
+float32, masking or thresholding. The extra replay took 228.2 s,
+311.6 s including metrics, with 1.15 GB peak CUDA allocation. Each
+row uses the same 512 templates and fitted coefficients. The single
+modality controls use continuous segments. The independent control
+allows both reference and position to differ. Separate positions
+share the reference. Only the spatial rows include context.
+
+| Decision | AP | AUROC | FPR95 | 0.01% | 0.1% | 1% |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `appearance` | 0.0379 | 46.747 | 89.751 | 0 / 0 | 0 / 0 | 0 / 0 |
+| `geometry` | 0.1307 | 78.321 | 56.497 | 5 / 5 | 63 / 18 | 435 / 71 |
+| `independent` | 0.1003 | 75.042 | 65.551 | 0 / 0 | 15 / 9 | 277 / 45 |
+| `separate_position` | 0.1125 | 79.429 | 49.910 | 0 / 0 | 0 / 0 | 139 / 34 |
+| `static` | 0.1114 | 79.279 | 50.510 | 0 / 0 | 0 / 0 | 140 / 34 |
+| `shared` | 0.1119 | 79.306 | 50.844 | 0 / 0 | 0 / 0 | 140 / 34 |
+| `reversed` | 0.1087 | 78.899 | 50.732 | 0 / 0 | 0 / 0 | 136 / 34 |
+| `full` | 1.8094 | 90.921 | 33.655 | 200 / 10 | 1058 / 54 | 2500 / 149 |
+| `spatial_reversed` | 1.7894 | 90.684 | 33.903 | 200 / 10 | 1051 / 54 | 2470 / 148 |
+| `static_reversed` | 1.8263 | 90.759 | 33.942 | 201 / 11 | 1091 / 53 | 2488 / 149 |
+| `static_constant` | 1.6511 | 91.129 | 33.163 | 193 / 12 | 998 / 51 | 2451 / 151 |
+| `spatial_static` (primary) | 1.8559 | 90.989 | 33.570 | 199 / 11 | 1099 / 53 | 2520 / 151 |
+
+* Adding context to measured endpoints yields +1.744 AP points
+  [0.189, 4.415]. Both decisions remain far below Predictive Evidence.
+* Real pairing against reversing G at the primary endpoints yields
+  +0.030 AP points [0.005, 0.071], with two fewer strict hits.
+  Position sharing against separate positions on the same A/G pair
+  yields -0.00062 [-0.00133, 0.00006]. Using continuous positions
+  with context changes AP by -0.046 [-0.143, 0.030] versus primary.
+* Conditioning on measurement quality yields +0.205 AP points
+  [0.014, 0.464] versus unit precision, with one fewer strict instance.
+
+These intervals describe multiple correlated comparisons on one
+development population. They offer no basis for promoting any control.
+
+### Error localization
+
+| Subset | OOD points | Mixed hits / FP | STU-only hits / FP | Reliability 207 hits / FP |
+| --- | ---: | ---: | ---: | ---: |
+| confident | 1911 | 1 / 104 | 2 / 224 | 185 / 194 |
+| boundary | 4336 | 174 / 716 | 188 / 863 | 2622 / 1285 |
+| sparse | 556 | 31 / 213 | 34 / 312 | 170 / 254 |
+| nearer_ray | 178 | 0 / 292 | 0 / 424 | 78 / 421 |
+| range_m_2.5-10 | 6595 | 80 / 1268 | 65 / 1121 | 3333 / 1566 |
+| range_m_10-20 | 1540 | 119 / 456 | 141 / 503 | 642 / 189 |
+| range_m_20-35 | 305 | 0 / 137 | 1 / 221 | 15 / 83 |
+| range_m_35-50 | 10 | 0 / 28 | 0 / 44 | 0 / 51 |
+
+Subsets overlap. Confidence is maximum host probability at least 0.9.
+Boundary indicates another predicted class among eight nearest other
+returns within one meter. Sparse means at most two measured returns in
+a 0.35 m cell. The nearer-ray proxy requires a return over one meter
+closer among the nine closest unit directions within half a degree.
+No true occlusion labels or normal fine labels are inferred on Dev-192.
+
+At the global strict budget 1,330 of 1,889 false alarms have native
+prediction person. Forcing equal FP counts within the predicted pole
+class (27 alarms) still yields only 4 of 3,974 OOD points versus 444
+for Reliability 207. In predicted person the counts at four alarms
+are 0 and 111 of 1,016. A monotone within-class score recalibration
+cannot resolve this ranking gap.
+
+Across strict hits, context accounts for 79.6% of summed score.
+It also accounts for 76.0% among false alarms, versus 6.5% on the
+other normal points. Of the 8,251 missed OOD points, 3,454 select an
+untyped reference. These are descriptive attributions. Removing
+untyped references would deny legitimate inliers support. It would
+also change the scoring hypothesis. No such intervention was used.
+
+### Grouped fit check
+
+After observing weak initialization, measure potential optimism in
+normal-support diagnostics. Refit selection, channel scales, edge
+coefficients, reliability and loss boundary without each held group.
+Use five contiguous blocks of 70 STU frame indices. Also withhold the
+adjacent ten-index blocks on each side of a test group. Compare STU-only
+and mixed fitting on exactly the same held STU singleton candidates.
+Hold out each of the six entire CUDAL source sequences in the mixed
+case. Exclude any same-class source instance from support. Report
+coverage and loss-boundary support for correct and misclassified
+mappings separately. This is an internal fit check, with no change to
+either final checkpoint or the official evaluation.

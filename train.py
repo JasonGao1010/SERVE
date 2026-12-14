@@ -952,16 +952,122 @@ def score_gradients(model, x):
     return dict(tensors=len(values), input_norms=channels)
 
 
-def combine(stat, extra):
-    for key in ("features", "classes", "host"):
-        if stat[key] != extra[key]:
+def combine(*groups):
+    result = {}
+    for name in ("features", "classes", "host"):
+        if len({g[name] for g in groups}) != 1:
             raise ValueError("Incompatible semantic providers")
-    result = dict(stat)
+        result[name] = groups[0][name]
     for name in ("gram", "edges", "counts"):
-        result[name] = stat[name] + extra[name]
-    for name in ("bank", "sources", "labels"):
-        result[name] = torch.cat((stat[name], extra[name]))
+        result[name] = sum(g[name] for g in groups)
+    for name in ("bank", "sources", "labels", "repeats"):
+        rows = [g[name] for g in groups if g[name] is not None]
+        result[name] = torch.cat(rows) if len(rows) > 1 else rows[0] if rows else None
     return result
+
+
+@torch.no_grad()
+def cross_fit(host, args):
+    """Refit scales and references excluding whole time blocks or external drives.
+
+    Fit summaries stored for deployment have only pooled moments. Accumulate
+    them by group here, checking all STU candidates against the original study.
+    The test units are stratified singleton candidates, never dev observations.
+    """
+    start = time.perf_counter()
+    fit = p.normal_populations()[0]
+    audit = json.loads(args.cudal.read_text())
+    if audit["duplicate_frames"] or audit["frames"] != 14688:
+        raise ValueError("Unresolved external manifest")
+    blocks = []
+    for i in range(0, 350, 10):
+        blocks.append(collect(host, [(j, r) for j, r in fit if i <= j < i + 10]))
+        if len(blocks) % 7 == 0:
+            print("Collected STU blocks", len(blocks), flush=True)
+    pooled = combine(*blocks)
+    original = torch.load(
+        args.study / "normal.pt", map_location="cpu", weights_only=True
+    )
+    for name in ("counts", "sources", "bank", "labels", "repeats"):
+        torch.testing.assert_close(pooled[name], original[name], atol=0, rtol=0)
+    for name in ("gram", "edges"):
+        torch.testing.assert_close(pooled[name], original[name], atol=1e-5, rtol=1e-11)
+    del pooled, original
+    import cudal
+
+    drives = {
+        n: collect(
+            host, [(s, j) for s, j in audit["representatives"] if s == n], external=True
+        )
+        for n in cudal.TRAIN
+    }
+
+    def measure(train_groups, held):
+        model = initialize(combine(*train_groups), 512, "cuda")
+        test = combine(*held)
+        src = test["sources"]
+        single = src[:, 0, 1] == src[:, 1, 1]
+        x = test["bank"][single, 0].cuda()
+        y = test["labels"][single].cuda()
+        s = src[single, 0].cuda()
+        native = x[:, model.features : model.features + model.classes].argmax(1)
+        results = []
+        for z, t, r in zip(x.split(BLOCK), y.split(BLOCK), s.split(BLOCK)):
+            close = (model.sources[:, :, 0] == r[:, 0, None, None]) & (
+                (model.sources[:, :, 1] - r[:, 1, None, None]).abs() <= 10
+            )
+            if close.any():
+                raise ValueError("Related scan reached a held reference")
+            costs = model.distances(z)[0].masked_fill(
+                same_instance(model.sources, model.labels, r[:, :1], t, r[:, 3]),
+                torch.inf,
+            )
+            own = costs.masked_fill(model.labels != t[:, None], torch.inf).min(1).values
+            other = (
+                costs.masked_fill(
+                    (model.labels < 0) | (model.labels == t[:, None]), torch.inf
+                )
+                .min(1)
+                .values
+            )
+            results.append(torch.stack((own, other), 1))
+        own, other = torch.cat(results).T
+        report = dict(
+            boundary=float(model.boundary),
+            candidates=len(y),
+            untyped=int((y < 0).sum()),
+        )
+        for name, mask in dict(
+            correct=y == native, mapped_error=(y >= 0) & (y != native)
+        ).items():
+            eligible = mask & own.isfinite()
+            report[name] = dict(
+                count=int(mask.sum()),
+                eligible=int(eligible.sum()),
+                own_supported=int((eligible & (own <= model.boundary)).sum()),
+                other_supported=int((eligible & (other <= model.boundary)).sum()),
+                own_wins=int((eligible & (own < other)).sum()),
+            )
+        return report
+
+    rows = dict(stu_only=[], mixed=[], external={})
+    for start_block in range(0, 35, 7):
+        included = blocks[: max(0, start_block - 1)] + blocks[start_block + 8 :]
+        held = blocks[start_block : start_block + 7]
+        rows["stu_only"].append(measure(included, held))
+        rows["mixed"].append(measure([*included, *drives.values()], held))
+        print(
+            "Checked STU indices", 10 * start_block, 10 * start_block + 69, flush=True
+        )
+    for key, held in drives.items():
+        rows["external"][key] = measure(
+            [*blocks, *(d for k, d in drives.items() if k != key)], [held]
+        )
+    rows.update(
+        seconds=time.perf_counter() - start,
+        peak_cuda_bytes=torch.cuda.max_memory_allocated(),
+    )
+    return rows
 
 
 def check(args, host):
@@ -1277,6 +1383,10 @@ if __name__ == "__main__":
     cmd.add_argument("destination", type=Path)
     cmd.add_argument("checkpoint", type=Path)
     cmd.add_argument("--with-control", type=Path, nargs=2, action="append", default=[])
+    cmd = commands.add_parser("cross-fit")
+    cmd.add_argument("output", type=Path)
+    cmd.add_argument("--cudal", type=Path, required=True)
+    cmd.add_argument("--study", type=Path, required=True)
     cmd = commands.add_parser("probe")
     cmd.add_argument("output", type=Path)
     cmd.add_argument("--checkpoint", type=Path, required=True)
@@ -1291,6 +1401,10 @@ if __name__ == "__main__":
         predict_scan(
             load_model(args.checkpoint), args.scan, args.output, args.native_output
         )
+    elif args.command == "cross-fit":
+        if args.output.exists():
+            raise FileExistsError(args.output)
+        p.write_json(args.output, cross_fit(p.FrozenHost(), args))
     elif args.command == "probe":
         if args.output.exists():
             raise FileExistsError(args.output)
