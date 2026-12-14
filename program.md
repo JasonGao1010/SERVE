@@ -1,33 +1,28 @@
-# Researching ATG-Transformer
+# ATGFormer research
 
-The scientific goal is to recognize unknown objects while preserving normal returns, including misclassified known objects. Read [idea.md](idea.md) for the mathematical specification. Follow the [autoresearch](https://github.com/karpathy/autoresearch) pattern of one editable program and a fixed evaluation environment.
+Start from the complete conditional-reference SERVE detector. The goal is to improve semantic unknown detection without sacrificing difficult known returns. A confident prediction does not make an unknown an inlier. A wrong prediction between known categories remains an inlier. Neither contextual surprise nor class disagreement defines the target.
 
-## Starting point
+## Reference and first questions
 
-Work within the phase the user has authorized. The [zero-update pilot](idea.md#design-review-after-the-first-zero-update-pilot) is complete and work is paused at design review. Use `python train.py --pilot --checkpoint assets/runs/pilot/initial.pt` to replay the 19 files with the local checkpoint. The pilot cannot qualify a model for training. The full zero-update STU ranking must reach 20% AP before training can be considered.
+Use the [revised manuscript](https://github.com/JasonGao1010/Anomaly/blob/c9efd0b/paper/serve.tex), detector `3af591b` and [portable implementation](https://github.com/JasonGao1010/SERVE/tree/6469daaf). The earlier manuscript with the same title and the public same-class range example describe another detector. The reference is the deployed joint readout. The complete validation archive reports 50.512385% AP, 99.094017% AUROC and 3.548395% FPR95. The hidden test result of 23.77% AP applies only to that submission.
 
-Use the environment in [README.md](README.md). Inspect the branch, working tree, available memory, active processes, GPU and output volume. Keep the reference code and its matching checkpoint available. Work on an isolated research branch when starting a campaign.
+1. Restore the two-view host, learned geometry, three memories, multi-scale and contextual predictors, local shape model, calibration and spatial processing. Check the archived frame, training identities and reference ordering. Distinguish numerical recovery from recovery of original checkpoint bytes.
+2. Measure independent discovery, losses, redundancy, false alarms and spatial effects on the existing Dev-192 population. Hold the input scans, slots, features, scores in unchanged branches, and operating budgets fixed. Separate single-branch performance, removal effects in the deployed system and evidence before versus after aggregation. Inspect real failures. Treat this population as exposed.
+3. Use the results and primary literature to specify a testable mechanism. Contrast real reference identities with matched alternatives at fixed context and capacity. Contrast context at fixed references. Preserve independent absolute support and missing-observation semantics.
+4. Verify the complete candidate through its own inference path before improvement training. Compare all observed slots, ordered four-reference sets, per-branch evidence, exported float32 scores and alarm identities including ties with the recovered reference. Attribute any difference before optimization. The old 20% pilot floor alone cannot establish inheritance.
+5. Train learned replacements using real normal observations. Record what each gradient predicts, which inputs can reveal it and how it changes deployed evidence. Keep a comparable control and measure full model costs. Separate architectural gains from calibration and spatial changes.
 
-## Fixed environment
+## Data and decisions
 
-- Treat `prepare.py`, the host, original file identities, vendor code, evaluation and data roles as fixed. Modify `train.py` for an experiment. Keep model logic out of the benchmark.
-- Run `python prepare.py` once for the measurement environment. Enroll measured normal pairs from STU 206 and the six released CUDAL training sequences. Use opposite folds for scalar and gradient queries. Retain the full sensor input before choosing supervised centers.
-- Never use an anomaly teacher, pseudo-unknown targets, validation labels, test-score distributions, a predicted winning class or scan identity to fit the law. Never tune a candidate on STU anomaly AP.
-- STU 201 supplies normal checkpoint selection. CUDAL 34 supplies a transfer report. STU anomaly validation supplies the separate, pooled point ranking. Keep float32 export, equal-score groups, the distance mask and the five-positive scan rule fixed.
+- Keep `prepare.py`, the host, point identities, vendor code, label mapping and official evaluator fixed. Use `train.py` for the model and training. Local artifacts belong under `assets/runs/`. Archive the failed discrete pilot at revision `7f91f5b`.
+- Reproduce the historical normal fitting subsets exactly. For new fits use normal STU 206 with disjoint enrollment and prediction identities where retrieval is being tested. Use normal 201 for selection and calibration, reporting prior decoder selection and calibration exposure. Keep any CUDAL training and transfer observations separate. Measure transfer before making generalization claims.
+- No anomaly teachers, generated unknowns, hidden test fitting, predicted winning class as ground truth, or validation anomaly labels for training, hyperparameter selection, threshold fitting or checkpoint selection. Historical model development already exposed STU validation. Report historical and current exposure explicitly.
+- Before a candidate measurement commit its mechanism, control, fixed sample and update schedule, normal-only selection rule, planned comparison and failure criterion. Distinguish normal predictive utility from OOD ranking. Report every prespecified comparison, including losses. Do not pick weights or variants by anomaly AP. Keep independent normal evidence for subsequent decisions.
+- Use exact STU pooled scoring. Preserve original float32 ties, the inclusive 2.5–50 m range, nonzero labels and the five-positive scan rule. Full validation must recover 1,960 scans, 193,792,470 negatives and 87,499 positives. Compare like populations only. At descriptive inlier FPR ceilings of 0.01%, 0.1% and 1%, use strict exceedance with no tie splitting. Report point and scan-instance exchanges. Estimate uncertainty with paired whole-drive resampling. Do not interpret one high AP or a conditional normal loss gain as proof of independent improvement.
+- Keep code, weights and results together by revision and record KEEP, DISCARD or FAIL with reasons. Recheck resources before formal execution and before large writes. Continue to the next scientifically justified question after negative results.
 
-## Experiment loop for an authorized campaign
+## Fixed-weight experiment
 
-1. State a single testable mechanism, the control and the observation that would refute it. Compare with the accepted candidate under identical normal exposure. Preserve all supported known classes and both streams until their joint explanation is evaluated.
-2. Change `train.py`. Check slot order, valid alphabets, normalized predictions, causal masks, and agreement of the two training orders with the joint law. Verify the deployment path on real normal scans. Commit the candidate before measuring it.
-3. Keep each candidate's local outputs separate. Reuse a prepared sample only under identical measurements and sampling. Rebuild the initialization when its inputs or probability law change. Preserve the accepted code and weights together.
-4. For an authorized training run use `python train.py train`. Use 512 draws per domain and the update schedule fixed in `prepare.py`. Run `python train.py select` for the comparison on STU 201. Inspect the weighted proper loss, per-group results and the tail comparison. Prefer the earlier checkpoint on exact ties. Use `python train.py transfer --checkpoint PATH` for the selected model only.
-5. Record each measured attempt locally in `results.tsv`. Keep a compatible improvement only when the normal selection criteria pass. A crash, nonfinite probability or broken input identity is a failed experiment. Restore the accepted code and matching checkpoint on rejection without rewriting shared history.
-6. Continue until the authorized budget or stopping condition. Reserve anomaly AP for the declared comparison after selection. Report the full exposure, normal evidence, uncertainty and costs. A normal-loss gain alone cannot establish an AP gain.
+The recovered detector is the only anchor for this stage. Run all 32 [readouts](study.py) on all 192 previously defined scans. Recompute A and G, each excess and the spatial median before examining any removal. Require exact native trace agreement. Intervene on one score contribution at a time, retaining all other calculations including the use of the same feature by other branches. Report single channels at their own operating points, the sequence of joint additions, and removal from the complete system. Removing an outer score does not remove its features from the network.
 
-Use tab-separated fields and a short description of the mechanism. Keep logs, results, checkpoints and predictions out of Git.
-
-```text
-commit	phase	val_loss	AP	peak_vram_mb	status	description
-```
-
-Use `keep`, `discard` or `fail`. Leave unmeasured numeric fields empty. A discarded zero-update candidate remains valid negative evidence.
+Use 1,000 paired whole-drive bootstrap resamples with seed 206 for differences in pooled AP and strict recall. Recompute the strict cutoff in every resample, keeping score ties intact. Report strict detection per nonzero (file, instance) pair as at least one alarm on that object's eligible unknown points. This counts repeated observations across frames separately. Inspect object sizes, predicted labels, confidence, competing branch recoveries and false positives. No inference about fine semantic errors from a collapsed validation inlier label. These are descriptive contrasts with shared data, multiple comparisons and dependent points. No readout is eligible for selection on these labels.
