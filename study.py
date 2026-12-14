@@ -1368,6 +1368,72 @@ def associations():
     p.write_json(train.INITIAL.parent / "associations.json", result)
 
 
+@torch.inference_mode()
+def strata():
+    """Localize normal prediction failures without using any anomaly observation."""
+    import train
+
+    original, learned, permuted = (
+        train.load_model(path)[1]
+        for path in (
+            train.INITIAL,
+            train.PAIRED / "aligned.pt",
+            train.PAIRED / "permuted.pt",
+        )
+    )
+    result = {}
+    for part in ("diagnostic", "selection", "transfer"):
+        data = train.normal_data(part)
+        pairs = train.normal_data(part, relations=True)
+        if not torch.equal(pairs["frame"], data["frame"]):
+            raise ValueError("Relation and forecast frames differ")
+        correct = data["semantic"] == data["label"]
+        thing = data["label"] < 8
+        groups = dict(
+            all=data["label"] >= 0,
+            correct=correct,
+            wrong=~correct,
+            thing=thing,
+            stuff=~thing,
+            boundary=(pairs["relation"] == 0).any(1),
+            sparse=pairs["nearby"].sum(1) <= 2,
+            empty=~(data["tokens"][:, :, 19] > 0).any(1),
+            far=data["range"] >= 20,
+            confident=data["confidence"] >= 0.95,
+        )
+        base, y, z = (train.support(net, data) for net in (original, learned, permuted))
+        for key in ("a_base", "g_base", "E", "C", "L"):
+            torch.testing.assert_close(y[key], z[key], atol=0, rtol=0)
+        result[part] = {}
+        for name, use in groups.items():
+            row = dict(n=int(use.sum()))
+            result[part][name] = row
+            if not row["n"]:
+                continue
+            for label, stream in (("initial", base), ("learned", y)):
+                enabled = torch.column_stack([stream[k][use] > 0 for k in "ECLU"])
+                count = enabled[:, :3].sum(1)
+                row[label] = dict(
+                    active=enabled.sum(0).tolist(),
+                    any=int((count > 0).sum()),
+                    multiple=int((count > 1).sum()),
+                    u_alone=int((enabled[:, 3] & (count == 0)).sum()),
+                    u_combined=int((enabled[:, 3] & (count > 0)).sum()),
+                )
+            for side in "ag":
+                for k, previous in (("loss", "base"), ("event", "base_event")):
+                    key = f"{side}_{k}"
+                    for other, vector in (
+                        ("context", y[f"{side}_{previous}"]),
+                        ("permuted", z[key]),
+                    ):
+                        row[f"{key}_vs_{other}"] = float(
+                            (y[key][use].double() - vector[use].double()).mean()
+                        )
+        print(part, {k: v["n"] for k, v in result[part].items()}, flush=True)
+    p.write_json(train.PAIRED / "strata.json", result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1381,6 +1447,7 @@ def main():
             "spatial",
             "submission",
             "associations",
+            "strata",
         ],
     )
     parser.add_argument("--workers", type=int, default=3)
@@ -1390,6 +1457,8 @@ def main():
             return spatial_support()
     p.configure_runtime()
     with threadpool_limits(limits=p.THREADS):
+        if args.action == "strata":
+            return strata()
         if args.action == "associations":
             return associations()
         if args.action == "submission":

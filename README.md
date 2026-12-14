@@ -74,7 +74,9 @@ The conversion reads the reconstructed state once. Deployment requires the resul
 python train.py initialize
 python study.py verify
 python train.py collect
+python study.py associations
 python train.py fit
+python study.py strata
 python study.py spatial
 python train.py regions
 python study.py development
