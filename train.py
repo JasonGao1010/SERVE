@@ -1,10 +1,9 @@
-"""Single-scan semantic OOD segmentation by normal appearance and geometry variation."""
+"""Single-scan semantic OOD segmentation by spatially verified normal support."""
 
 import argparse
 import json
 import math
 import time
-from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -16,13 +15,13 @@ from torch.nn import functional as F
 import prepare as p
 import revisits
 
-KIND = "normal-variation"
+KIND = "spatial-ranking"
 RUNS = p.ROOT / "assets/runs"
-DEFAULT_CHECKPOINT = RUNS / "variation/initial.pt"
+DEFAULT_CHECKPOINT = RUNS / "ranking/initial.pt"
 BLOCK = 4096
 
 
-def observations(obs, raw=None):
+def observations(obs, raw=None, *, graph=False):
     """Keep native channels. Measure two rings in the scanner's radial/tangent/up axes.
 
     The first 8 other returns and the next 24 span two local sampling scales.
@@ -91,7 +90,8 @@ def observations(obs, raw=None):
         )
         if raw is not None:
             targets.append(torch.stack(edges, 1))
-    return torch.cat(descriptors), torch.cat(targets) if targets else None
+    output = (torch.cat(descriptors), torch.cat(targets) if targets else None)
+    return (*output, idx[:, :8]) if graph else output
 
 
 def parts(x, features, classes):
@@ -343,242 +343,421 @@ def study(host, destination):
     print("Study", result["seconds"], "seconds", flush=True)
 
 
-MODES = (
-    "spatial_static",
-    "full",
-    "appearance",
-    "geometry",
-    "independent",
-    "static",
-    "shared",
-    "reversed",
-    "spatial_reversed",
-    "static_constant",
-    "static_reversed",
-    "separate_position",
-)
-SPATIAL = {
-    "full",
-    "spatial_static",
-    "spatial_reversed",
-    "static_constant",
-    "static_reversed",
-}
-REVERSE_G = {"reversed", "spatial_reversed", "static_reversed"}
-DISCRETE = {"static", "spatial_static", "static_constant", "static_reversed"}
+def regions(obs):
+    """Native class components of touching 30 cm voxels, as in Direct Field.
 
-
-def active_block(j, mode):
-    if j == 2:
-        return mode in SPATIAL
-    return mode != ("geometry" if j == 0 else "appearance")
-
-
-def segment_cost(query, endpoints, weights, mode="full", *, controls=None):
-    """Profile a shared position over all active evidence, without a search grid.
-
-    For block v, ||x - a - u(b-a)||² = C - 2uB + u²A. Sum the
-    coefficients before projecting to enforce the same physical state.
-    A singleton has zero curvature. Only a paired diagnostic reuses terms
-    across several constraints, strictly within this block of one scan.
+    The padded grid keeps adjacency across opposite grid faces impossible.
+    Membership is fixed. All region score statistics below are differentiable.
     """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
 
-    @cache
-    def terms(j, reverse, constant):
-        # Expanded distances subtract norms of large rare-class vectors.
-        x = query[j].double()
-        a, b = endpoints[j].double().unbind(1)
-        if reverse:
-            a, b = b, a
-        d = b - a
-        c = x.square().sum(1, keepdim=True) + a.square().sum(1) - 2 * (x @ a.T)
-        linear = x @ d.T - (a * d).sum(1)
-        curvature = d.square().sum(1)
-        scale = (1.0 if constant else weights[j].double()) / x.shape[1]
-        return c * scale, linear * scale, curvature * scale
+    cells = np.floor(obs.xyz / 0.3).astype(np.int64)
+    cells -= cells.min(0) - 1
+    shape = tuple(cells.max(0) + 2)
+    semantic = obs.logits.argmax(1).cpu().numpy()
+    keys = semantic * int(np.prod(shape)) + np.ravel_multi_index(cells.T, shape)
+    unique, inverse = np.unique(keys, return_inverse=True)
+    sources, targets = [], []
+    for dx in range(2):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                if (dx, dy, dz) <= (0, 0, 0):
+                    continue
+                wanted = unique + (dx * shape[1] + dy) * shape[2] + dz
+                hit = np.searchsorted(unique, wanted).clip(max=len(unique) - 1)
+                valid = unique[hit] == wanted
+                sources.append(np.flatnonzero(valid))
+                targets.append(hit[valid])
+    src = np.concatenate(sources)
+    graph = coo_matrix(
+        (np.ones(len(src), dtype=bool), (src, np.concatenate(targets))),
+        shape=(len(unique), len(unique)),
+    )
+    _, group = connected_components(graph, directed=False)
+    group = group[inverse].astype(np.int64)
+    order = np.argsort(group, kind="stable")
+    return tuple(
+        torch.as_tensor(v, device=obs.logits.device)
+        for v in (group, order, np.bincount(group))
+    )
 
-    def minimize(c, h, g, discrete=False):
-        if discrete:
-            u = (2 * h > g).to(c)
-        else:
-            u = (h / g.clamp_min(torch.finfo(g.dtype).tiny)).clamp(0, 1)
-        return (c + u * (u * g - 2 * h)).clamp_min(0), u
 
-    def profile(name):
-        coefficients = [
-            terms(j, j == 1 and name in REVERSE_G, name == "static_constant")
-            for j in range(len(query))
-            if active_block(j, name)
-        ]
-        if name in ("independent", "separate_position"):
-            # Isolate sharing a template from sharing its position.
-            a, g = [minimize(*abc)[0] for abc in coefficients]
-            if name == "independent":
-                return a.min(1).values + g.min(1).values, None
-            return a + g, None
-        return minimize(*(sum(group) for group in zip(*coefficients)), name in DISCRETE)
+def scan_graph(obs, near):
+    xyz = torch.as_tensor(obs.xyz, device=near.device, dtype=torch.float64)
+    dist = (xyz[:, None] - xyz[near]).norm(dim=2)
+    prob = obs.logits.double().softmax(1)
+    agreement = (prob[:, None] * prob[near]).sum(2)
+    return near, dist, agreement, regions(obs)
 
-    if controls is not None:
-        for name in MODES:
-            if name != mode:
-                score, _ = profile(name)
-                controls[name] = score if score.ndim == 1 else score.min(1).values
-    return profile(mode)
+
+def robust(x):
+    low, center, high = torch.quantile(x, x.new_tensor([0.25, 0.5, 0.75]), dim=0)
+    width = high - low
+    return (x - center) / torch.where(width > 1.0e-10, width, 1.0)
+
+
+class Encoder(nn.Module):
+    """A shared nonlinear change of coordinates, exactly identity at enrollment."""
+
+    def __init__(self, size):
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(size, size, dtype=torch.double))
+
+    def forward(self, x):
+        return x + x.tanh() @ self.weight
 
 
 class SERVE(nn.Module):
-    """A joint normal-support metric. The host and measured endpoints stay intact."""
+    """Independent marginal support, joint witnesses and one spatial readout."""
 
-    def __init__(self, features, classes, templates, mode="spatial_static"):
+    def __init__(self, features, classes, capacity):
         super().__init__()
-        if mode not in MODES:
-            raise ValueError("Unknown comparison")
-        self.config = dict(
-            features=features, classes=classes, templates=templates, mode=mode
+        if capacity < 4:
+            raise ValueError("Fourth-neighbor support needs at least four templates")
+        self.config = dict(features=features, classes=classes, capacity=capacity)
+        self.features, self.classes = features, classes
+        width = features + 3 * classes + 28
+        self.register_buffer("bank", torch.zeros(capacity, 2, width))
+        self.register_buffer("sources", torch.zeros(capacity, 2, 4, dtype=torch.long))
+        self.register_buffer("labels", torch.full((capacity,), -1, dtype=torch.long))
+        self.register_buffer("center", torch.zeros(width, dtype=torch.double))
+        self.register_buffer("unit", torch.ones(width, dtype=torch.double))
+        self.register_buffer(
+            "quantiles",
+            torch.tensor([0.0, 0.5, 1.0, 1.5], dtype=torch.double).repeat(6, 1),
         )
-        self.features, self.classes, self.mode = features, classes, mode
-        dims = (features + classes, 20, 2 * (classes + 2))
-        width = sum(dims) + 4
-        self.register_buffer("center", torch.zeros(width))
-        self.register_buffer("unit", torch.ones(width))
-        self.register_buffer("bank", torch.zeros(templates, 2, width))
-        self.register_buffer("sources", torch.zeros(templates, 2, 4, dtype=torch.long))
-        self.register_buffer("labels", torch.full((templates,), -1, dtype=torch.long))
-        self.register_buffer("boundary", torch.ones(()))
-        # Each learned map is a contraction added to identity. It cannot
-        # erase the measured coordinates by mapping the whole input to zero.
-        self.maps = nn.ParameterList([nn.Parameter(torch.zeros(d, d)) for d in dims])
-        self.edge = nn.Parameter(torch.zeros(2, 11))
-        self.reliability = nn.Parameter(torch.zeros(3, 4))
-        self.template_precision = nn.Parameter(torch.zeros(templates, 3))
-
-    def encode(self, x):
-        a, g, c, q = parts((x - self.center) / self.unit, self.features, self.classes)
-        predicted = F.linear(edge_design(x, self.features, self.classes), self.edge)
-        c = c.unflatten(-1, (2, -1))
-        # Each ring's measured semantic context is gated by its predicted
-        # local coherence. An isolated point still has its own A and G.
-        c = (c * predicted.sigmoid().unsqueeze(-1)).flatten(-2)
-        codes = tuple(
-            t + F.linear(t, w) / (1 + w.norm()) for t, w in zip((a, g, c), self.maps)
+        self.register_buffer(
+            "range_centers", torch.tensor([6.0, 15.0, 27.0, 43.0], dtype=torch.double)
         )
-        return codes, q, predicted
+        self.register_buffer("range_scales", torch.ones(4, dtype=torch.double))
+        self.register_buffer("boundary", torch.tensor(1.0, dtype=torch.double))
 
-    def distances(self, x, controls=None):
-        z, q, edge = self.encode(x)
-        t = self.encode(self.bank)[0]
-        # Log precision is bounded in fitted normal units. No unconstrained
-        # uncertainty can make all residuals arbitrarily small.
-        log_precision = F.linear(q, self.reliability).tanh()
-        weights = [
-            a[:, None].exp() * b.tanh().exp()[None]
-            for a, b in zip(log_precision.T, self.template_precision.T)
-        ]
-        costs, position = segment_cost(z, t, weights, self.mode, controls=controls)
-        return costs, position, (z, t, weights, edge)
+        def parameter(*dims):
+            return nn.Parameter(torch.zeros(*dims, dtype=torch.double))
 
-    def forward(self, x, *, explain=False, controls=None):
-        costs, u, (z, t, weights, _) = self.distances(x, controls)
-        if explain and u is None:
-            raise ValueError("This diagnostic has no single shared witness")
-        if costs.ndim == 1:
-            return costs
-        score, ids = costs.min(1)
-        if not explain:
-            return score
-        position = u.gather(1, ids[:, None])
-        components = []
-        for j, (v, templates) in enumerate(zip(z, t)):
-            a, b = templates[ids].double().unbind(1)
-            if j == 1 and self.mode in REVERSE_G:
-                a, b = b, a
-            weight = (
-                1.0
-                if self.mode == "static_constant"
-                else weights[j].gather(1, ids[:, None])[:, 0]
-            )
-            components.append(
-                (v.double() - a.lerp(b, position)).square().mean(1) * weight
-                if active_block(j, self.mode)
-                else torch.zeros_like(score)
-            )
-        return dict(
-            score=score,
-            components=torch.stack(components, 1),
-            template=ids,
-            sources=self.sources[ids],
-            label=self.labels[ids],
-            position=position[:, 0],
+        self.appearance = Encoder(features)
+        self.semantic = Encoder(classes)
+        self.geometry = Encoder(20)
+        self.context = Encoder(2 * (classes + 2))
+        # Both observed states of a template move together in the shared metric.
+        self.templates = parameter(capacity, features + 20 + 2 * (classes + 2))
+        self.shape = parameter(10, 10)
+        self.reliability = parameter(2, 4)
+        self.edge = parameter(2, 11)
+        self.match = parameter(2)
+        self.appearance_gain = parameter(2)
+        self.range_gain = parameter(4)
+        self.order = parameter(2, 9, 9)
+        self.tail = parameter(4)
+        self.propagate = nn.Parameter(
+            torch.tensor([-1.0, 1.0, -1.0], dtype=torch.double)
         )
-
-    def predict(self, obs, *, evidence=None, controls=None):
-        x, _ = observations(obs)
-        data, diagnostics = [], []
-        for b in x.split(BLOCK):
-            block = {} if controls is not None else None
-            data.append(self(b, explain=evidence is not None, controls=block))
-            if block is not None:
-                diagnostics.append(block)
-        if controls is not None:
-            controls.update(
-                {k: torch.cat([d[k] for d in diagnostics]) for k in diagnostics[0]}
-            )
-        if evidence is None:
-            scores = torch.cat(data)
-        else:
-            merged = {k: torch.cat([d[k] for d in data]) for k in data[0]}
-            scores = merged.pop("score")
-            evidence.update(merged)
-        return dict(
-            score=scores,
-            logits=obs.logits,
-            semantic=obs.logits.argmax(1),
-            slots=obs.ids,
+        self.interaction = parameter(3, 4)
+        self.region = nn.Parameter(
+            torch.tensor([0.0, -1.0, -1.0, 1.0], dtype=torch.double)
         )
 
     def permitted(self, seq, idx):
-        # Withhold an entire neighborhood in time, including both endpoints.
         return ~(
             (self.sources[:, :, 0] == seq) & ((self.sources[:, :, 1] - idx).abs() <= 10)
         ).any(1)
 
-    def support(self, costs, truth, permitted):
-        """Reject incorrect class *hypotheses*, never their normal observations.
+    def encode(self, x, reference=False):
+        a, _, c, _ = parts(x.double(), self.features, self.classes)
+        _, g, _, q = parts(
+            (x.double() - self.center) / self.unit, self.features, self.classes
+        )
+        feature, logits = a.split((self.features, self.classes), -1)
+        feature = self.appearance(F.normalize(feature, dim=-1))
+        logits = self.semantic(logits)
+        geometry = self.geometry(g) / math.sqrt(20)
+        context = self.context(c)
+        if reference:
+            da, dg, dc = (self.templates.tanh()[:, None]).split(
+                (self.features, 20, context.shape[-1]), -1
+            )
+            feature = feature + da / math.sqrt(self.features)
+            geometry = geometry + dg / math.sqrt(20)
+            context = context + dc / math.sqrt(context.shape[-1])
+        return F.normalize(feature, dim=-1), geometry, context, logits, q
 
-        Unmapped inliers and missing class coverage have only an absolute
-        normal target. Untyped references cannot serve as wrong-class negatives.
+    @staticmethod
+    @torch.no_grad()
+    def retrieve(a, g, bank, mask, scale, labels, truth):
+        """Exact search over both observations of every admissible template.
+
+        Only the discrete indices leave this routine. Recompute selected distances
+        with gradients, always using the same endpoint across modalities for T.
         """
-        labels = self.labels
-        costs = costs.masked_fill(~permitted, torch.inf)
-        same = truth[:, None] == labels
-        own = costs.masked_fill(~same, torch.inf).min(1).values
-        best = costs.min(1).values
-        other = costs.masked_fill(same | (labels < 0), torch.inf).min(1).values
-        mapped = (truth >= 0) & own.isfinite()
-        pos = torch.where(mapped, own, best)
-        neg = torch.where(mapped, other, torch.inf)
-        return pos, neg, best
 
-    def losses(self, x, truth, edges, permitted):
-        costs, _, (_, _, _, pred) = self.distances(x)
-        pos, neg, _ = self.support(costs, truth, permitted)
-        # The positive term is absolute, not a softmax over the known classes.
-        positive = F.softplus(pos - self.boundary)
-        negative = F.softplus(self.boundary - neg)
-        correct, total = edges.to(pred).unbind(-1)
-        spatial = ((pred - correct / total.clamp_min(1)).square() * (total > 0)).mean(1)
-        return torch.stack((positive, negative, spatial), 1)
+        def distance(x, y):
+            y = y.flatten(0, 1)
+            d = x.square().sum(1, keepdim=True) + y.square().sum(1) - 2 * x @ y.T
+            return d.reshape(len(x), -1, 2)
+
+        da, dg = distance(a, bank[0]), distance(g, bank[1])
+        if mask is not None:
+            da.masked_fill_(~mask[..., None], torch.inf)
+            dg.masked_fill_(~mask[..., None], torch.inf)
+
+        def nearest(d, k):
+            best, state = d.min(2)
+            ids = best.topk(k, largest=False).indices
+            return 2 * ids + state.gather(1, ids)
+
+        ia = nearest(da, 4)[:, -1]
+        ig = nearest(dg, 1)[:, 0]
+        joint = da * scale[0] + dg * scale[1]
+        ids = nearest(joint, 4)
+        if truth is None:
+            return ia, ig, ids, None
+        cost, state = joint.min(2)
+        same = truth[:, None] == labels
+        own, i = cost.masked_fill(~same, torch.inf).min(1)
+        other, j = cost.masked_fill(same | (labels < 0), torch.inf).min(1)
+        valid = (truth >= 0) & own.isfinite() & other.isfinite()
+        pair = torch.stack((i, j), 1)
+        return ia, ig, ids, (2 * pair + state.gather(1, pair), valid)
+
+    def measure(self, x, bank, mask=None, truth=None, *, identity=None, reliable=True):
+        a, g, c, logits, q = self.encode(x)
+        ba, bg, bc, bl, _ = (b.flatten(0, 1) for b in bank)
+        scale = self.match.tanh().softmax(0)
+        ia, ig, ids, pair = self.retrieve(a, g, bank, mask, scale, self.labels, truth)
+        ambiguity = p.semantic_ambiguity(-logits)
+        radius = (a - ba[ia]).norm(dim=1)
+        distance = (g - bg[ig]).norm(dim=1)
+        # Predict the inner patch from the outer ring in the same physical basis.
+        residual = (g[:, :10] - g[:, 10:] @ self.shape).norm(dim=1)
+        precision = (
+            (q @ self.reliability.T).tanh().exp()
+            if reliable
+            else torch.ones_like(q[:, :2])
+        )
+        coherence = edge_design(x.double(), self.features, self.classes) @ self.edge.T
+        coherence = (coherence - 0.5).mul(4).sigmoid()
+
+        def joint(indices):
+            delta = torch.cat(
+                (
+                    (a[:, None] - ba[indices]) * scale[0].sqrt(),
+                    (g[:, None] - bg[indices]) * scale[1].sqrt(),
+                ),
+                2,
+            )
+            return delta.norm(dim=2)
+
+        d = joint(ids)
+        # Rerank real paired witnesses by ring context and semantic compatibility.
+        # Untyped references keep the native soft distribution. Class labels
+        # never exclude a candidate or turn a host error into an anomaly target.
+        labels = self.labels if identity is None else identity
+        types = labels[ids // 2]
+        ref = bl[ids].softmax(2)
+        typed = F.one_hot(types.clamp_min(0), self.classes).to(ref)
+        ref = torch.where((types >= 0)[..., None], (ref + typed) / 2, ref)
+        mismatch = (logits.softmax(1)[:, None] - ref).norm(dim=2)
+        rings = (c[:, None] - bc[ids]).reshape(len(x), 4, 2, -1).norm(dim=3)
+        mismatch = mismatch + (coherence[:, None] * rings).mean(2)
+        weights = (-(d + mismatch)).softmax(1)
+        verify = (weights * mismatch).sum(1)
+        values = torch.stack(
+            (
+                ambiguity,
+                radius,
+                distance,
+                residual * precision[:, 0],
+                d[:, 0],
+                verify * precision[:, 1],
+            ),
+            1,
+        )
+        result = dict(
+            values=values, coherence=coherence, witnesses=ids, weights=weights
+        )
+        if pair is not None:
+            comparison, valid = pair
+            result.update(pair=joint(comparison), valid=valid)
+        return result
+
+    def local(
+        self, x, mask=None, truth=None, *, reverse=False, identity=None, reliable=True
+    ):
+        bank = self.encode(self.bank, reference=True)
+        if reverse:
+            bank = (bank[0], bank[1].roll(1, 0), *bank[2:])
+        blocks = []
+        for start in range(0, len(x), BLOCK):
+            sl = slice(start, start + BLOCK)
+            allow = mask if mask is None or mask.ndim == 1 else mask[sl]
+            target = None if truth is None else truth[sl]
+            blocks.append(
+                self.measure(
+                    x[sl], bank, allow, target, identity=identity, reliable=reliable
+                )
+            )
+        return {k: torch.cat([b[k] for b in blocks]) for k in blocks[0]}
+
+    def pool(self, x, near, dist, stage):
+        """Start at the exact local median, followed by a local maximum.
+
+        Learn contrasts of valid order statistics only. Their coefficients
+        sum to one for every valid count, including singletons.
+        """
+        valid = dist <= (1.0 if stage == 0 else 0.25)
+        values = (
+            torch.cat((x[:, None], x[near].masked_fill(~valid, torch.inf)), 1)
+            .sort(1)
+            .values
+        )
+        last = valid.sum(1)
+        row = torch.arange(len(x), device=x.device)
+        base = (
+            values[row, last]
+            if stage
+            else (values[row, last // 2] + values[row, (last + 1) // 2]) / 2
+        )
+        ranks = torch.arange(values.shape[1], device=x.device)
+        allowed = ranks[None] <= last[:, None]
+        delta = (
+            self.order[stage, last, : values.shape[1]].tanh().masked_fill(~allowed, 0)
+        )
+        delta = delta - delta.sum(1, keepdim=True) / (last + 1)[:, None]
+        return base + (delta * values.masked_fill(~allowed, 0)).sum(1) / (last + 1)
+
+    def readout(self, local, graph, *, mode="full"):
+        near, dist, agreement, (group, order, counts) = graph
+        values = local["values"]
+        low, center, high, upper = self.quantiles.T
+        width = high - low
+        pair = (
+            (values[:, :2] - center[:2]) / width[:2] * self.appearance_gain.tanh().exp()
+        )
+        a = pair.sum(1)
+        if mode in ("no_radius", "no_templates"):
+            a = pair[:, 0]
+        if mode == "no_ambiguity":
+            a = pair[:, 1]
+        knots = self.range_centers
+        r = local["range"].clamp(knots[0], knots[-1])
+        hi = torch.searchsorted(knots, r).clamp(1, len(knots) - 1)
+        lo = hi - 1
+        scales = self.range_scales * self.range_gain.tanh().exp()
+        a = a / torch.lerp(
+            scales[lo], scales[hi], (r - knots[lo]) / (knots[hi] - knots[lo])
+        )
+        if mode != "no_spatial":
+            a = self.pool(self.pool(a, near, dist, 0), near, dist, 1)
+        a = robust(a)
+        # Each auxiliary channel has its own normal upper tail. A smooth ramp
+        # is bounded in [0,1] and preserves the signed, unbounded appearance path.
+        z = (values[:, 2:] - upper[2:]) / width[2:] * self.tail.tanh().exp()
+        excess = F.softplus(z, beta=8) - F.softplus(z - 1, beta=8)
+        g = excess[:, :2].amax(1)
+        t = excess[:, 2:].sum(1)
+        if mode == "appearance":
+            return a
+        if mode == "geometry":
+            return g
+        if mode == "no_geometry":
+            g = torch.zeros_like(g)
+        if mode in ("no_verifier", "no_templates"):
+            t = torch.zeros_like(t)
+        if mode == "no_templates":
+            g = excess[:, 1]
+        if mode != "no_spatial":
+            # Verification evidence propagates along short, coherent edges
+            # with similar local scores. The center can retain its own evidence.
+            inputs = torch.stack(
+                (dist.log1p(), agreement, (t[:, None] - t[near]).abs()), 2
+            )
+            weights = (inputs @ self.propagate).softmax(1)
+            t = (t + (weights * t[near]).sum(1)) * 0.5
+        point = torch.stack((a, g, t), 1)
+        features = torch.cat(
+            (point.tanh(), local["coherence"].mean(1, keepdim=True)), 1
+        )
+        gains = 3 * (features @ self.interaction.T).tanh().softmax(1)
+        components = point * gains
+        score = components.sum(1)
+        if mode in ("no_region", "no_spatial"):
+            return score
+        # Sorted segment reduction avoids unordered scatter sums on CUDA.
+        stats = torch.stack((score, score.square()), 1)
+        mean, square = torch.segment_reduce(stats[order], "mean", lengths=counts).T
+        spread = (square - mean.square()).clamp_min(0).log1p()
+        gate = (
+            self.region[0]
+            + self.region[1] * counts.double().log()
+            + self.region[2] * spread
+        )
+        delta = (mean[group] - score).tanh() * (
+            gate[group] + self.region[3] * features[:, 3]
+        ).sigmoid()
+        if mode == "full":
+            local["components"] = torch.cat((components, delta[:, None]), 1)
+        return score + delta
+
+    def forward(self, x, graph, mask=None, truth=None, *, evidence=None, controls=None):
+        local = self.local(x, mask, truth)
+        local["range"] = x[:, -4].double().exp()
+        score = self.readout(local, graph)
+        if evidence is not None:
+            evidence.update(local)
+            evidence["sources"] = self.sources.flatten(0, 1)[local["witnesses"]]
+        if controls is not None:
+            for name in (
+                "appearance",
+                "geometry",
+                "no_geometry",
+                "no_verifier",
+                "no_radius",
+                "no_ambiguity",
+                "no_spatial",
+                "no_region",
+                "no_templates",
+            ):
+                controls[name] = self.readout(local, graph, mode=name)
+            shuffled = self.labels.clone()
+            typed = self.labels >= 0
+            shuffled[typed] = self.labels[typed].roll(1)
+            for name, options in (
+                ("unpaired", dict(reverse=True)),
+                ("permuted_labels", dict(identity=shuffled)),
+                ("no_reliability", dict(reliable=False)),
+            ):
+                other = self.local(x, mask, truth, **options)
+                other["range"] = local["range"]
+                controls[name] = self.readout(other, graph)
+        return score
+
+    def predict(self, obs, *, evidence=None, controls=None):
+        x, _, near = observations(obs, graph=True)
+        score = self(x, scan_graph(obs, near), evidence=evidence, controls=controls)
+        return dict(
+            score=score, logits=obs.logits, semantic=obs.logits.argmax(1), slots=obs.ids
+        )
 
 
 def selected_candidates(stat, capacity):
     """Deterministic class and endpoint stratification with real representatives.
 
     Choose the closest measured pair to each centroid. Centroids are obtained
-    by recursively splitting the most variable standardized coordinate at
-    its median. No class is removed because the host predicted another one.
+    by splitting in the actual A/G retrieval coordinates. Weight dispersion by
+    square-root population per class to temper both prevalence and the strong
+    rare-class oversampling of the candidate pool. Retain every stratum.
     """
     mean, unit = centered(stat["gram"])
-    features = ((stat["bank"].double().mean(1) - mean) / unit).numpy()
+    nf = stat["features"]
+    start = nf + stat["classes"]
+    sl = slice(start, start + 20)
+    a = F.normalize(stat["bank"][:, :, :nf].double(), dim=2)
+    g = (stat["bank"][:, :, sl].double() - mean[sl]) / unit[sl]
+    features = torch.cat((a, g / math.sqrt(20)), 2).mean(1).numpy()
+    label = stat["labels"] + 1
+    frequency = torch.bincount(label, minlength=len(stat["counts"]))
+    weight = (stat["counts"].double().sqrt() / frequency.clamp_min(1))[label].numpy()
     repeated = (stat["sources"][:, 0, 1] != stat["sources"][:, 1, 1]).long()
     groups = (stat["labels"] + 1) * 2 + repeated
     cells = [np.flatnonzero(groups.numpy() == g) for g in np.unique(groups)]
@@ -589,7 +768,7 @@ def selected_candidates(stat, capacity):
         if len(ids) < 2:
             return -1, 0
         var = features[ids].var(0)
-        return float(var.max() * len(ids)), int(var.argmax())
+        return float(var.sum() * len(ids) * weight[ids[0]]), int(var.argmax())
 
     costs = [split_cost(ids) for ids in cells]
     while len(cells) < capacity:
@@ -607,60 +786,6 @@ def selected_candidates(stat, capacity):
         return ids[np.square(values - values.mean(0)).sum(1).argmin()]
 
     return torch.from_numpy(np.asarray([medoid(ids) for ids in cells]))
-
-
-@torch.no_grad()
-def initialize(stat, capacity, device):
-    if stat["host"] != p.HOST_SHA:
-        raise ValueError("Unexpected semantic host")
-    model = SERVE(stat["features"], stat["classes"], capacity)
-    mean, unit = centered(stat["gram"])
-    model.center.copy_(mean)
-    model.unit.copy_(unit)
-    chosen = selected_candidates(stat, capacity)
-    for name in ("bank", "sources", "labels"):
-        getattr(model, name).copy_(stat[name][chosen])
-    # Weighted least squares on observed edge counts, using the minimum-norm
-    # solution for redundant coordinates.
-    for row, gram in zip(model.edge, stat["edges"]):
-        row.copy_(
-            torch.linalg.lstsq(gram[:, :-1], gram[:, -1], driver="gelsd").solution
-        )
-    codes, q, _ = model.encode(stat["repeats"])
-    condition = q[:, 1].double()
-    condition -= condition.mean(0)
-    # Regress log residual variation around the measured midpoint on acquisition
-    # conditions. Only the slopes are needed for relative reliability.
-    for row, v in zip(model.reliability, codes):
-        residual = (v[:, 1] - (v[:, 0] + v[:, 2]) / 2).double().square().mean(1)
-        response = residual.log1p()
-        row.copy_(
-            -torch.linalg.lstsq(
-                condition, response - response.mean(), driver="gelsd"
-            ).solution
-        )
-    model.to(device)
-    # Candidate rows used here are real single observations. Exclude references
-    # from their own time block and the adjacent ten frames.
-    single = stat["sources"][:, 0, 1] == stat["sources"][:, 1, 1]
-    points = stat["bank"][single, 0].to(device)
-    source = stat["sources"][single, 0].to(device)
-    labels = stat["labels"][single].to(device)
-    positives = []
-    for x, s, y in zip(points.split(BLOCK), source.split(BLOCK), labels.split(BLOCK)):
-        forbidden = (
-            (s[:, None, 0, None] == model.sources[:, :, 0])
-            & ((s[:, None, 1, None] - model.sources[:, :, 1]).abs() <= 10)
-        ).any(2)
-        costs = model.distances(x)[0]
-        forbidden |= same_instance(model.sources, model.labels, s[:, :1], y, s[:, 3])
-        pos, _, _ = model.support(costs, y, ~forbidden)
-        positives.append(pos)
-    pos = torch.cat(positives)
-    if not torch.isfinite(pos).all():
-        raise ValueError("Insufficient disjoint normal observations")
-    model.boundary.copy_(pos.median())
-    return model
 
 
 def save(path, model, stage, **state):
@@ -689,9 +814,7 @@ def restore(saved, device):
         or saved.get("stage") not in ("initial", "joint")
         or (saved["stage"] == "initial" and saved.get("steps") != 0)
     ):
-        raise ValueError(
-            "Expected a normal variation detector checkpoint with the fixed host"
-        )
+        raise ValueError("Expected a spatial ranking checkpoint with the fixed host")
     model = SERVE(**saved["config"])
     model.load_state_dict(saved["model"], strict=True)
     return model.to(device).eval()
@@ -706,26 +829,6 @@ def epoch_order(size, seed, epoch):
     return np.random.default_rng([seed, epoch]).permutation(size)
 
 
-def labeled_sample(host, seq, idx, record):
-    if seq == 206:
-        raw = revisits.read(record)
-    else:
-        import cudal
-
-        raw = cudal.read(seq, idx)
-    obs, (x, edges) = frame(host, raw)
-    rows = np.flatnonzero(raw["normal"])
-    valid = raw["allowed"][rows]
-    truth = np.where(valid.any(1), valid.argmax(1), -1)
-    return (
-        x[rows],
-        torch.as_tensor(truth, device=x.device),
-        edges[rows],
-        obs.logits[rows].argmax(1),
-        torch.as_tensor(raw["instance"][rows].astype(np.int64), device=x.device),
-    )
-
-
 def same_instance(sources, labels, seq, truth, instances):
     """Conservatively withhold any reuse of a nonzero instance ID in its source class."""
     return (
@@ -734,222 +837,6 @@ def same_instance(sources, labels, seq, truth, instances):
         & (instances[:, None] == sources[:, 0, 3])
         & (truth[:, None] == labels)
     )
-
-
-def objective(model, sample, seq, idx, backward):
-    x, truth, edges, _, instances = sample
-    permitted = model.permitted(seq, idx)
-    total = x.new_zeros(3, dtype=torch.float64)
-    for z, y, e, ids in zip(
-        x.split(BLOCK), truth.split(BLOCK), edges.split(BLOCK), instances.split(BLOCK)
-    ):
-        excluded = same_instance(model.sources, model.labels, seq, y, ids)
-        losses = model.losses(z, y, e, permitted[None] & ~excluded)
-        total += losses.detach().double().sum(0)
-        if backward:
-            (losses.sum() / len(x)).backward()
-    if not torch.isfinite(total).all():
-        raise ValueError("Invalid normal objective")
-    return np.array([len(x), *total.tolist()])
-
-
-@torch.no_grad()
-def validation(model, host):
-    """Track all probe observations, unmapped returns and mapped host errors.
-
-    The sampled tail is descriptive only. The deployment threshold is obtained
-    by prepare.py on sequence 201. Never refit on the 35 probe frames.
-    """
-    model.eval()
-    rows = []
-    totals = np.zeros(4)
-    for idx, r in p.normal_populations()[1]:
-        sample = labeled_sample(host, 206, idx, r)
-        x, y, _, native, instance = sample
-        totals += objective(model, sample, 206, idx, False)
-        frame_scores = []
-        for z, t, ins in zip(x.split(BLOCK), y.split(BLOCK), instance.split(BLOCK)):
-            cost, _, _ = model.distances(z)
-            score, winner = cost.min(1)
-            # Exclude identical source instance and nearby frames for the
-            # cross-instance diagnostic. Class identity is not a deployment input.
-            use = model.permitted(206, idx) & ~same_instance(
-                model.sources, model.labels, 206, t, ins
-            )
-            own = (
-                cost.masked_fill(~use | (model.labels != t[:, None]), torch.inf)
-                .min(1)
-                .values
-            )
-            frame_scores.append(
-                torch.stack((score, own, model.labels[winner].float()), 1)
-            )
-        s, own, winner = torch.cat(frame_scores).T
-        rows.append(torch.stack((s, own, winner, y, native, instance), 1).cpu())
-    scores, own, winner, y, native, instance = torch.cat(rows).T
-    if not scores.isfinite().all():
-        raise ValueError("Nonfinite probe")
-    wrong = (y >= 0) & (y != native)
-    top = scores > scores.kthvalue(len(scores) - len(scores) // 10000).values
-    result = {}
-    for name, mask in dict(
-        all=torch.ones_like(wrong),
-        mapped_error=wrong,
-        correct=(y == native),
-        unmapped=(y < 0),
-        instance=(instance > 0) & (y >= 0),
-    ).items():
-        eligible = mask & own.isfinite() & (y >= 0)
-        result[name] = dict(
-            points=int(mask.sum()),
-            tail=int(top[mask].sum()),
-            mean=scores[mask].mean().item() if mask.any() else None,
-            accepted_true_winner=int(((winner == y) & (y >= 0) & mask).sum()),
-            distinct_reference=int(eligible.sum()),
-            own_cost=own[eligible].mean().item() if eligible.any() else None,
-        )
-    return dict(
-        count=int(totals[0]),
-        positive=totals[1] / totals[0],
-        negative=totals[2] / totals[0],
-        spatial=totals[3] / totals[0],
-        groups=result,
-    )
-
-
-@torch.no_grad()
-def coverage(model, host, study_dir):
-    """Diagnose errors on labeled probes without assigning anomaly targets.
-
-    A query-only logit swap holds neighborhood context fixed. A larger pool
-    tests whether compression removed valid same-class *normal* evidence.
-    Neither intervention trains parameters or alters the checkpoint.
-    """
-    if model.mode != "spatial_static" or model.template_precision.count_nonzero():
-        raise ValueError("Coverage requires the initial unmodified metric")
-    start = time.perf_counter()
-    groups = p.normal_populations()[1]
-    count = 4_255_716
-    rows, tail = [], []
-    modes = (
-        "spatial_static",
-        "shared",
-        "independent",
-        "static",
-        "static_reversed",
-        "swap_logits",
-    )
-    for idx, record in groups:
-        x, y, _, native, ids = labeled_sample(host, 206, idx, record)
-        blocks = []
-        for z, t, i in zip(x.split(BLOCK), y.split(BLOCK), ids.split(BLOCK)):
-            variants = {}
-            cost, _, _ = model.distances(z, controls=variants)
-            variants["spatial_static"] = cost.min(1).values
-            changed = z.clone()
-            logits = changed[:, model.features : model.features + model.classes]
-            top = logits.topk(2, dim=1).indices
-            logits.scatter_(1, top, logits.gather(1, top.flip(1)))
-            variants["swap_logits"] = model(changed)
-            use = model.permitted(206, idx) & ~same_instance(
-                model.sources, model.labels, 206, t, i
-            )
-            same = model.labels == t[:, None]
-            own = cost.masked_fill(~use | ~same, torch.inf).min(1).values
-            other = (
-                cost.masked_fill(~use | same | (model.labels < 0), torch.inf)
-                .min(1)
-                .values
-            )
-            blocks.append(torch.stack([*(variants[k] for k in modes), own, other], 1))
-        scores = torch.cat(blocks)
-        rows.append(torch.cat((scores, y[:, None], native[:, None]), 1).cpu())
-        # An exact pooled upper tail cannot contain more than its entire
-        # budget from any single frame.
-        keep = scores[:, 0].topk(min(len(scores), count // 10000)).indices
-        tail.append(
-            (x[keep], y[keep], ids[keep], torch.full_like(y[keep], idx), scores[keep])
-        )
-    matrix = torch.cat(rows)
-    if len(matrix) != count or not matrix[:, : len(modes)].isfinite().all():
-        raise ValueError("Invalid probe measurements")
-    own, other, truth, native = matrix[:, -4:].T
-    values = matrix[:, : len(modes)]
-    cutoff = values.kthvalue(len(values) - len(values) // 10000, dim=0).values
-    active = values > cutoff
-    result = {}
-    for name, mask in dict(
-        correct=truth == native,
-        mapped_error=(truth >= 0) & (truth != native),
-        unmapped=truth < 0,
-    ).items():
-        eligible = mask & own.isfinite() & (truth >= 0)
-        result[name] = dict(
-            points=int(mask.sum()),
-            tail={m: int(v) for m, v in zip(modes, active[mask].sum(0))},
-            eligible=int(eligible.sum()),
-            own_supported=int((eligible & (own <= model.boundary.item())).sum()),
-            other_supported=int((eligible & (other <= model.boundary.item())).sum()),
-            logit_swap_median_absolute_shift=float(
-                (values[mask, 0] - values[mask, -1]).abs().median()
-            ),
-        )
-    x, y, ids, frame_id, scores = (torch.cat(v) for v in zip(*tail))
-    high = scores[:, 0] > cutoff[0].item()
-    if int(high.sum()) != int(active[:, 0].sum()):
-        raise ValueError("Incomplete high-score tail")
-    mapped = high & (y >= 0)
-    x, y, ids, frame_id, scores = (v[mapped] for v in (x, y, ids, frame_id, scores))
-    selected = scores[:, -2]
-    expanded = selected.clone()
-    study = torch.load(study_dir / "normal.pt", map_location="cpu", weights_only=True)
-    if study["host"] != p.HOST_SHA or int(study["counts"].sum()) != 38_189_873:
-        raise ValueError("Expected the STU fit study")
-    if len(x):
-        query, q, _ = model.encode(x)
-        # Zero initial per-template log precision lets unseen fit candidates
-        # use exactly the same acquisition weights as enrolled references.
-        weights = [w[:, None] for w in F.linear(q, model.reliability).tanh().exp().T]
-        for bank, sources, labels in zip(
-            *(study[k].split(BLOCK) for k in ("bank", "sources", "labels"))
-        ):
-            bank, sources, labels = (v.to(x.device) for v in (bank, sources, labels))
-            costs, _ = segment_cost(query, model.encode(bank)[0], weights, model.mode)
-            adjacent = ((frame_id[:, None, None] - sources[:, :, 1]).abs() <= 10).any(2)
-            same = same_instance(sources, labels, 206, y, ids)
-            reject = adjacent | same | (labels != y[:, None])
-            expanded = torch.minimum(
-                expanded, costs.masked_fill(reject, torch.inf).min(1).values
-            )
-    both = selected.isfinite()
-
-    def median(t):
-        return float(t.median()) if len(t) else None
-
-    return dict(
-        groups=result,
-        cutoff=float(cutoff[0]),
-        mapped_tail=len(x),
-        disjoint_selected=int(both.sum()),
-        disjoint_expanded=int(expanded.isfinite().sum()),
-        selected_median=median(selected[both]),
-        expanded_median=median(expanded[both]),
-        selected_supported=int((selected <= model.boundary).sum()),
-        expanded_supported=int((expanded <= model.boundary).sum()),
-        seconds=time.perf_counter() - start,
-        peak_cuda_bytes=torch.cuda.max_memory_allocated(),
-    )
-
-
-def score_gradients(model, x):
-    z = x[:BLOCK].detach().requires_grad_()
-    grad, *values = torch.autograd.grad(model(z).mean(), (z, *model.parameters()))
-    channels = [g.norm().item() for g in parts(grad, model.features, model.classes)]
-    if not all(g.isfinite().all() and g.abs().max() > 0 for g in values) or not all(
-        math.isfinite(c) and c > 0 for c in channels
-    ):
-        raise ValueError("Inactive deployment parameters or input channels")
-    return dict(tensors=len(values), input_norms=channels)
 
 
 def combine(*groups):
@@ -966,196 +853,312 @@ def combine(*groups):
     return result
 
 
+def labeled_sample(host, seq, idx, record):
+    if seq == 206:
+        raw = revisits.read(record)
+    else:
+        import cudal
+
+        raw = cudal.read(seq, idx)
+    obs = p.adapted_observations(host, raw["xyzi"], raw["slots"])
+    if not np.array_equal(obs.ids, raw["slots"]):
+        raise ValueError("Host mapping changed")
+    x, edges, near = observations(obs, raw, graph=True)
+    allowed = raw["allowed"]
+    truth = np.where(allowed.any(1), allowed.argmax(1), -1)
+    return dict(
+        obs=obs,
+        x=x,
+        graph=scan_graph(obs, near),
+        edges=edges,
+        eligible=torch.as_tensor(raw["normal"], device=x.device),
+        truth=torch.as_tensor(truth, device=x.device),
+        instances=torch.as_tensor(raw["instance"].astype(np.int64), device=x.device),
+    )
+
+
+def exclusion(model, sample, seq, idx, rows):
+    mask = model.permitted(seq, idx) & ~same_instance(
+        model.sources,
+        model.labels,
+        seq,
+        sample["truth"][rows],
+        sample["instances"][rows],
+    )
+    if mask.sum(1).min() < 4:
+        raise ValueError("Too few disjoint normal references")
+    return mask
+
+
 @torch.no_grad()
-def cross_fit(host, args):
-    """Refit scales and references excluding whole time blocks or external drives.
-
-    Fit summaries stored for deployment have only pooled moments. Accumulate
-    them by group here, checking all STU candidates against the original study.
-    The test units are stratified singleton candidates, never dev observations.
-    """
-    start = time.perf_counter()
-    fit = p.normal_populations()[0]
-    audit = json.loads(args.cudal.read_text())
-    if audit["duplicate_frames"] or audit["frames"] != 14688:
-        raise ValueError("Unresolved external manifest")
-    blocks = []
-    for i in range(0, 350, 10):
-        blocks.append(collect(host, [(j, r) for j, r in fit if i <= j < i + 10]))
-        if len(blocks) % 7 == 0:
-            print("Collected STU blocks", len(blocks), flush=True)
-    pooled = combine(*blocks)
-    original = torch.load(
-        args.study / "normal.pt", map_location="cpu", weights_only=True
+def initialize(stat, capacity, host):
+    """Estimate parameters from normal measurements. No optimizer or teacher."""
+    if stat["host"] != p.HOST_SHA:
+        raise ValueError("Unexpected semantic host")
+    model = SERVE(stat["features"], stat["classes"], capacity)
+    mean, unit = centered(stat["gram"])
+    model.center.copy_(mean)
+    model.unit.copy_(unit)
+    chosen = selected_candidates(stat, capacity)
+    for name in ("bank", "sources", "labels"):
+        getattr(model, name).copy_(stat[name][chosen])
+    # Weighted least squares of the annotated same-instance / same-stuff ratio.
+    for row, gram in zip(model.edge, stat["edges"]):
+        row.copy_(
+            torch.linalg.lstsq(gram[:, :-1], gram[:, -1], driver="gelsd").solution
+        )
+    gram = stat["gram"]
+    start = model.features + model.classes
+    sl = slice(start, start + 20)
+    cov = gram[1:, 1:][sl, sl] / gram[0, 0] - torch.outer(mean[sl], mean[sl])
+    cov = cov / torch.outer(unit[sl], unit[sl])
+    model.shape.copy_(
+        torch.linalg.lstsq(cov[10:, 10:], cov[10:, :10], driver="gelsd").solution
     )
-    for name in ("counts", "sources", "bank", "labels", "repeats"):
-        torch.testing.assert_close(pooled[name], original[name], atol=0, rtol=0)
-    for name in ("gram", "edges"):
-        torch.testing.assert_close(pooled[name], original[name], atol=1e-5, rtol=1e-11)
-    del pooled, original
-    import cudal
+    # Relative repeatability of shape and semantic context under range,
+    # elevation and sample spacing changes. Never condition marginal G on A.
+    _, g, c, _, q = model.encode(stat["repeats"])
+    condition = q[:, 1] - q[:, 1].mean(0)
+    residual = g[:, :, :10] - g[:, :, 10:] @ model.shape
+    for row, v in zip(model.reliability, (residual, c)):
+        err = (v[:, 1] - (v[:, 0] + v[:, 2]) / 2).norm(dim=1).log1p()
+        row.copy_(
+            -torch.linalg.lstsq(condition, err - err.mean(), driver="gelsd").solution
+        )
+    model.cuda()
+    # One fit frame per block. Uniform normal queries avoid bias from the
+    # candidate pool's class and repeat stratification. No probe contributes.
+    fit = [(i, r) for i, r in p.normal_populations()[0] if i % 10 == 4]
+    values, ranges = [], []
+    for idx, record in fit:
+        sample = labeled_sample(host, 206, idx, record)
+        rows = p.normal_queries(idx, {"normal": sample["eligible"].cpu().numpy()})
+        mask = exclusion(model, sample, 206, idx, rows)
+        x = sample["x"][rows]
+        values.append(model.local(x, mask)["values"])
+        ranges.append(x[:, -4].double().exp())
+    v, r = torch.cat(values), torch.cat(ranges)
+    quantiles = torch.quantile(v, v.new_tensor([0.25, 0.5, 0.75, 0.99]), dim=0).T
+    low, mid, high, _ = quantiles.T
+    if not torch.isfinite(quantiles).all() or (high <= low).any():
+        raise ValueError("Degenerate normal support distribution")
+    model.quantiles.copy_(quantiles)
+    a = ((v[:, :2] - mid[:2]) / (high - low)[:2]).sum(1)
+    bands = torch.bucketize(r, r.new_tensor([10.0, 20.0, 35.0]))
+    for index in range(4):
+        keep = bands == index
+        model.range_centers[index] = r[keep].median()
+        lo, hi = torch.quantile(a[keep], a.new_tensor([0.25, 0.75]))
+        model.range_scales[index] = hi - lo
+    if (model.range_scales <= 0).any():
+        raise ValueError("Degenerate range scale")
+    # The loss reference uses actual full-scan scores on seven fit scenes.
+    # Its only role is the softplus origin. Evaluation uses prepare.py.
+    scores = []
+    for idx, record in fit[::5]:
+        sample = labeled_sample(host, 206, idx, record)
+        mask = exclusion(model, sample, 206, idx, slice(None))
+        score = model(sample["x"], sample["graph"], mask)
+        scores.append(score[sample["eligible"]])
+    model.boundary.copy_(torch.quantile(torch.cat(scores), 0.99))
+    return model
 
-    drives = {
-        n: collect(
-            host, [(s, j) for s, j in audit["representatives"] if s == n], external=True
-        )
-        for n in cudal.TRAIN
-    }
 
-    def measure(train_groups, held):
-        model = initialize(combine(*train_groups), 512, "cuda")
-        test = combine(*held)
-        src = test["sources"]
-        single = src[:, 0, 1] == src[:, 1, 1]
-        x = test["bank"][single, 0].cuda()
-        y = test["labels"][single].cuda()
-        s = src[single, 0].cuda()
-        native = x[:, model.features : model.features + model.classes].argmax(1)
-        results = []
-        for z, t, r in zip(x.split(BLOCK), y.split(BLOCK), s.split(BLOCK)):
-            close = (model.sources[:, :, 0] == r[:, 0, None, None]) & (
-                (model.sources[:, :, 1] - r[:, 1, None, None]).abs() <= 10
-            )
-            if close.any():
-                raise ValueError("Related scan reached a held reference")
-            costs = model.distances(z)[0].masked_fill(
-                same_instance(model.sources, model.labels, r[:, :1], t, r[:, 3]),
-                torch.inf,
-            )
-            own = costs.masked_fill(model.labels != t[:, None], torch.inf).min(1).values
-            other = (
-                costs.masked_fill(
-                    (model.labels < 0) | (model.labels == t[:, None]), torch.inf
-                )
-                .min(1)
-                .values
-            )
-            results.append(torch.stack((own, other), 1))
-        own, other = torch.cat(results).T
-        report = dict(
-            boundary=float(model.boundary),
-            candidates=len(y),
-            untyped=int((y < 0).sum()),
-        )
-        for name, mask in dict(
-            correct=y == native, mapped_error=(y >= 0) & (y != native)
-        ).items():
-            eligible = mask & own.isfinite()
-            report[name] = dict(
-                count=int(mask.sum()),
-                eligible=int(eligible.sum()),
-                own_supported=int((eligible & (own <= model.boundary)).sum()),
-                other_supported=int((eligible & (other <= model.boundary)).sum()),
-                own_wins=int((eligible & (own < other)).sum()),
-            )
-        return report
+def normal_risk(scores, boundary):
+    """All true normals and the highest-scoring 0.1% within one scan."""
+    risk = F.softplus(scores - boundary)
+    return risk.mean(), risk.topk(math.ceil(len(scores) / 1000)).values.mean()
 
-    rows = dict(stu_only=[], mixed=[], external={})
-    for start_block in range(0, 35, 7):
-        included = blocks[: max(0, start_block - 1)] + blocks[start_block + 8 :]
-        held = blocks[start_block : start_block + 7]
-        rows["stu_only"].append(measure(included, held))
-        rows["mixed"].append(measure([*included, *drives.values()], held))
-        print(
-            "Checked STU indices", 10 * start_block, 10 * start_block + 69, flush=True
+
+def ranking_loss(own, rival, valid):
+    """Improve a typed explanation without directly repelling any normal."""
+    delta = own[valid] - rival[valid].detach()
+    return F.softplus(delta).sum() / max(1, len(delta))
+
+
+def losses(model, sample, seq, idx):
+    valid = sample["eligible"]
+    mask = exclusion(model, sample, seq, idx, slice(None))
+    local = {}
+    scores = model(sample["x"], sample["graph"], mask, sample["truth"], evidence=local)
+    mean, tail = normal_risk(scores[valid], model.boundary)
+    own, rival = local["pair"].T
+    ranking = ranking_loss(own, rival, valid & local["valid"])
+    correct, total = sample["edges"][valid].double().unbind(2)
+    edge = local["coherence"][valid] - correct / total.clamp_min(1)
+    spatial = (edge.square() * total).sum() / total.sum().clamp_min(1)
+    return torch.stack((mean, tail, ranking, spatial)), scores
+
+
+def objective(model, sample, seq, idx, diagnostics=None):
+    """One complete scan graph. Blocking never truncates spatial gradients."""
+    terms, scores = losses(model, sample, seq, idx)
+    valid = sample["eligible"]
+    if diagnostics is not None:
+        # Compare output-only and total gradients before clipping. This also
+        # catches a parameter that only appears in auxiliary supervision.
+        direct = torch.autograd.grad(
+            terms[:2].sum(), (scores, *model.parameters()), retain_graph=True
         )
-    for key, held in drives.items():
-        rows["external"][key] = measure(
-            [*blocks, *(d for k, d in drives.items() if k != key)], [held]
+        derivative = direct[0]
+        if (derivative[valid] <= 0).any() or (derivative[~valid] != 0).any():
+            raise ValueError("Incorrect direction or eligibility for normal score risk")
+        wrong = (
+            valid
+            & (sample["truth"] >= 0)
+            & (sample["truth"] != sample["obs"].logits.argmax(1))
         )
-    rows.update(
-        seconds=time.perf_counter() - start,
-        peak_cuda_bytes=torch.cuda.max_memory_allocated(),
+        diagnostics.update(
+            mapped_errors=int(wrong.sum()),
+            untyped=int((valid & (sample["truth"] < 0)).sum()),
+            mapped_error_derivative=derivative[wrong].sum().item(),
+            min_derivative=derivative[valid].min().item(),
+        )
+    terms.sum().backward()
+    if diagnostics is not None:
+        data = {}
+        for (k, param), v in zip(model.named_parameters(), direct[1:]):
+            grad = param.grad
+            cosine = F.cosine_similarity(
+                grad.flatten(), v.flatten(), dim=0, eps=1.0e-30
+            )
+            data[k] = dict(
+                direct=v.norm().item(),
+                total=grad.norm().item(),
+                cosine=cosine.item(),
+                active=int(v.count_nonzero()),
+                size=v.numel(),
+            )
+        diagnostics["gradients"] = data
+    count = int(valid.sum())
+    return np.r_[count, terms.detach().cpu().numpy() * count]
+
+
+@torch.no_grad()
+def validation(model, host):
+    """Probe deployment scores. Retain pooled tail magnitude and group counts."""
+    values, groups = [], []
+    for idx, rec in p.normal_populations()[1]:
+        sample = labeled_sample(host, 206, idx, rec)
+        keep = sample["eligible"]
+        score = model(sample["x"], sample["graph"])
+        truth = sample["truth"]
+        prediction = sample["obs"].logits.argmax(1)
+        kind = torch.where(truth < 0, 2, (prediction != truth).long())
+        values.append(score[keep])
+        groups.append(kind[keep])
+    scores, groups = torch.cat(values), torch.cat(groups)
+    mean, tail = normal_risk(scores, model.boundary)
+    cutoff = scores.topk(math.ceil(len(scores) / 1000)).values[-1]
+    stats = {}
+    for i, name in enumerate(("mapped_correct", "mapped_error", "unmapped")):
+        selected = groups == i
+        stats[name] = dict(
+            total=int(selected.sum()),
+            tail=int((selected & (scores >= cutoff)).sum()),
+            over_boundary=int((selected & (scores > model.boundary)).sum()),
+        )
+    return dict(
+        points=len(scores),
+        mean=mean.item(),
+        tail=tail.item(),
+        cutoff=cutoff.item(),
+        groups=stats,
     )
-    return rows
 
 
 def check(args, host):
-    """Build the analytic model and test both objectives without an optimizer."""
+    """Enroll normal references and differentiate without creating an optimizer."""
     dest = args.destination
     start = time.perf_counter()
-    study_dir = args.study
-    stat = torch.load(study_dir / "normal.pt", weights_only=True, map_location="cpu")
-    audit = json.loads(args.cudal.read_text()) if args.cudal else None
+    stat = torch.load(args.study / "normal.pt", weights_only=True, map_location="cpu")
+    if (
+        stat["host"] != p.HOST_SHA
+        or stat["counts"].sum() != 38_189_873
+        or len(stat["repeats"]) != 37_673
+    ):
+        raise ValueError("Incompatible STU normal measurements")
     external = []
-    if audit is not None:
-        if audit["duplicate_frames"] or audit["frames"] != 14688:
-            raise ValueError("Unresolved CUDAL manifest")
+    if args.cudal:
+        audit = json.loads(args.cudal.read_text())
         external = audit["representatives"]
-        if not external or len(set(map(tuple, external))) != len(external):
-            raise ValueError("Invalid CUDAL scan selection")
-        stat = combine(stat, collect(host, external, external=True))
-    model = initialize(stat, args.templates, "cuda")
+        if (
+            audit["duplicate_frames"]
+            or audit["frames"] != 14688
+            or len(external) != 88
+            or len(set(map(tuple, external))) != 88
+        ):
+            raise ValueError("Unexpected CUDAL selection")
+        extra = collect(host, external, external=True)
+        if extra["counts"].sum() != 7_799_758:
+            raise ValueError("CUDAL training population changed")
+        stat = combine(stat, extra)
+    model = initialize(stat, args.templates, host)
     initial = {k: v.detach().clone() for k, v in model.named_parameters()}
     report = dict(
         steps=0,
+        seed=args.seed,
         source_counts=stat["counts"].tolist(),
+        external=external,
         seconds=time.perf_counter() - start,
         parameters=sum(x.numel() for x in initial.values()),
-        external=external,
         templates=args.templates,
         by_class=torch.bincount(model.labels + 1, minlength=model.classes + 1).tolist(),
-        segments=int((model.sources[:, 0, 1] != model.sources[:, 1, 1]).sum()),
+        pairs=int((model.sources[:, 0, 1] != model.sources[:, 1, 1]).sum()),
+        quantiles=model.quantiles.tolist(),
+        range_centers=model.range_centers.tolist(),
+        range_scales=model.range_scales.tolist(),
         boundary=model.boundary.item(),
         reliability=model.reliability.tolist(),
     )
-    fit = p.normal_populations()[0]
+    print("Normal enrollment", report["seconds"], "seconds", flush=True)
+    fit = [(206, i, r) for i, r in p.normal_populations()[0]] + [
+        (s, i, None) for s, i in external
+    ]
     history = []
-    reached = set()
     for number in epoch_order(len(fit), args.seed, 0)[: args.check]:
         before = time.perf_counter()
-        idx, rec = fit[number]
-        sample = labeled_sample(host, 206, idx, rec)
+        seq, idx, rec = fit[number]
+        sample = labeled_sample(host, seq, idx, rec)
+        if not history:
+            with torch.no_grad():
+                expected = model(sample["x"], sample["graph"])
+                deployed = model.predict(sample["obs"])
+                if (
+                    not torch.equal(deployed["score"], expected)
+                    or not torch.equal(deployed["logits"], sample["obs"].logits)
+                    or not np.array_equal(deployed["slots"], sample["obs"].ids)
+                ):
+                    raise ValueError("Training and deployment paths disagree")
         model.zero_grad(set_to_none=True)
-        totals = objective(model, sample, 206, idx, True)
-        reached.update(
-            k
-            for k, v in model.named_parameters()
-            if v.grad is not None and v.grad.abs().max() > 0
-        )
+        item = dict(sequence=seq, frame=idx)
+        totals = objective(model, sample, seq, idx, item)
         norm = nn.utils.clip_grad_norm_(model.parameters(), 1, error_if_nonfinite=True)
-        history.append(
-            dict(
-                frame=idx,
-                points=int(totals[0]),
-                loss=(totals[1:] / totals[0]).tolist(),
-                gradient_norm=norm.item(),
-                seconds=time.perf_counter() - before,
-            )
+        item.update(
+            points=int(totals[0]),
+            loss=(totals[1:] / totals[0]).tolist(),
+            gradient_norm=norm.item(),
+            seconds=time.perf_counter() - before,
         )
-        print("Backward", history[-1], flush=True)
-    if reached != initial.keys() or any(
+        history.append(item)
+        print("Backward", seq, idx, item["loss"], "norm", norm.item(), flush=True)
+    inactive = [
+        k
+        for k in initial
+        if not any(row["gradients"][k]["direct"] > 0 for row in history)
+    ]
+    if inactive or any(
         not torch.equal(v, initial[k]) for k, v in model.named_parameters()
     ):
-        raise ValueError(
-            f"Unexpected update or inactive parameters: {initial.keys() - reached}"
-        )
-    report.update(
-        history=history,
-        gradient_tensors=len(reached),
-        score_gradients=score_gradients(model, sample[0]),
-    )
-    report["beam_probe"] = beam_probe(model.eval(), host)
-    report["probe"] = validation(model, host)
+        raise ValueError(f"Unexpected update or inactive parameters: {inactive}")
+    report.update(history=history, gradient_tensors=len(initial))
+    model.zero_grad(set_to_none=True)
+    report["probe"] = validation(model.eval(), host)
     report["peak_cuda_bytes"] = torch.cuda.max_memory_allocated()
     report["wall_seconds"] = time.perf_counter() - start
     save(dest / "initial.pt", model, "initial", steps=0, external=external)
     p.write_json(dest / "check.json", report)
     print("Normal probe", report["probe"], flush=True)
-
-
-def control(checkpoint, mode, output):
-    """Only the stated decision constraint changes, with fixed measured references."""
-    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    if (
-        saved["stage"] != "initial"
-        or saved["config"]["mode"] != "spatial_static"
-        or output.exists()
-    ):
-        raise ValueError("Expected a new diagnostic of an intact initial model")
-    saved["config"]["mode"] = mode
-    model = restore(saved, "cpu")
-    save(output, model, "initial", steps=0, external=saved["external"])
 
 
 def train(args, host):
@@ -1165,11 +1168,8 @@ def train(args, host):
         map_location="cpu",
         weights_only=True,
     )
-    if (
-        saved["stage"] != ("joint" if args.resume else "initial")
-        or saved["config"]["mode"] != "spatial_static"
-    ):
-        raise ValueError("Training requires a complete normal-variation model")
+    if saved["stage"] != ("joint" if args.resume else "initial"):
+        raise ValueError("Training requires a complete spatial ranking model")
     model = restore(saved, "cuda").train()
     external = saved["external"]
     fit = [(206, i, r) for i, r in p.normal_populations()[0]] + [
@@ -1179,7 +1179,7 @@ def train(args, host):
     steps = epoch = index = 0
     history = []
     start = time.perf_counter()
-    totals = np.zeros(4)
+    totals = np.zeros(5)
     elapsed = 0.0
     if args.resume:
         if saved["finished"] or (args.seed, args.lr, args.epochs) != (
@@ -1223,9 +1223,7 @@ def train(args, host):
         while index < len(order):
             seq, idx, rec = fit[order[index]]
             opt.zero_grad(set_to_none=True)
-            totals += objective(
-                model, labeled_sample(host, seq, idx, rec), seq, idx, True
-            )
+            totals += objective(model, labeled_sample(host, seq, idx, rec), seq, idx)
             nn.utils.clip_grad_norm_(model.parameters(), 1, error_if_nonfinite=True)
             opt.step()
             index += 1
@@ -1245,73 +1243,13 @@ def train(args, host):
             )
         )
         totals.fill(0)
-        improved = (
-            probe["positive"] + probe["negative"] < best["positive"] + best["negative"]
-            and probe["spatial"] <= best["spatial"]
-            and probe["groups"]["mapped_error"]["tail"]
-            <= best["groups"]["mapped_error"]["tail"]
-        )
+        improved = probe["tail"] < best["tail"] and probe["mean"] <= best["mean"]
         if improved:
             best = probe
             save(dest / "model.pt", model, "joint", steps=steps, external=external)
         persist(not improved or epoch == args.epochs)
         if not improved:
             return
-
-
-@torch.no_grad()
-def beam_probe(model, host):
-    """Paper-style resolution diagnostic, restricted to the first normal probe.
-
-    Independently re-encode four interleaved views and scatter using the
-    original slots. This holds identity fixed, not field of view matching.
-    """
-    frame, record = p.normal_populations()[1][0]
-    raw = p.read_normal_record(record)
-    if raw["slot_count"] != 128 * 1024:
-        raise ValueError("Unrecognized STU probe layout")
-    slots = raw["slots"]
-    scores = np.full(raw["slot_count"], np.nan)
-
-    accounting = {}
-
-    def score(ids, native=False):
-        obs = p.adapted_observations(host, raw["xyzi"][ids], slots[ids])
-        evidence = {} if native else None
-        out = model.predict(obs, evidence=evidence)
-        if native:
-            difference = evidence["components"].sum(1) - out["score"]
-            torch.testing.assert_close(
-                evidence["components"].sum(1), out["score"], rtol=1e-6, atol=1e-5
-            )
-            accounting["max_abs_error"] = difference.abs().max().item()
-        if not np.array_equal(out["slots"], slots[ids]) or not torch.equal(
-            obs.logits, out["logits"]
-        ):
-            raise ValueError("Native identity changed under beam thinning")
-        return out["score"].cpu().numpy()
-
-    native = score(np.arange(len(slots)), native=True)
-    for phase in range(4):
-        ids = np.flatnonzero((slots // 1024) % 4 == phase)
-        if not np.isnan(scores[slots[ids]]).all():
-            raise ValueError("Duplicate probe observation")
-        scores[slots[ids]] = score(ids)
-    thin = scores[slots]
-    if not np.isfinite(native).all() or not np.isfinite(thin).all():
-        raise ValueError("Missing or nonfinite paired score")
-    normal = raw["normal"]
-    delta = thin[normal] - native[normal]
-    return dict(
-        frame=frame,
-        accounting=accounting,
-        observed=len(slots),
-        eligible=int(normal.sum()),
-        mean_native=float(native[normal].mean()),
-        mean_thin=float(thin[normal].mean()),
-        median_absolute_shift=float(np.median(np.abs(delta))),
-        score_correlation=float(np.corrcoef(native[normal], thin[normal])[0, 1]),
-    )
 
 
 @torch.inference_mode()
@@ -1375,22 +1313,10 @@ if __name__ == "__main__":
     for name in ("study", "audit"):
         cmd = commands.add_parser(name)
         cmd.add_argument("destination", type=Path)
-    cmd = commands.add_parser("control")
-    cmd.add_argument("checkpoint", type=Path)
-    cmd.add_argument("mode", choices=MODES[1:])
-    cmd.add_argument("output", type=Path)
     cmd = commands.add_parser("compare")
     cmd.add_argument("destination", type=Path)
     cmd.add_argument("checkpoint", type=Path)
     cmd.add_argument("--with-control", type=Path, nargs=2, action="append", default=[])
-    cmd = commands.add_parser("cross-fit")
-    cmd.add_argument("output", type=Path)
-    cmd.add_argument("--cudal", type=Path, required=True)
-    cmd.add_argument("--study", type=Path, required=True)
-    cmd = commands.add_parser("probe")
-    cmd.add_argument("output", type=Path)
-    cmd.add_argument("--checkpoint", type=Path, required=True)
-    cmd.add_argument("--study", type=Path, required=True)
     cmd = commands.add_parser("cohorts")
     cmd.add_argument("output", type=Path)
     cmd.add_argument("directories", type=Path, nargs="+")
@@ -1401,19 +1327,6 @@ if __name__ == "__main__":
         predict_scan(
             load_model(args.checkpoint), args.scan, args.output, args.native_output
         )
-    elif args.command == "cross-fit":
-        if args.output.exists():
-            raise FileExistsError(args.output)
-        p.write_json(args.output, cross_fit(p.FrozenHost(), args))
-    elif args.command == "probe":
-        if args.output.exists():
-            raise FileExistsError(args.output)
-        p.write_json(
-            args.output,
-            coverage(load_model(args.checkpoint), p.FrozenHost(), args.study),
-        )
-    elif args.command == "control":
-        control(args.checkpoint, args.mode, args.output)
     elif args.command in ("cohorts", "compare"):
         import comparisons
 

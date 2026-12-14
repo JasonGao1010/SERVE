@@ -35,7 +35,12 @@ def _population(scans, signatures):
         ids = raw["instance"][raw["targets"] == 1].astype(np.int32)
         instances.append(np.where(ids > 0, (i + 1) * 65536 + ids, 0))
         offsets.append(offsets[-1] + len(labels[-1]))
-    return np.concatenate(labels), np.concatenate(instances), *_design(scans, offsets)
+    return (
+        np.concatenate(labels),
+        np.concatenate(instances),
+        *_design(scans, offsets),
+        offsets,
+    )
 
 
 def _design(scans, offsets):
@@ -99,9 +104,75 @@ def _exchange(ids, before, identities=False):
     return result
 
 
+def _precision(scores, positive):
+    """TP, FP and precision at each positive's threshold in original slot order.
+
+    AP includes the entire block of equal scores, unlike the strict operating
+    cutoffs. A positive with score s sees every positive and inlier >= s.
+    """
+    pos = scores[positive]
+    neg = np.sort(scores[~positive])
+    tp = len(pos) - np.searchsorted(np.sort(pos), pos, side="left")
+    fp = len(neg) - np.searchsorted(neg, pos, side="left")
+    return tp, fp, tp / (tp + fp)
+
+
+def _ranking(scores, positive, offsets, ap):
+    tp, fp, precision = _precision(scores, positive)
+    contributions = precision * (100 / len(precision))
+    if not np.isclose(contributions.sum(), ap, rtol=0, atol=1e-9):
+        raise ValueError("Per-positive contributions do not reproduce official AP")
+    order = np.argsort(tp)
+    at_recall = {}
+    for pct in (10, 25, 50, 75):
+        # Use the first complete tied group reaching the requested recall.
+        i = order[(pct * len(tp) - 1) // 100]
+        at_recall[str(pct)] = dict(
+            detected=int(tp[i]),
+            false_alarms=int(fp[i]),
+            recall_pct=float(100 * tp[i] / len(tp)),
+            precision_pct=float(100 * precision[i]),
+        )
+    scan_ap = np.array(
+        [
+            100 * _precision(scores[a:b], positive[a:b])[2].mean()
+            for a, b in zip(offsets, offsets[1:])
+        ]
+    )
+    summary = dict(
+        at_recall=at_recall,
+        mean_scan_ap=float(scan_ap.mean()),
+        median_scan_ap=float(np.median(scan_ap)),
+    )
+    return contributions, scan_ap, summary
+
+
+def _ap_by_control_budget(candidate, control, alarms, delta):
+    """Partition the same positives by the control's earliest detecting budget."""
+    group = np.full(len(candidate), 3)
+    for i, key in enumerate(("10000", "1000", "100")):
+        ids = alarms[key]["points"]
+        group[ids] = np.minimum(group[ids], i)
+    result = {}
+    for i, name in enumerate(("strict", "middle_only", "wide_only", "missed")):
+        mask = group == i
+        after, before = float(candidate[mask].sum()), float(control[mask].sum())
+        result[name] = dict(
+            points=int(mask.sum()),
+            candidate=after,
+            control=before,
+            delta=after - before,
+        )
+    if not np.isclose(
+        sum(row["delta"] for row in result.values()), delta, rtol=0, atol=1e-9
+    ):
+        raise ValueError("Budget contributions do not reproduce the paired AP change")
+    return result
+
+
 def _measure(directory, checkpoint, expected, signatures, data):
     report, scores = _scores(directory, expected, signatures, checkpoint)
-    labels, instances, slices, weights = data
+    labels, instances, slices, weights, offsets = data
     draws = _draws(scores, labels, slices, weights)
     alarms = {}
     pos = labels == 1
@@ -133,7 +204,7 @@ def _measure(directory, checkpoint, expected, signatures, data):
         raise ValueError(
             f"Bootstrap estimates differ from pooled metrics in {directory}"
         )
-    return report, draws, alarms
+    return report, draws, alarms, _ranking(scores, pos, offsets, recorded[0])
 
 
 def compare(candidate_dir, checkpoint_file, controls=CONTROLS):
@@ -149,7 +220,7 @@ def compare(candidate_dir, checkpoint_file, controls=CONTROLS):
         eligible=len(data[0]),
         positives=len(data[1]),
     )
-    current, draws, alarms = _measure(
+    current, draws, alarms, (contributions, scan_ap, ranking) = _measure(
         candidate_dir, checkpoint_file, expected, signatures, data
     )
     diag = current["native_class_diagnostics"]
@@ -158,8 +229,8 @@ def compare(candidate_dir, checkpoint_file, controls=CONTROLS):
         directory = Path(directory)
         if directory.name in paired:
             raise ValueError("Control directory names must be distinct")
-        old, previous, baseline = _measure(
-            directory, checkpoint, expected, signatures, data
+        old, previous, baseline, (prior_contributions, prior_scan_ap, prior_ranking) = (
+            _measure(directory, checkpoint, expected, signatures, data)
         )
         prior = old["native_class_diagnostics"]
         if any(diag[k] != prior[k] for k in ("vocabulary", "normal", "anomaly")):
@@ -168,6 +239,15 @@ def compare(candidate_dir, checkpoint_file, controls=CONTROLS):
             checkpoint=old["checkpoint"], score_sha256=old["score_sha256"], ceilings={}
         )
         result.update(_difference(draws, previous))
+        result["ranking"] = prior_ranking
+        result["scan_ap"] = dict(
+            wins=int((scan_ap > prior_scan_ap).sum()),
+            ties=int((scan_ap == prior_scan_ap).sum()),
+            losses=int((scan_ap < prior_scan_ap).sum()),
+        )
+        result["ap_by_control_budget"] = _ap_by_control_budget(
+            contributions, prior_contributions, baseline, result["ap"]["difference"]
+        )
         for denom, sets in alarms.items():
             exchanges = {
                 key: _exchange(ids, baseline[denom][key], key == "instances")
@@ -186,6 +266,7 @@ def compare(candidate_dir, checkpoint_file, controls=CONTROLS):
         checkpoint=current["checkpoint"],
         score_sha256=current["score_sha256"],
         vocabulary=diag["vocabulary"],
+        ranking=ranking,
         paired=paired,
     )
 
@@ -247,15 +328,12 @@ def cohorts(host, directories, model, checkpoint):
         name: np.empty(size, bool)
         for name in ("confident", "boundary", "sparse", "nearer_ray")
     }
+    confidence_min = 0.9
     variants, instance_ids, offsets = {}, [], [0]
-    if model.mode != "spatial_static":
-        raise ValueError("Controls require the primary readout")
     signatures = json.loads((directories[0] / "point-signatures.json").read_text())
     reference = json.loads((directories[0] / "result.json").read_text())
     if p.digest(checkpoint) != reference["checkpoint"]:
         raise ValueError("First directory must match the specified checkpoint")
-    cutoff = reference["ceilings"]["10000"]["threshold"]
-    evidence = {}
     if len(signatures) != len(scans):
         raise ValueError("Incomplete point signatures")
     offset = 0
@@ -272,8 +350,8 @@ def cohorts(host, directories, model, checkpoint):
         offsets.append(sl.stop)
         ids = raw["instance"][raw["targets"] == 1].astype(np.int32)
         instance_ids.append(np.where(ids > 0, (i + 1) * 65536 + ids, 0))
-        controls, witness = {}, {}
-        result = model.predict(obs, controls=controls, evidence=witness)
+        controls = {}
+        result = model.predict(obs, controls=controls)
         # All original return scores must agree bit for bit with prepare.py,
         # before masking or conversion to float32 for official point metrics.
         if (
@@ -281,46 +359,17 @@ def cohorts(host, directories, model, checkpoint):
             != signatures[i][0]
         ):
             raise ValueError(f"Paired replay differs in scan {i}")
-        # Attribute missed anomalies and false alarms using the exact winning
-        # template, without labels entering the model or its neighborhood.
-        positive = raw["targets"][rows] == 1
-        active = result["score"].cpu().numpy()[rows].astype(np.float32) > cutoff
-        contributions = witness["components"].cpu().numpy()[rows]
-        sources = witness["sources"].cpu().numpy()[rows]
-        category = witness["label"].cpu().numpy()[rows]
-        for name, mask in {
-            "hit": positive & active,
-            "miss": positive & ~active,
-            "false_alarm": ~positive & active,
-            "normal": ~positive & ~active,
-        }.items():
-            if name not in evidence:
-                evidence[name] = dict(
-                    points=0,
-                    component_sum=np.zeros(3),
-                    template_classes=np.zeros(model.classes + 1, np.int64),
-                    external=0,
-                    paired=0,
-                    native_winner=0,
-                )
-            group = evidence[name]
-            group["points"] += int(mask.sum())
-            group["component_sum"] += contributions[mask].sum(0)
-            group["template_classes"] += np.bincount(
-                category[mask] + 1, minlength=model.classes + 1
-            )
-            group["external"] += int((sources[mask, 0, 0] != 206).sum())
-            group["paired"] += int((sources[mask, 0, 1] != sources[mask, 1, 1]).sum())
-            group["native_winner"] += int(
-                (category[mask] == semantic[rows[mask]]).sum()
-            )
+        if i == 0:
+            variants = {name: np.empty(size, dtype=np.float32) for name in controls}
+        if not controls or controls.keys() != variants.keys():
+            raise ValueError(f"Inconsistent readout controls in scan {i}")
         for key, values in controls.items():
-            if i == 0:
-                variants[key] = np.empty(size, dtype=np.float32)
+            if values.shape != result["score"].shape:
+                raise ValueError(f"Control {key} changed the number of returns")
             variants[key][sl] = values.cpu().numpy()[rows]
         labels[sl], native[sl] = raw["targets"][rows], semantic[rows]
         masks["confident"][sl] = (
-            obs.logits.softmax(1).amax(1).cpu().numpy()[rows] >= 0.9
+            obs.logits.softmax(1).amax(1).cpu().numpy()[rows] >= confidence_min
         )
         masks["boundary"][sl], masks["sparse"][sl], masks["nearer_ray"][sl] = (
             _structure(obs.xyz, semantic, rows)
@@ -334,14 +383,6 @@ def cohorts(host, directories, model, checkpoint):
     if offset != size:
         raise ValueError("Incomplete replay")
     replay_seconds = time.perf_counter() - start
-    for group in evidence.values():
-        for k in ("component_sum", "template_classes"):
-            group[k] = group[k].tolist()
-    if (
-        evidence["hit"]["points"] != reference["ceilings"]["10000"]["detected"]
-        or evidence["false_alarm"]["points"] != reference["ceilings"]["10000"]["alarms"]
-    ):
-        raise ValueError("Primary alarms differ from original evaluation")
     for i, band in enumerate(("2.5-10", "10-20", "20-35", "35-50")):
         masks[f"range_m_{band}"] = bands == i
     pos = labels == 1
@@ -404,13 +445,37 @@ def cohorts(host, directories, model, checkpoint):
     contrasts = _contrasts(
         scores, variants, labels, np.concatenate(instance_ids), *_design(scans, offsets)
     )
+    # Restrict AP to the same high-confidence returns from already eligible
+    # scans. For coverage, keep each model's full-population strict cutoff.
+    confident = masks["confident"]
+    positive, predicted = pos[confident], native[confident]
+    high = {}
+    for name in ("primary", "appearance", "geometry", "no_geometry"):
+        if name != "primary" and name not in variants:
+            continue
+        values = (scores if name == "primary" else variants[name])[confident]
+        source = report if name == "primary" else contrasts[name]
+        active = values > source["ceilings"]["10000"]["threshold"]
+        false = active & ~positive
+        high[name] = dict(
+            AP=float(100 * _precision(values, positive)[2].mean())
+            if positive.any()
+            else None,
+            detected=int((active & positive).sum()),
+            false_alarms=int(false.sum()),
+            false_by_prediction=np.bincount(
+                predicted[false], minlength=len(groups)
+            ).tolist(),
+        )
     return dict(
         **expected,
         cohorts=population,
+        high_confidence=dict(
+            min_softmax=confidence_min, **population["confident"], models=high
+        ),
         predicted_classes=classes,
         runs=runs,
         reference=primary.name,
-        evidence=evidence,
         contrasts=contrasts,
         replay_seconds=replay_seconds,
         seconds=time.perf_counter() - start,
@@ -422,7 +487,7 @@ def cohorts(host, directories, model, checkpoint):
 def _contrasts(primary, variants, labels, instances, slices, weights):
     """Mechanism diagnostics on the same scans. No calibration or model selection."""
     positive = labels == 1
-    estimates = {"spatial_static": _draws(primary, labels, slices, weights)}
+    primary_draws = _draws(primary, labels, slices, weights)
     controls = {}
     reference = {}
     for denom in (10000, 1000, 100):
@@ -436,7 +501,7 @@ def _contrasts(primary, variants, labels, instances, slices, weights):
         metric = p.PointOODMetricsCalculator()
         metric.all_scores, metric.all_labels = [score], [labels]
         metrics = {k: float(v) for k, v in metric.compute_metrics().items()}
-        estimates[name] = _draws(score, labels, slices, weights)
+        estimates = _draws(score, labels, slices, weights)
         ceilings = {}
         for denom, (previous, prior) in reference.items():
             threshold = p.fpr_cutoff(score, labels, denom)
@@ -453,7 +518,7 @@ def _contrasts(primary, variants, labels, instances, slices, weights):
                 instances_vs_primary=_exchange(ids, prior, True),
             )
         if not np.allclose(
-            [v[0] for v in estimates[name].values()],
+            [v[0] for v in estimates.values()],
             [metrics["AP"], 100 * ceilings["10000"]["detected"] / len(instances)],
             rtol=0,
             atol=1e-9,
@@ -462,16 +527,9 @@ def _contrasts(primary, variants, labels, instances, slices, weights):
         controls[name] = dict(
             metrics=metrics,
             ceilings=ceilings,
+            paired={"primary": _difference(estimates, primary_draws)},
             changed=int(np.count_nonzero(score != primary)),
             score_sha256=hashlib.sha256(score).hexdigest(),
         )
         print(name, metrics, flush=True)
-    pairs = {k: ["spatial_static"] for k in variants}
-    pairs["shared"].extend(["independent", "separate_position", "static", "reversed"])
-    pairs["separate_position"].append("independent")
-    pairs["full"].extend(["shared", "spatial_reversed"])
-    for name, baselines in pairs.items():
-        controls[name]["paired"] = {
-            k: _difference(estimates[name], estimates[k]) for k in baselines
-        }
     return controls
