@@ -326,8 +326,16 @@ def cohorts(host, directories, model, checkpoint):
     bands = np.empty(size, np.uint8)
     masks = {
         name: np.empty(size, bool)
-        for name in ("confident", "boundary", "sparse", "nearer_ray")
+        for name in (
+            "confident",
+            "boundary",
+            "sparse",
+            "nearer_ray",
+            "no_close_joint",
+            "both_marginals_close_but_joint_far",
+        )
     }
+    usage = np.zeros(len(model.labels), dtype=np.int64)
     confidence_min = 0.9
     variants, instance_ids, offsets = {}, [], [0]
     signatures = json.loads((directories[0] / "point-signatures.json").read_text())
@@ -350,8 +358,8 @@ def cohorts(host, directories, model, checkpoint):
         offsets.append(sl.stop)
         ids = raw["instance"][raw["targets"] == 1].astype(np.int32)
         instance_ids.append(np.where(ids > 0, (i + 1) * 65536 + ids, 0))
-        controls = {}
-        result = model.predict(obs, controls=controls)
+        controls, evidence = {}, {}
+        result = model.predict(obs, controls=controls, evidence=evidence)
         # All original return scores must agree bit for bit with prepare.py,
         # before masking or conversion to float32 for official point metrics.
         if (
@@ -368,6 +376,15 @@ def cohorts(host, directories, model, checkpoint):
                 raise ValueError(f"Control {key} changed the number of returns")
             variants[key][sl] = values.cpu().numpy()[rows]
         labels[sl], native[sl] = raw["targets"][rows], semantic[rows]
+        # A high minimum implies every joint endpoint exceeds the fitted q99.
+        # This tests a property of the bank, not the true absence of a class.
+        far = (evidence["values"] > model.quantiles[:, 3]).cpu().numpy()[rows]
+        masks["no_close_joint"][sl] = far[:, 4]
+        masks["both_marginals_close_but_joint_far"][sl] = (
+            far[:, 4] & ~far[:, 1] & ~far[:, 2]
+        )
+        winners = evidence["witnesses"][:, 0].cpu().numpy()[rows] // 2
+        usage += np.bincount(winners, minlength=len(usage))
         masks["confident"][sl] = (
             obs.logits.softmax(1).amax(1).cpu().numpy()[rows] >= confidence_min
         )
@@ -469,6 +486,7 @@ def cohorts(host, directories, model, checkpoint):
         )
     return dict(
         **expected,
+        nearest_joint_template_counts=usage.tolist(),
         cohorts=population,
         high_confidence=dict(
             min_softmax=confidence_min, **population["confident"], models=high

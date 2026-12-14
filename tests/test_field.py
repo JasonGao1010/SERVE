@@ -87,6 +87,44 @@ class FieldTests(unittest.TestCase):
             self.assertTrue(grad.isfinite().all(), name)
             self.assertTrue(grad.abs().max() > 0, name)
 
+    def test_joint_witness_cannot_mix_two_different_endpoints(self):
+        # Template zero is a perfect match on each marginal separately.
+        # Only template one explains both modalities at the same endpoint.
+        a = torch.tensor(
+            [[[0.0], [9.0]], [[1.0], [2.0]], [[3.0], [4.0]], [[5.0], [6.0]]]
+        )
+        g = a.clone()
+        g[0] = a[0].flip(0)
+        x = torch.zeros(1, 1)
+        ia, ig, joint, pair = train.SERVE.retrieve(
+            x,
+            x,
+            (a, g),
+            None,
+            torch.tensor([0.5, 0.5]),
+            torch.tensor([0, 1, -1, 2]),
+            torch.tensor([0]),
+        )
+        self.assertEqual(ia.item(), 6)
+        self.assertEqual(ig.item(), 1)
+        self.assertEqual(joint[0, 0].item(), 2)
+        self.assertEqual(pair[0].tolist(), [[0, 2]])
+        self.assertTrue(pair[1].item())
+
+    def test_spatial_seed_includes_self_and_respects_metric_radii(self):
+        x = torch.tensor([1.0, 3.0, 9.0, 12.0], dtype=torch.double)
+        ids = torch.tensor([[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]])
+        dist = torch.tensor(
+            [[0.25, 1.0, 1.5], [0.25, 0.75, 1.25], [1.0, 0.75, 0.5], [1.5, 1.25, 0.5]]
+        )
+        median = self.model.pool(x, ids, dist, 0)
+        maximum = self.model.pool(median, ids, dist, 1)
+        self.assertEqual(median.tolist(), [3.0, 3.0, 6.0, 10.5])
+        self.assertEqual(maximum.tolist(), [3.0, 3.0, 6.0, 10.5])
+        self.assertEqual(
+            self.model.pool(x, ids, dist, 1).tolist(), [3.0, 3.0, 9.0, 12.0]
+        )
+
     @torch.no_grad()
     def test_save_and_native_output(self):
         with tempfile.TemporaryDirectory() as d:
