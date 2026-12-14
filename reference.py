@@ -225,8 +225,15 @@ def fit_support():
     fit.warmup()
     fit.fit_context()
     fit.fit_view_scale()
+    # The portable refit entry uses missing modules to decide what to fit.
+    # Unfitted conditional and shape tensors must not appear in this file.
+    intermediate = {
+        k: v
+        for k, v in fit.model.state_dict().items()
+        if not k.startswith(("conditional.", "fine_support."))
+    }
     with (p.ROOT / "intermediate.pt").open("xb") as stream:
-        torch.save(fit.model.state_dict(), stream)
+        torch.save(intermediate, stream)
     fit.fit_support(128, 64)
     fit.fit_fine_support()
     with (p.ROOT / "model.pt").open("xb") as stream:
