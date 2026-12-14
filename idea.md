@@ -1,8 +1,8 @@
 # Improving the original SERVE method
 
-I want to build on the completed SERVE paper and its implementation. The original paper sets out the scientific argument I want to develop further. Its implementation gives me a concrete way to trace how each design choice contributes to anomaly detection. Later models such as Reliability 207 provide comparison evidence.
+I want to build on the completed SERVE paper and its implementation. The original paper sets out the scientific argument I want to develop further. Its implementation gives me a concrete way to trace how each design choice contributes to anomaly detection.
 
-For each proposed change, start with the corresponding part of the paper. Explain what problem it solves, how the current implementation solves it, and where that approach falls short. Then describe the improvement and what evidence would show that it works.
+For each proposed change, start with the corresponding part of the paper. Explain what problem it solves, how the original implementation solves it, and where that approach falls short. Then describe the improvement and what evidence would show that it works.
 
 **Any hand-designed rule is open to revision. Before removing an implementation, demonstrate that its replacement preserves the discrimination it provides.**
 
@@ -67,13 +67,9 @@ Range, sampling density, occlusion, viewpoint, object boundaries and surface ori
 
 For the distant pedestrian, sparse returns may leave the shape unresolved. The model should learn to distinguish missing evidence from a visible contradiction. It should also learn when neighboring points support the same explanation and when they belong to another object across a boundary.
 
-### 7. Later models still depend on earlier detectors
+### 7. Strong initialization from normal observations
 
-On Dev-192, Reliability 207 reached **52.08% pooled AP** and detected **131 instances** under the strict budget. Direct Field reached 48.31% and 134 instances. Reliability 207 lost five previously detected instances and gained two. These [development results](results.tsv) make it important to track which detections survive alongside AP.
-
-The dependencies I want to eliminate include inherited detector weights, reference banks and metric spaces, supervision from old anomaly scores, preserved retrieval boundaries and constraints that reproduce earlier behavior.
-
-The new model should establish strong discrimination **before the first optimization update**, using only the frozen semantic host and real normal observations. Starting entirely at random is unacceptable. Independence also loses its value if it costs the capabilities we set out to preserve. Historical detectors remain useful for comparison.
+How can the frozen semantic host and real normal observations give the revised model strong discrimination before the first optimization update? The initialization should preserve the original method's ability to assess appearance and geometry separately and to test whether both support the same known class.
 
 ### 8. Training progress can diverge from OOD ranking
 
@@ -98,8 +94,8 @@ The paper should express the common decision mathematically and explain why each
 | The model can reject every known class | Unjustified rejection thresholds |
 | Spatial context can verify a local interpretation | Fixed spatial pooling |
 | Trust reflects observation quality | Empirical distance corrections and fixed gates |
-| Initial discrimination is strong and nonrandom | Dependence on an earlier anomaly detector |
+| Initial discrimination is strong and nonrandom | Fully random initialization |
 | Learning uses real normal observations | Anomaly teachers and synthetic anomalies |
 | Demonstrated detection performance survives | Accumulating corrective stages |
 
-The ambition is to exceed the existing detection performance while explaining how a single end-to-end model acquires these capabilities independently.
+The ambition is to improve on the original SERVE method's detection performance while explaining how a single end-to-end model acquires these capabilities independently.
