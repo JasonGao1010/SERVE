@@ -1,17 +1,44 @@
-"""STU data preparation, normal fitting populations and pooled validation metrics."""
+"""Fixed scan preparation, frozen semantic host and STU evaluation for ATG-Transformer."""
 
+import gzip
 import hashlib
 import json
+import math
 import os
-from pathlib import Path
-import time
+import random
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 import numpy as np
 import torch
-from dataclasses import dataclass, field
-import math
-import random
+from numba import njit
+from torch import nn
+from torch.nn import functional as F
+from vendor.litept.model import LitePT
 from vendor.stu.compute_point_level_ood import PointOODMetricsCalculator
+
+ROOT = Path(__file__).resolve().parent
+RUNS = ROOT / "assets/runs"
+DATA = RUNS / "data"
+STU = Path(os.environ.get("STU_ROOT", Path.home() / "Data/STU")).expanduser()
+CUDAL = Path(
+    os.environ.get("CUDAL_ROOT", Path.home() / "Data/Panoptic-CUDAL")
+).expanduser()
+SOURCES = (30, 31, 32, 36, 40, 41)
+TRAIN = (206, *SOURCES)
+THREADS = 4
+SEED = 0
+CLASSES = 19
+# Native file lengths and checksums only. No validation labels or eligibility here.
+STU_RECORDS = {
+    (s, f): (n, x, y)
+    for s, f, n, x, y in json.loads(
+        gzip.decompress((ROOT / "assets/stu.json.gz").read_bytes())
+    )
+}
+VALIDATION = sorted(key for key in STU_RECORDS if key[0] not in (201, 206))
 
 LABELS = {
     0: "unlabeled",
@@ -51,177 +78,6 @@ LABELS = {
     259: "moving-other-vehicle",
 }
 
-SOURCE_VERSION = "AJAE-V4-NS"
-
-MANIFEST_VERSION = "AJAE-V4-F240-R1"
-
-DATA_ROOT = Path(os.environ.get("STU_ROOT", Path.home() / "Data/STU")).expanduser().resolve()
-
-
-def readonly(values):
-    result = np.ascontiguousarray(values)
-    result.setflags(write=False)
-    return result
-
-
-def rigid(matrix):
-    """Check a source rigid transform at the original reader's file precision."""
-    if matrix.shape != (4, 4) or not np.isfinite(matrix).all():
-        raise ValueError("pose must be a finite 4 x 4 matrix")
-    if not np.allclose(matrix[3], (0, 0, 0, 1), atol=1e-9, rtol=0):
-        raise ValueError("invalid homogeneous row")
-    rotation = matrix[:3, :3]
-    if not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-3, rtol=1e-3):
-        raise ValueError("pose rotation is not orthonormal")
-    if not math.isclose(float(np.linalg.det(rotation)), 1, abs_tol=1e-3, rel_tol=1e-3):
-        raise ValueError("pose rotation determinant is not +1")
-
-
-@dataclass(frozen=True, slots=True)
-class Frame:
-    """Original file slots, optional truth and a sensor-to-world pose.
-
-    Only xyzi and the return selection belong to model input. Source identity,
-    pose and labels remain separate metadata for construction and supervision.
-    """
-
-    frame_id: int
-    xyzi: np.ndarray
-    pose: np.ndarray
-    labels: np.ndarray | None
-    sequence_id: int = 206
-    partition: str = "train"
-    actual: np.ndarray = field(init=False)
-    range_m: np.ndarray = field(init=False)
-    semantic: np.ndarray | None = field(init=False)
-    instance: np.ndarray | None = field(init=False)
-
-    def __post_init__(self):
-        if type(self.frame_id) is not int or self.frame_id < 0:
-            raise ValueError("frame_id must be a nonnegative integer")
-        if type(self.sequence_id) is not int or self.sequence_id < 0:
-            raise ValueError("sequence_id must be a nonnegative integer")
-        xyzi = np.asarray(self.xyzi)
-        if xyzi.dtype != np.float32 or xyzi.ndim != 2 or xyzi.shape[1] != 4:
-            raise TypeError("xyzi must be float32[N,4]")
-        if not np.isfinite(xyzi).all():
-            raise ValueError("xyzi contains nonfinite values")
-        pose = np.asarray(self.pose)
-        if pose.dtype != np.float64:
-            raise TypeError("pose must be float64[4,4]")
-        rigid(pose)
-        packed = None if self.labels is None else np.asarray(self.labels)
-        if packed is not None and (packed.dtype != np.uint32 or packed.shape != (len(xyzi),)):
-            raise TypeError("packed labels must be uint32[N] aligned with xyzi")
-        semantic = None if packed is None else (packed & 65535).astype(np.uint16)
-        instance = None if packed is None else (packed >> 16).astype(np.uint16)
-        # XYZ, not intensity or label, identifies an actual return. Never deduplicate.
-        for name, values in (
-            ("xyzi", xyzi.copy()),
-            ("pose", pose.copy()),
-            ("labels", None if packed is None else packed.copy()),
-            ("actual", np.any(xyzi[:, :3] != 0, axis=1)),
-            ("range_m", np.linalg.norm(xyzi[:, :3], axis=1)),
-            ("semantic", semantic),
-            ("instance", instance),
-        ):
-            object.__setattr__(self, name, None if values is None else readonly(values))
-
-    @property
-    def return_slots(self):
-        return np.flatnonzero(self.actual)
-
-
-def point_targets(frame):
-    """Return -1/0/1 for ignored/normal/anomalous points before frame selection."""
-    if frame.labels is None:
-        raise ValueError("supervision requires ground-truth labels")
-    labels = unified_labels(frame.labels)
-    valid = frame.actual & (frame.range_m >= 2.5) & (frame.range_m <= 50) & (labels != 0)
-    targets = np.full(len(frame.xyzi), -1, dtype=np.int8)
-    targets[valid] = (labels[valid] == 2).astype(np.int8)
-    return targets
-
-
-def unified_labels(packed):
-    """STU stores raw semantics in the low 16 bits; raw 1 is a valid inlier."""
-    raw = np.asarray(packed) & 65535
-    unknown = np.setdiff1d(np.unique(raw), list(LABELS))
-    if len(unknown):
-        raise ValueError(f"unrecognized raw STU semantic labels: {unknown.tolist()}")
-    return np.where(raw == 0, 0, np.where(raw == 2, 2, 1)).astype(np.uint8)
-
-
-def data_path(path):
-    path = Path(path)
-    return path if path.is_absolute() else DATA_ROOT / path
-
-
-def identity(value):
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
-    ).hexdigest()
-
-
-def write_json(path, value, *, indent=2):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    try:
-        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=indent, allow_nan=False) + "\n")
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def read_scan(scan, label=None, *, partition="val", expected=None, io_timing=None):
-    """Decode unchanged file slots; optionally measure file reads without decoding."""
-    scan = data_path(scan)
-    start = time.perf_counter()
-    raw_scan = scan.read_bytes()
-    read_seconds = time.perf_counter() - start
-    size = len(raw_scan)
-    if not size or size % 16:
-        raise ValueError(f"invalid XYZI byte length: {scan}")
-    xyzi = np.frombuffer(raw_scan, dtype="<f4").reshape(-1, 4)
-    packed = None
-    if label is not None:
-        label = data_path(label)
-        start = time.perf_counter()
-        raw_label = label.read_bytes()
-        read_seconds += time.perf_counter() - start
-        if len(raw_label) != len(xyzi) * 4:
-            raise ValueError(f"point/label count mismatch: {scan}")
-        packed = np.frombuffer(raw_label, dtype="<u4")
-        unified_labels(packed)
-    if expected is not None:
-        actual = (
-            hashlib.sha256(raw_scan).hexdigest(),
-            None if label is None else hashlib.sha256(raw_label).hexdigest(),
-        )
-        if actual != tuple(expected):
-            raise ValueError(f"STU observation changed after manifest creation: {scan}")
-    result = Frame(
-        int(scan.stem), xyzi, np.eye(4), packed, sequence_id=int(scan.parent.parent.name), partition=partition
-    )
-    if io_timing is not None:
-        io_timing["seconds"] = read_seconds
-    return result
-
-
-def load_manifest(path, kind):
-    value = json.loads(Path(path).read_text())
-    expected = value.pop("sha256")
-    if (
-        identity(value) != expected
-        or value["version"] not in (MANIFEST_VERSION, SOURCE_VERSION)
-        or value["kind"] != kind
-    ):
-        raise ValueError(f"invalid {kind} manifest identity: {path}")
-    value["sha256"] = expected
-    return value
-
-
 STU_NORMAL_SEMANTICS = {
     10: 0,
     252: 0,
@@ -254,95 +110,89 @@ STU_NORMAL_SEMANTICS = {
     80: 17,
     81: 18,
 }
+MAPPING = np.full(65536, -1, dtype=np.int8)
+for code, target in STU_NORMAL_SEMANTICS.items():
+    MAPPING[code] = target
 
 
-def read_normal_record(record):
-    if record["source"] != "normal_stu" or record["subset"] != "train":
-        raise ValueError("Expected a normal STU training frame")
-    buffers = {}
-    for key in ("scan", "label"):
-        content = data_path(record[key]).read_bytes()
-        expected = [
-            item[key + "_sha256"]
-            for item in (record, *record.get("normal_fine", ()))
-            if key + "_sha256" in item
-        ]
-        if expected:
-            actual_sha256 = hashlib.sha256(content).hexdigest()
-            if any(value != actual_sha256 for value in expected):
-                raise ValueError("normal annotation source file changed: " + key)
-        buffers[key] = content
-    # Decode the exact verified bytes; do not reopen a potentially replaced file.
-    raw = np.frombuffer(buffers["scan"], dtype="<f4").reshape(-1, 4)
-    label = np.frombuffer(buffers["label"], dtype="<u4")
-    if "native_slots" in record:
-        if record["scene"] != "201" or len(raw) != record["slots"] or len(raw) != len(label):
-            raise ValueError("Unexpected repeated-slot record")
-        raw, label = raw[-record["native_slots"] :], label[-record["native_slots"] :]
-    if not len(raw) or len(raw) != len(label) or not np.isfinite(raw).all():
-        raise ValueError("normal scan and point labels do not correspond")
-    unified_labels(label)
-    pose = np.asarray(record["pose"], dtype=np.float64)
-    rigid(pose)
-    label = label.astype(np.int64) & 65535
-    if np.any(label == 2):
-        raise ValueError("anomaly label entered normal-only training/development")
-    actual = np.any(raw[:, :3] != 0, axis=1)
-    xyzi = raw[actual, :4].copy()
-    label = label[actual]
-    # Only annotated classes with a host mapping provide fine-class supervision.
-    allowed = np.zeros((len(label), 19), dtype=bool)
-    mapping = {k: (v,) for k, v in STU_NORMAL_SEMANTICS.items()}
-    for key, values in mapping.items():
-        allowed[np.ix_(label == key, values)] = True
-    distance = np.linalg.norm(xyzi[:, :3], axis=1)
-    allowed[(distance < 2.5) | (distance > 50)] = False
-    result = dict(xyzi=xyzi, allowed=allowed, slots=np.flatnonzero(actual), slot_count=len(raw), pose=pose)
-    # Binary STU inliers may support learning and calibration even with no host class
-    # (e.g. other-object). Explicit anomalies were rejected before this mask.
-    result["normal"] = (label != 0) & (distance >= 2.5) & (distance <= 50)
-    return result
+def unified_labels(packed):
+    """STU stores raw semantics in the low 16 bits; raw 1 is a valid inlier."""
+    raw = np.asarray(packed) & 65535
+    unknown = np.setdiff1d(np.unique(raw), list(LABELS))
+    if len(unknown):
+        raise ValueError(f"unrecognized raw STU semantic labels: {unknown.tolist()}")
+    return np.where(raw == 0, 0, np.where(raw == 2, 2, 1)).astype(np.uint8)
 
 
-class Scans:
-    """Read real STU evaluation scans without changing their original point slots."""
-
-    def __init__(self):
-        manifest = screen_population()
-        self.manifest = manifest
-        self.records = manifest["records"]
-
-    def __len__(self):
-        return len(self.records)
-
-    def __getitem__(self, index):
-        record = self.records[index]
-        frame = read_scan(
-            record["scan"],
-            record["label"],
-            partition=self.manifest["kind"],
-            expected=(record["scan_sha256"], record["label_sha256"]),
+def write_json(path, value, *, indent=2):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    try:
+        temporary.write_text(
+            json.dumps(value, ensure_ascii=False, indent=indent, allow_nan=False) + "\n"
         )
-        targets = point_targets(frame)
-        observed = (
-            int(frame.actual.sum()),
-            int((targets == 0).sum()),
-            int((targets == 1).sum()),
-            len(frame.xyzi),
-        )
-        expected = tuple(record[k] for k in ("points", "normal", "anomaly", "slots"))
-        if observed != expected:
-            raise ValueError(f"decoded counts differ from manifest: {observed} != {expected}")
-        return dict(
-            xyzi=frame.xyzi[frame.actual].copy(),
-            slots=frame.return_slots,
-            targets=targets[frame.actual].copy(),
-            instance=frame.instance[frame.actual].copy(),
-            slot_count=len(frame.xyzi),
-            index=index,
-        )
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
+def seed_all(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def host_disk(destination="."):
+    from shutil import disk_usage
+
+    volume = Path(destination).resolve()
+    while not volume.exists():
+        volume = volume.parent
+    local_free = disk_usage(volume).free
+    if "microsoft" in Path("/proc/sys/kernel/osrelease").read_text().lower():
+        shell = "/mnt/c/Program Files/PowerShell/7/pwsh.exe"
+        free = subprocess.check_output(
+            [
+                shell,
+                "-NoProfile",
+                "-Command",
+                "(Get-Volume -DriveLetter E).SizeRemaining",
+            ],
+            text=True,
+        )
+        return {"SizeRemaining": min(local_free, int(free.strip()))}
+    return {"SizeRemaining": local_free}
+
+
+def disk_check(remaining_peak=0, destination="."):
+    disk = host_disk(destination)
+    if disk["SizeRemaining"] < 10_000_000_000 + remaining_peak:
+        raise RuntimeError(
+            f"Output volume remaining {disk['SizeRemaining']} bytes cannot cover "
+            f"{remaining_peak} more bytes and the fixed 10 GB reserve"
+        )
+    return disk
+
+
+def digest(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def configure_runtime():
+    from threadpoolctl import threadpool_limits
+
+    threadpool_limits(limits=THREADS)
+    seed_all(SEED)
+    torch.set_num_threads(THREADS)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+
+
+# Frozen semantic input -------------------------------------------------------
 GRID_SIZE = 0.05
 
 
@@ -351,8 +201,14 @@ def voxelize(xyzi, *, rng=None, lattice_phase=0.0, origin_alignment=1):
     xyzi = np.asarray(xyzi)
     if xyzi.dtype != np.float32 or xyzi.ndim != 2 or xyzi.shape[1] != 4:
         raise ValueError("input must be float32[N,4]")
-    if not len(xyzi) or not np.isfinite(xyzi).all() or np.any(~np.any(xyzi[:, :3] != 0, axis=1)):
-        raise ValueError("voxelization requires finite real returns, with no empty ray slots")
+    if (
+        not len(xyzi)
+        or not np.isfinite(xyzi).all()
+        or np.any(~np.any(xyzi[:, :3] != 0, axis=1))
+    ):
+        raise ValueError(
+            "voxelization requires finite real returns, with no empty ray slots"
+        )
     if not np.isfinite(lattice_phase) or not 0 <= lattice_phase < 1:
         raise ValueError("lattice phase must lie in [0, 1)")
     if (
@@ -363,7 +219,9 @@ def voxelize(xyzi, *, rng=None, lattice_phase=0.0, origin_alignment=1):
         raise ValueError("origin alignment must be a positive power of two")
     # Phase moves cell boundaries, not physical coordinates. Half a cell gives
     # nearest-cell grouping except for the explicit floor tie convention.
-    grid = np.floor(xyzi[:, :3].astype(np.float64) / GRID_SIZE - lattice_phase).astype(np.int64)
+    grid = np.floor(xyzi[:, :3].astype(np.float64) / GRID_SIZE - lattice_phase).astype(
+        np.int64
+    )
     # Stable grouping preserves original point identities, including multiple returns.
     order = np.lexsort((grid[:, 2], grid[:, 1], grid[:, 0]))
     ordered_grid = grid[order]
@@ -388,9 +246,13 @@ def voxelize(xyzi, *, rng=None, lattice_phase=0.0, origin_alignment=1):
         order=torch.from_numpy(order),
         pointer=torch.from_numpy(pointer),
         offset=torch.from_numpy(
-            ((xyzi[:, :3].astype(np.float64) - (grid + 0.5 + lattice_phase) * GRID_SIZE) / GRID_SIZE).astype(
-                np.float32
-            )
+            (
+                (
+                    xyzi[:, :3].astype(np.float64)
+                    - (grid + 0.5 + lattice_phase) * GRID_SIZE
+                )
+                / GRID_SIZE
+            ).astype(np.float32)
         ),
     )
 
@@ -404,151 +266,6 @@ def to_device(sample, device):
         else v
         for k, v in sample.items()
     }
-
-
-def screen_population():
-    """The exact historically selected Dev-192 records, including original source indices."""
-    manifest = load_manifest(VALIDATION, "val")
-    if manifest["sha256"] != "d35b91ae3322e29f5657310ea1032a00ae465431918183955aa6d010591fe0cf":
-        raise ValueError("Dev-192 identity changed")
-    return manifest
-
-
-def seed_all(seed):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-
-def host_disk(destination="."):
-    from shutil import disk_usage
-
-    volume = Path(destination).resolve()
-    while not volume.exists():
-        volume = volume.parent
-    local_free = disk_usage(volume).free
-    if "microsoft" in Path("/proc/sys/kernel/osrelease").read_text().lower():
-        shell = "/mnt/c/Program Files/PowerShell/7/pwsh.exe"
-        free = subprocess.check_output(
-            [shell, "-NoProfile", "-Command", "(Get-Volume -DriveLetter E).SizeRemaining"], text=True
-        )
-        return {"SizeRemaining": min(local_free, int(free.strip()))}
-    return {"SizeRemaining": local_free}
-
-
-def disk_check(remaining_peak=0, destination="."):
-    disk = host_disk(destination)
-    if disk["SizeRemaining"] < 10_000_000_000 + remaining_peak:
-        raise RuntimeError(
-            f"Output volume remaining {disk['SizeRemaining']} bytes cannot cover "
-            f"{remaining_peak} more bytes and the fixed 10 GB reserve"
-        )
-    return disk
-
-
-ROOT = Path(__file__).resolve().parent
-SEED = 206
-THREADS = 4
-VALIDATION = ROOT / "data/dev-192.json"
-COVERAGE = ROOT / "data/normal.json.gz"
-CAL_FRAMES = (np.arange(32) * 2 + 1) * 682 // 64
-AP_TARGET = 70.0  # Official pooled AP, in percent; higher is better.
-
-
-def digest(path):
-    with Path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def normal_populations():
-    """Return (source index, record) for fit/probe and the temporal 201 calibration sample."""
-    import gzip
-
-    with gzip.open(COVERAGE) as stream:
-        rows = json.load(stream)
-    if identity(rows) != "ca6848fa337ed07f458cea83298ba5826effac02034e4a67f0e2e7f2e495f36b":
-        raise ValueError("Normal source records changed")
-    fit, cal = (
-        [r for r in rows if r["source"] == "normal_stu" and r["scene"] == seq] for seq in ("206", "201")
-    )
-    if (
-        [r["frame"] for r in fit] != list(range(350))
-        or [r["frame"] for r in cal] != list(range(682))
-        or {r["scan_sha256"] for r in fit} & {r["scan_sha256"] for r in cal}
-    ):
-        raise ValueError("Normal population changed")
-    return (
-        [(i, r) for i, r in enumerate(fit) if i % 10 != 9],
-        [(i, r) for i, r in enumerate(fit) if i % 10 == 9],
-        [cal[i] for i in CAL_FRAMES],
-    )
-
-
-def normal_queries(frame_index, raw):
-    """Select the fixed 4,096 binary inlier queries in observed-return order.
-
-    raw["allowed"][rows] separately supplies any mapped fine-class targets.
-    Keep unmapped rows in normal support losses, with no fine-class target.
-    """
-    eligible = np.flatnonzero(raw["normal"])
-    return np.sort(np.random.default_rng([SEED, frame_index]).choice(eligible, 4096, replace=False))
-
-
-@dataclass(frozen=True)
-class SensorSpec:
-    beam_count: int | None = None
-    vertical_angles_deg: tuple[float, ...] | None = None
-    vertical_fov_deg: tuple[float, float] | None = None
-    ring_ids: np.ndarray | None = None
-
-
-@dataclass(frozen=True)
-class PointObservations:
-    """Observed metric returns, original slot IDs and native, point-aligned host outputs."""
-
-    xyz: np.ndarray
-    ids: np.ndarray
-    features: torch.Tensor
-    logits: torch.Tensor
-    vocabulary: tuple[str, ...]
-    intensity: np.ndarray | None = None
-    sensor: SensorSpec = field(default_factory=SensorSpec)
-
-    def metric_returns(self):
-        """Raw metric XYZ and remission for an independent physical encoder.
-
-        XYZ, slot order and native outputs are unchanged. A missing remission
-        channel is represented by zero and remains identifiable via intensity.
-        """
-        remission = self.intensity if self.intensity is not None else np.zeros(len(self.ids), np.float32)
-        return np.column_stack((self.xyz, remission))
-
-    def __post_init__(self):
-        n = len(self.xyz)
-        if (
-            self.xyz.shape != (n, 3)
-            or self.ids.shape != (n,)
-            or len(np.unique(self.ids)) != n
-            or self.features.ndim != 2
-            or len(self.features) != n
-            or self.logits.shape != (n, len(self.vocabulary))
-            or (self.intensity is not None and self.intensity.shape != (n,))
-            or (self.sensor.ring_ids is not None and self.sensor.ring_ids.shape != (n,))
-        ):
-            raise ValueError("Invalid point alignment, semantic vocabulary or sensor metadata")
-
-
-def adapted_observations(provider, xyzi, ids, sensor=None):
-    """Expose the deployed frozen host output through the common point interface."""
-    feature, logits = provider(xyzi)
-    vocabulary = tuple(
-        LABELS[k] for k in (10, 11, 15, 18, 20, 30, 31, 32, 40, 44, 48, 49, 50, 51, 70, 71, 72, 80, 81)
-    )
-    return PointObservations(
-        xyzi[:, :3], ids, feature, logits, vocabulary, xyzi[:, 3], sensor or SensorSpec()
-    )
 
 
 def complementary_view(sample):
@@ -568,14 +285,12 @@ def complementary_view(sample):
     return to_device(view, sample["xyzi"].device)
 
 
-from torch import nn
-from torch.nn import functional as F
-from vendor.litept.model import LitePT
-
-
 def mlp(inputs, hidden, outputs):
     return nn.Sequential(
-        nn.Linear(inputs, hidden), nn.LayerNorm(hidden, eps=1e-5), nn.GELU(), nn.Linear(hidden, outputs)
+        nn.Linear(inputs, hidden),
+        nn.LayerNorm(hidden, eps=1e-5),
+        nn.GELU(),
+        nn.Linear(hidden, outputs),
     )
 
 
@@ -614,7 +329,9 @@ class FrozenHost(nn.Module):
                 feat=sample["voxel_xyzi"],
                 grid_coord=sample["grid"],
                 grid_size=GRID_SIZE,
-                offset=torch.tensor([len(sample["grid"])], device=sample["xyzi"].device),
+                offset=torch.tensor(
+                    [len(sample["grid"])], device=sample["xyzi"].device
+                ),
             )
         )
         return point.feat[sample["inverse"]]
@@ -622,7 +339,9 @@ class FrozenHost(nn.Module):
     def appearance_features(self, sample, backbone_features):
         """Apply the trainable appearance head to this scan's aligned backbone features."""
         xyzi = sample["xyzi"]
-        detail = self.detail(torch.cat((xyzi[:, :3] / 50, xyzi[:, 3:4], sample["offset"]), -1))
+        detail = self.detail(
+            torch.cat((xyzi[:, :3] / 50, xyzi[:, 3:4], sample["offset"]), -1)
+        )
         return self.embedding(torch.cat((backbone_features, detail), -1))
 
     def features(self, sample):
@@ -630,7 +349,9 @@ class FrozenHost(nn.Module):
 
     def prototype_distances(self, features):
         """Mean squared feature distance to each of the original 19×4 centers."""
-        centers = F.normalize(self.queries[:, None] + self.appearance_modes, dim=-1) * (48**0.5)
+        centers = F.normalize(self.queries[:, None] + self.appearance_modes, dim=-1) * (
+            48**0.5
+        )
         centers = centers.flatten(0, 1)
         distance = (
             features.square().sum(-1, keepdim=True)
@@ -654,306 +375,525 @@ class FrozenHost(nn.Module):
         return feature, -torch.where(use[:, None], second, energy)
 
 
-def research_objective(metrics):
-    """Fixed scalar objective. Architecture and supervision are separate mandatory gates."""
-    ap = float(metrics["AP"])
-    if not math.isfinite(ap) or not 0 <= ap <= 100:
-        raise ValueError("Invalid pooled AP")
-    return dict(name="AP", direction="maximize", value=ap, target=AP_TARGET,
-                gap=max(0.0, AP_TARGET - ap), numerical_target_met=ap >= AP_TARGET)
+# Data identities and supervision -------------------------------------------
 
 
-def fpr_cutoff(scores, labels, denominator=100):
-    normal = scores[labels == 0]
-    pivot = len(normal) - len(normal) // denominator - 1
-    normal.partition(pivot)
-    return normal[pivot]
+def frames(sequence):
+    if sequence in (201, 206):
+        return sorted(f for s, f in STU_RECORDS if s == sequence)
+    if sequence not in (*SOURCES, 34):
+        raise ValueError("Unrecognized scan sequence")
+    return range(2188 if sequence == 41 else 2500)
 
 
-def sequence_ap(scores, labels, slices, weights):
-    """Exact pooled AP for resampled sequences, grouping tied anomaly thresholds before accumulation."""
-    thresholds = np.unique(scores[labels == 1])
-    pos, total = [], []
-    for group in slices:
-        x, y = scores[group], labels[group]
-        pos.append(np.bincount(np.searchsorted(thresholds, x[y == 1]), minlength=len(thresholds))[::-1])
-        total.append((len(x) - np.searchsorted(np.sort(x), thresholds))[::-1])
-    increments = weights @ np.asarray(pos, dtype=float)
-    counts = weights @ np.asarray(total, dtype=float)
-    precision = np.divide(increments.cumsum(axis=1), counts, out=np.zeros_like(counts), where=counts > 0)
-    return 100 * (increments * precision).sum(axis=1) / increments.sum(axis=1)
+def fold(sequence, frame):
+    if sequence not in TRAIN:
+        raise ValueError("Holdout sequences cannot enter training")
+    return int(frame >= 224) if sequence == 206 else int(sequence in (31, 32, 41))
 
 
-def resampled_strict_recall(scores, labels, slices, weights):
-    """Exact 0.01% ceiling in every sequence bootstrap draw, including cutoff ties."""
-    normals = [scores[g][labels[g] == 0] for g in slices]
-    positives = [np.sort(scores[g][labels[g] == 1]) for g in slices]
-    sizes = np.asarray([len(v) for v in normals])
-    budgets = (weights @ sizes).astype(np.int64) // 10000
-    # A represented sequence can contribute at most the whole draw's budget.
-    # Retaining that many top returns plus the pivot covers every feasible cutoff.
-    tails = []
-    for values in normals:
-        take = min(len(values), int(budgets.max()) + 1)
-        tails.append(np.sort(np.partition(values, len(values) - take)[-take:]))
-    thresholds = np.unique(np.concatenate(tails))
-    counts = np.stack([len(v) - np.searchsorted(v, thresholds, side="right") for v in tails])
-    lo = np.zeros(len(weights), dtype=np.int64)
-    hi = np.full_like(lo, len(thresholds) - 1)
-    while np.any(lo < hi):
-        mid = (lo + hi) // 2
-        alarms = (counts[:, mid].T * weights).sum(1)
-        hi = np.where(alarms <= budgets, mid, hi)
-        lo = np.where(alarms > budgets, mid + 1, lo)
-    detected = np.stack([len(v) - np.searchsorted(v, thresholds[lo], side="right") for v in positives])
-    return 100 * (detected.T * weights).sum(1) / (weights @ np.asarray([len(v) for v in positives]))
+def read_bytes(sequence, frame, labels=False):
+    stu = (sequence, frame) in STU_RECORDS
+    parent = STU / ("train" if sequence in (201, 206) else "val") if stu else CUDAL
+    name = f"labels/{frame:06}.label" if labels else f"velodyne/{frame:06}.bin"
+    path = parent / str(sequence) / name
+    data = path.read_bytes()
+    if stu:
+        size, scan_hash, label_hash = STU_RECORDS[sequence, frame]
+        if len(data) != size * (4 if labels else 16) or hashlib.sha256(
+            data
+        ).hexdigest() != (label_hash if labels else scan_hash):
+            raise ValueError(f"STU native record changed: {path}")
+    return data
 
 
-def check_inference_path(scan):
-    """Protect labeled development boundaries when the CLI is given an STU scan."""
-    scan = scan.resolve()
-    if not scan.is_relative_to(DATA_ROOT):
-        return
-    relative = str(scan.relative_to(DATA_ROOT))
-    if relative.startswith("val/"):
-        allowed = {r["scan"] for r in screen_population()["records"]}
-    elif relative.startswith("train/"):
-        fit, probe, cal = normal_populations()
-        allowed = {r["scan"] for _, r in fit + probe} | {r["scan"] for r in cal}
+def decode(x):
+    if not len(x) or not np.isfinite(x).all():
+        raise ValueError("Invalid XYZI scan")
+    return np.flatnonzero(np.any(x[:, :3] != 0, axis=1))
+
+
+def in_range(x):
+    r = np.linalg.norm(x[:, :3], axis=1)
+    return (r >= 2.5) & (r <= 50)
+
+
+def normal_scan(sequence, frame):
+    """Resolve exports before supervision. Host and angular context see every return."""
+    if sequence not in (*TRAIN, 201, 34) or frame not in frames(sequence):
+        raise ValueError("Invalid normal scan")
+    raw = read_bytes(sequence, frame)
+    annotation = read_bytes(sequence, frame, True)
+    x = np.frombuffer(raw, "<f4").reshape(-1, 4)
+    y = np.frombuffer(annotation, "<u4")
+    if len(x) != len(y):
+        raise ValueError("Scan and target lengths differ")
+    start = 0
+    if sequence in (201, 206):
+        start = len(x) - 131072
+        if (
+            start < 0
+            or (sequence == 206 and start)
+            or np.any(unified_labels(y[start:]) == 2)
+        ):
+            raise ValueError("Invalid normal STU export")
     else:
-        allowed = set()
-    if relative not in allowed:
-        raise ValueError("Scan falls outside the permitted STU populations")
+        half = len(x) // 2
+        if len(x) % 2 == 0 and np.array_equal(x[:half, :3], x[half:, :3]):
+            a, b = x[:half, 3] * 4000, x[half:, 3] * 3500
+            if not (
+                np.array_equal(y[:half], y[half:])
+                and np.allclose(a, a.round(), rtol=0, atol=0.001)
+                and np.allclose(b, a.round(), rtol=0, atol=0.001)
+            ):
+                raise ValueError("Conflicting CUDAL duplicate")
+            start = half
+    slots = decode(x[start:]) + start
+    xyzi = x[slots]
+    packed = y[slots]
+    labels = MAPPING[packed & 65535]
+    labels[~in_range(xyzi)] = -1
+    # The released CUDAL training set has no residual in-range equal XYZ.
+    # Check this before admitting observations, including at transfer time.
+    if sequence not in (201, 206):
+        idx = np.flatnonzero(in_range(xyzi))
+        order = idx[np.argsort(xyzi[idx, 0])]
+        tie = xyzi[order[1:], 0] == xyzi[order[:-1], 0]
+        if tie.any():
+            rows = order[np.r_[tie, False] | np.r_[False, tie]]
+            _, inverse, counts = np.unique(
+                xyzi[rows, :3], axis=0, return_counts=True, return_inverse=True
+            )
+            labels[rows[counts[inverse.ravel()] > 1]] = -1
+    source = hashlib.sha256(x[start:]).hexdigest()
+    return (
+        xyzi,
+        slots,
+        labels,
+        packed >> 16,
+        source,
+        hashlib.sha256(annotation).hexdigest(),
+        start,
+    )
 
 
-def configure_runtime():
-    from threadpoolctl import threadpool_limits
+def pair_keys(c, instance):
+    return c.astype(np.int64) * 65536 + instance
 
-    threadpool_limits(limits=THREADS)
-    seed_all(SEED)
-    torch.set_num_threads(THREADS)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
+
+def held_out_pairs():
+    """Crossing STU instance pairs stay in enrollment only. Build from full scans."""
+
+    def inventory(frame):
+        _, _, c, instance, *_ = normal_scan(206, frame)
+        use = (c >= 0) & (instance > 0)
+        return np.unique(pair_keys(c[use], instance[use])), np.unique(c[c >= 0])
+
+    keys, groups = [set(), set()], [set(), set()]
+    with ThreadPoolExecutor(4) as pool:
+        for frame, (pairs, cls) in enumerate(pool.map(inventory, frames(206))):
+            d = fold(206, frame)
+            keys[d].update(pairs)
+            groups[d].update(cls)
+    crossed = sorted(keys[0] & keys[1])
+    # The source release has no motorcycle or motorcyclist points in either fold.
+    # Verify support against the complete inventory after preparation.
+    if (
+        len(crossed) != 21
+        or groups[0] - groups[1] != {2, 7}
+        or groups[1] - groups[0] != {4}
+    ):
+        raise ValueError(
+            f"Unexpected target support: {len(crossed)} crossings, {groups}"
+        )
+    return np.asarray(crossed)
+
+
+# Ray measurements -----------------------------------------------------------
+PITCH = 2 * np.pi / 1024
+OFFSETS = np.asarray(
+    [
+        (w * i, w * j, w)
+        for w in (1, 3, 9)
+        for j in (-1, 0, 1)
+        for i in (-1, 0, 1)
+        if i or j
+    ]
+)
+
+
+@njit(nogil=True)
+def ray_neighbors(angles, ids):
+    """Cell index in pitch units. Search half-open squares and break ties by file order."""
+    heads = np.full((513, 1024), -1, np.int32)
+    link = np.empty(len(angles), np.int32)
+    for j in range(len(angles)):
+        col = math.floor(angles[j, 0]) % 1024
+        row = math.floor(angles[j, 1]) + 256
+        link[j] = heads[row, col]
+        heads[row, col] = j
+    result = np.full((len(ids), 24), -1, np.int32)
+    for k, i in enumerate(ids):
+        for t in range(24):
+            x = angles[i, 0] + OFFSETS[t, 0]
+            y = angles[i, 1] + OFFSETS[t, 1]
+            h = 0.5 * OFFSETS[t, 2]
+            best = np.inf
+            winner = -1
+            # On wide cells a winner strictly inside the unit disk rules out
+            # every bin beyond the first search. Otherwise inspect all bins.
+            for step in range(2 if h > 1 else 1):
+                r = 1.0 if h > 1 and step == 0 else h
+                for by in range(
+                    max(-256, math.floor(y - r)), min(257, math.floor(y + r) + 1)
+                ):
+                    for bx in range(math.floor(x - r), math.floor(x + r) + 1):
+                        j = heads[by + 256, bx % 1024]
+                        while j >= 0:
+                            dx = angles[j, 0] - x
+                            if dx < -512:
+                                dx += 1024
+                            if dx >= 512:
+                                dx -= 1024
+                            dy = angles[j, 1] - y
+                            if -h <= dx < h and -h <= dy < h:
+                                cost = dx * dx + dy * dy
+                                if cost < best or (cost == best and j < winner):
+                                    best, winner = cost, j
+                            j = link[j]
+                if best < 1:
+                    break
+            result[k, t] = winner
+    return result
+
+
+def angular_index(x, ids):
+    xyz = x[:, :3].astype(np.float64)
+    angles = (
+        np.column_stack(
+            (
+                np.arctan2(xyz[:, 1], xyz[:, 0]),
+                np.arctan2(xyz[:, 2], np.hypot(xyz[:, 0], xyz[:, 1])),
+            )
+        )
+        / PITCH
+    )
+    return angles, ray_neighbors(angles, ids)
+
+
+def measurements(x, ids, angles, neighbors, domain, *, context=True):
+    """Return A/G on exactly the same rays. H excludes both inner responses."""
+    xyz = x[:, :3].astype(np.float64)
+    intensity = x[:, 3].astype(np.float64)
+    r = np.linalg.norm(xyz, axis=1)
+    unit = xyz / r[:, None]
+    visible = neighbors >= 0
+    j = np.maximum(neighbors, 0)
+    i = ids[:, None]
+    gap = r[i] * np.linalg.norm(unit[j] - unit[i], axis=2)
+    slope = np.where(visible, (r[j] - r[i]) / np.maximum(gap, 1e-9), 0.0)
+    inner = j[:, :16]
+    contrast = (intensity[inner] - intensity[i]) / (
+        np.abs(intensity[inner]) + np.abs(intensity[i]) + 1e-8
+    )
+    patch = np.stack((np.where(visible[:, :16], contrast, 0.0), slope[:, :16]), 1)
+    state = np.where(visible[:, 16:], np.abs(slope[:, 16:]) >= 2, 2).astype(np.uint8)
+    data = dict(patch=patch, mask=visible[:, :16], state=state, radius=r[ids])
+    if context:
+        delta = angles[j] - angles[i]
+        delta[:, :, 0] = (delta[:, :, 0] + 512) % 1024 - 512
+        delta *= PITCH
+        grid = xyz[ids] / GRID_SIZE
+        offset = grid - np.floor(grid) - 0.5
+        rays = np.concatenate(
+            (visible[:, :16, None], delta[:, :16] * visible[:, :16, None]), 2
+        )
+        data["h"] = np.column_stack(
+            (
+                r[ids],
+                unit[ids],
+                offset,
+                np.full(len(i), domain),
+                rays.reshape(len(i), 48),
+            )
+        )
+        outer = j[:, 16:]
+        data["outer"] = (
+            np.concatenate(
+                (xyz[outer] - xyz[i], delta[:, 16:], intensity[outer, None]), 2
+            )
+            * visible[:, 16:, None]
+        )
+    return data
+
+
+def sample_frame(sequence, frame, crossed):
+    x, slots, c, instance, source, label, start = normal_scan(sequence, frame)
+    domain = int(sequence != 206)
+    d = fold(sequence, frame)
+    cap = 128 if domain else 512
+    draws = []
+    counts = np.bincount(c[c >= 0], minlength=CLASSES)
+    for group in np.flatnonzero(counts):
+        members = np.flatnonzero(c == group)
+        rng = np.random.default_rng([SEED, domain, sequence, frame, group])
+        draws.append(rng.choice(members, size=min(len(members), cap), replace=False))
+    ids = np.sort(np.concatenate(draws))
+    query = c >= 0
+    if not domain:
+        query &= ~np.isin(pair_keys(c, instance), crossed)
+        query &= (c != 2) & (c != 7)
+    weights = counts[c[ids]] / np.minimum(counts[c[ids]], cap)
+    angles, neighbors = angular_index(x, ids)
+    data = measurements(x, ids, angles, neighbors, domain)
+    data.update(
+        frame=np.full(len(ids), frame, np.int32),
+        slot=slots[ids].astype(np.int32),
+        group=c[ids],
+        weight=weights,
+        query=query[ids],
+    )
+    stats = dict(
+        sequence=sequence,
+        frame=frame,
+        fold=d,
+        source=source,
+        labels=label,
+        offset=start,
+        mapped=counts.tolist(),
+        eligible=int(query.sum()),
+        rows=len(ids),
+    )
+    return x, ids, data, stats
 
 
 @torch.inference_mode()
-def evaluate(model, checkpoint, output, parent=None):
-    """Score real scans, retaining original return order for every paired comparison."""
-    import resource
-    from threadpoolctl import threadpool_limits
+def center_features(host, x, ids):
+    feature, score = host(x)
+    index = torch.as_tensor(ids, device=feature.device)
+    center = torch.cat((score[index], feature[index]), 1).cpu().numpy()
+    if center.shape != (len(ids), 91) or not np.isfinite(center).all():
+        raise ValueError("Invalid frozen host output")
+    return np.column_stack((center, x[ids, 3]))
 
-    if output.exists():
-        raise FileExistsError(output)
-    start = time.perf_counter()
-    model.eval()
-    host = FrozenHost()
-    scans = Scans()
-    samples = sum(r["normal"] + r["anomaly"] for r in scans.records)
-    disk_check(samples * 4 + 2_000_000, output)
-    output.mkdir(parents=True, exist_ok=False)
-    scores = np.lib.format.open_memmap(output / "scores.npy", mode="w+", dtype="<f4", shape=(samples,))
-    labels = np.empty(samples, np.int8)
-    instances = np.empty(samples, np.int32)
-    native_class = np.empty(samples, np.int32)
-    prior = None
-    parent_signatures = None
-    vocabulary = None
-    if parent:
-        parent_report = json.loads((parent / "result.json").read_text())
-        if (
-            parent_report["population"] != scans.manifest["sha256"]
-            or parent_report["host"] != HOST_SHA
-            or digest(parent / "scores.npy") != parent_report["score_sha256"]
-        ):
-            raise ValueError("Paired parent scores or population changed")
-        prior = np.load(parent / "scores.npy", mmap_mode="r")
-        if prior.shape != scores.shape:
-            raise ValueError("Invalid parent score count")
-        parent_signatures = json.loads((parent / "point-signatures.json").read_text())
-        if len(parent_signatures) != len(scans):
-            raise ValueError("Incomplete parent point signatures")
 
-    def predict(raw):
-        obs = adapted_observations(host, raw["xyzi"], raw["slots"])
-        # Capture native outputs before invoking the candidate, including against in-place edits.
-        native_logits = obs.logits.clone()
-        native_semantic = native_logits.argmax(1)
-        native_slots = obs.ids.copy()
-        nonlocal vocabulary
-        if vocabulary is None:
-            vocabulary = obs.vocabulary
-        elif vocabulary != obs.vocabulary:
-            raise ValueError("Native vocabulary changed")
-        result = model.predict(obs)
-        if (
-            not np.array_equal(result["slots"], native_slots)
-            or not np.array_equal(obs.ids, native_slots)
-            or not torch.equal(result["logits"], native_logits)
-            or not torch.equal(obs.logits, native_logits)
-            or not torch.equal(result["semantic"], native_semantic)
-        ):
-            raise ValueError("Prediction changed native semantics or return order")
-        values = result["score"].cpu().numpy()
-        if values.shape != raw["slots"].shape or not np.isfinite(values).all():
-            raise ValueError("Invalid anomaly scores")
-        return values, result
-
-    calibration = []
-    for record in normal_populations()[2]:
-        raw = read_normal_record(record)
-        calibration.append(predict(raw)[0][raw["normal"]])
-    halves = [np.concatenate(calibration[j::2]) for j in (0, 1)]
-    normal = np.concatenate(halves)
-    threshold = np.quantile(normal, 0.99, method="higher")
-    cal = dict(
-        points=len(normal),
-        sampled_q99=float(threshold),
-        sampled_fpr=float((normal > threshold).mean()),
-        opposite_fpr=[
-            float((halves[1 - j] > np.quantile(block, 0.99, method="higher")).mean())
-            for j, block in enumerate(halves)
-        ],
-    )
-    calibration_seconds = time.perf_counter() - start
-    offsets = [0]
-    signatures = []
-    prediction_seconds = 0.0
-    for i, raw in enumerate(scans):
-        before = time.perf_counter()
-        value, result = predict(raw)
-        prediction_seconds += time.perf_counter() - before
-        signatures.append(
-            [
-                hashlib.sha256(np.ascontiguousarray(x)).hexdigest()
-                for x in (
-                    value,
-                    result["logits"].cpu().numpy(),
-                    raw["slots"],
-                    result["semantic"].cpu().numpy(),
-                )
-            ]
-        )
-        if parent_signatures is not None and signatures[-1][1:] != parent_signatures[i][1:]:
-            raise ValueError("Native outputs or slot signatures differ from paired parent")
-        keep = raw["targets"] >= 0
-        offsets.append(offsets[-1] + int(keep.sum()))
-        sl = slice(offsets[-2], offsets[-1])
-        scores[sl], labels[sl] = value[keep], raw["targets"][keep]
-        native_class[sl] = result["semantic"].cpu().numpy()[keep]
-        ids = raw["instance"][keep].astype(np.int32)
-        instances[sl] = np.where(ids > 0, (i + 1) * 65536 + ids, 0)
-        if (i + 1) % 32 == 0:
-            print(f"Dev-192 {i + 1}/192", flush=True)
-    if offsets[-1] != samples or samples != 18_904_679 or labels.sum() != 8450:
-        raise ValueError("Eligible population changed")
-    scores.flush()
-    pos = labels == 1
-    cal.update(
-        dev_alarms=int(((scores > threshold) & ~pos).sum()), dev_hits=int(((scores > threshold) & pos).sum())
-    )
-    evaluator = PointOODMetricsCalculator()
-    evaluator.all_scores, evaluator.all_labels = [scores], [labels]
-    metrics = {k: float(v) for k, v in evaluator.compute_metrics().items()}
-    ceilings = {}
-    class_counts = {}
-    for denom in (10000, 1000, 100):
-        cutoff = fpr_cutoff(scores, labels, denom)
-        alarm = scores > cutoff
-        hit = np.unique(instances[alarm & pos & (instances != 0)])
-        counts = dict(
-            threshold=float(cutoff),
-            ties=int(((scores == cutoff) & ~pos).sum()),
-            alarms=int((alarm & ~pos).sum()),
-            detected=int((alarm & pos).sum()),
-            instances=len(hit),
-        )
-        if prior is not None:
-            other = prior > fpr_cutoff(prior, labels, denom)
-            old = np.unique(instances[other & pos & (instances != 0)])
-            counts.update(
-                gained=int((alarm & ~other & pos).sum()),
-                lost=int((other & ~alarm & pos).sum()),
-                gained_instances=np.setdiff1d(hit, old).tolist(),
-                lost_instances=np.setdiff1d(old, hit).tolist(),
+def shards():
+    for sequence in TRAIN:
+        indices = frames(sequence)
+        for offset in range(0, len(indices), 32):
+            yield (
+                sequence,
+                indices[offset : offset + 32],
+                DATA / f"{sequence}-{offset:04d}.npz",
             )
-        ceilings[str(denom)] = counts
-        # Diagnostic only: native predicted classes, never inferred fine ground truth.
-        k = len(vocabulary)
-        class_counts[str(denom)] = dict(
-            false_alarms=np.bincount(native_class[alarm & ~pos], minlength=k).tolist(),
-            detected=np.bincount(native_class[alarm & pos], minlength=k).tolist(),
+
+
+def verify_inventory(records):
+    by_fold = np.zeros((2, 2, CLASSES), np.int64)
+    rows = np.zeros(2, np.int64)
+    seen = set()
+    for r in records:
+        s, f = r["sequence"], r["frame"]
+        domain = int(s != 206)
+        by_fold[domain, fold(s, f)] += r["mapped"]
+        rows[domain] += r["rows"]
+        if r["source"] in seen:
+            raise ValueError("Repeated training scan")
+        seen.add(r["source"])
+    if (
+        len(seen) != 15137
+        or rows.tolist() != [2303261, 18531234]
+        or by_fold.sum(2).tolist() != [[26614956, 26426474], [615782880, 614911882]]
+        or sum(r["eligible"] for r in records if r["sequence"] == 206) != 52174203
+        or sum(bool(r["offset"]) for r in records) != 26
+    ):
+        raise ValueError(
+            "Training population disagrees with the full release inventory"
         )
-    groups = np.flatnonzero(np.r_[True, np.diff([r["sequence"] for r in scans.records]) != 0, True])
-    slices = [slice(offsets[a], offsets[b]) for a, b in zip(groups, groups[1:])]
-    n = len(slices)
-    weights = np.vstack(
-        [np.ones(n, dtype=int), np.random.default_rng(206).multinomial(n, np.full(n, 1 / n), size=1000)]
-    )
-    paired = {}
-    with threadpool_limits(limits=THREADS):
-        for name, metric in [("ap", sequence_ap), ("strict_recall", resampled_strict_recall)]:
-            current = metric(scores, labels, slices, weights)
-            expected = metrics["AP"] if name == "ap" else 100 * ceilings["10000"]["detected"] / pos.sum()
-            if abs(current[0] - expected) > 1e-9:
-                raise ValueError("Bootstrap point estimate differs from pooled metric")
-            if prior is not None:
-                delta = current - metric(prior, labels, slices, weights)
-                paired[name] = dict(
-                    difference=float(delta[0]), interval=np.quantile(delta[1:], [0.025, 0.5, 0.975]).tolist()
+    for d in (0, 1):
+        missing = (by_fold[:, d].sum(0) > 0) & (by_fold[:, 1 - d].sum(0) == 0)
+        if set(np.flatnonzero(missing)) != ({2, 7} if d == 0 else set()):
+            raise ValueError("Incorrect opposite-fold class support")
+    return rows.tolist()
+
+
+def extraction_version():
+    code = Path(__file__).read_bytes().partition(b"\n# STU evaluation")[0]
+    return hashlib.sha256(code).hexdigest()
+
+
+def prepare():
+    """Materialize only sampled rows. Resume completed shards from unchanged native scans."""
+    configure_runtime()
+    host = FrozenHost()
+    crossed = held_out_pairs()
+    DATA.mkdir(parents=True, exist_ok=True)
+    start = time.monotonic()
+    records = []
+    # Keys cover extraction only, separate from subsequent changes to the model.
+    version = extraction_version()
+    with ThreadPoolExecutor(3) as pool:
+        for index, (sequence, indices, path) in enumerate(shards()):
+            if index % 16 == 0:
+                free = disk_check(
+                    (20834495 - sum(r["rows"] for r in records)) * 2048 + 512_000_000
                 )
-    report = dict(
-        population=scans.manifest["sha256"],
-        frames=len(scans),
-        eligible=samples,
-        positives=int(pos.sum()),
-        checkpoint=digest(checkpoint),
-        host=HOST_SHA,
-        metrics=metrics,
-        objective=research_objective(metrics),
-        native_class_diagnostics=dict(
-            vocabulary=list(vocabulary),
-            normal=np.bincount(native_class[~pos], minlength=len(vocabulary)).tolist(),
-            anomaly=np.bincount(native_class[pos], minlength=len(vocabulary)).tolist(),
-            ceilings=class_counts,
-        ),
-        ceilings=ceilings,
-        calibration=cal,
-        paired=paired,
-        parent_checkpoint=parent_report["checkpoint"] if parent else None,
-        score_sha256=digest(output / "scores.npy"),
-        parameters=sum(v.numel() for v in model.parameters()),
-        calibration_seconds=calibration_seconds,
-        dev_prediction_seconds=prediction_seconds,
-        wall_seconds=time.perf_counter() - start,
-        peak_cuda_bytes=torch.cuda.max_memory_allocated(),
-        peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                print("Free GB", free["SizeRemaining"] / 1e9, flush=True)
+            if path.exists():
+                with np.load(path) as cached:
+                    info = json.loads(str(cached["metadata"]))
+                if info["version"] != version:
+                    raise ValueError(
+                        f"Extraction changed. Use a fresh data directory: {path}"
+                    )
+                sources = pool.map(lambda f: normal_scan(sequence, f)[4:6], indices)
+                expected = [(r["source"], r["labels"]) for r in info["records"]]
+                if expected != list(sources):
+                    raise ValueError(f"Input changed since extraction: {path}")
+                records.extend(info["records"])
+                continue
+            batch, stats = [], []
+            for x, ids, data, row in pool.map(
+                lambda f: sample_frame(sequence, f, crossed), indices
+            ):
+                data["center"] = center_features(host, x, ids)
+                batch.append(data)
+                stats.append(row)
+            metadata = json.dumps(dict(version=version, records=stats))
+            temp = path.with_suffix(".tmp")
+            with temp.open("wb") as output:
+                np.savez(
+                    output,
+                    metadata=metadata,
+                    **{
+                        name: np.concatenate([item[name] for item in batch])
+                        for name in batch[0]
+                    },
+                )
+            temp.replace(path)
+            records.extend(stats)
+            elapsed = time.monotonic() - start
+            print(
+                f"{path.stem} {len(records)}/15137 scans, {elapsed:.1f}s, "
+                f"peak GPU {torch.cuda.max_memory_allocated() / 1e9:.2f} GB",
+                flush=True,
+            )
+    rows = verify_inventory(records)
+    print(f"Prepared {rows} sampled centers", flush=True)
+
+
+# STU evaluation -------------------------------------------------------------
+
+
+# Fixed exposure and selection schedule shared across candidate models.
+UPDATES = (0, 1024, 4096, 8192)
+MIN_INITIAL_AP = 20.0
+
+
+def rank_check(scores, labels):
+    """Recompute pooled AP and AUROC by independent inclusive ranks at positive scores."""
+    pos = np.sort(scores[labels == 1])
+    neg = np.sort(scores[labels == 0])
+    tp = len(pos) - np.searchsorted(pos, pos, side="left")
+    fp = len(neg) - np.searchsorted(neg, pos, side="left")
+    below = len(neg) - fp
+    ties = np.searchsorted(neg, pos, side="right") - below
+    return dict(
+        AP=float(100 * np.mean(tp / (tp + fp))),
+        AUROC=float(100 * np.mean(below + ties / 2) / len(neg)),
     )
-    write_json(output / "point-signatures.json", signatures)
-    write_json(output / "result.json", report)
-    print(json.dumps(metrics))
-    print(json.dumps(report["objective"]))
+
+
+def evaluate(directory):
+    """Apply the unchanged STU calculator after all scans have been scored."""
+    directory = Path(directory)
+    predictions = np.load(directory / "scores.npy", mmap_mode="r")
+    if predictions.dtype != np.float32 or predictions.ndim != 1:
+        raise ValueError("Expected float32 scores in native slot order")
+    calculator = PointOODMetricsCalculator()
+    offset = 0
+    for sequence, frame in VALIDATION:
+        x = np.frombuffer(read_bytes(sequence, frame), "<f4").reshape(-1, 4)
+        y = np.frombuffer(read_bytes(sequence, frame, True), "<u4")
+        scores = predictions[offset : offset + len(x)]
+        if len(scores) != len(x) or not np.isfinite(scores).all():
+            raise ValueError("Invalid predictions")
+        target = unified_labels(y)
+        calculator.update(x[:, :3], scores, target)
+        offset += len(x)
+    if offset != len(predictions):
+        raise ValueError("Extra scores after final scan")
+    scans = len(calculator.all_scores)
+    scores = np.concatenate(calculator.all_scores)
+    labels = np.concatenate(calculator.all_labels).astype(np.int8)
+    positives = int(labels.sum())
+    negatives = len(labels) - positives
+    if (scans, negatives, positives) != (1960, 193792470, 87499):
+        raise ValueError("The scored population changed")
+    calculator.all_scores, calculator.all_labels = [scores], [labels]
+    result = {k: float(v) for k, v in calculator.compute_metrics().items()}
+    check = rank_check(scores, labels)
+    if any(abs(result[k] - v) > 1e-9 for k, v in check.items()):
+        raise ArithmeticError("Independent ranking check disagrees")
+    result.update(scans=scans, normal=negatives, anomaly=positives, independent=check)
+    write_json(directory / "metrics.json", result)
+    return result
+
+
+@torch.inference_mode()
+def score_validation(predict, directory, checkpoint):
+    """Blind inference in native file order. No label or eligibility lookup."""
+    directory = Path(directory)
+    directory.mkdir(exist_ok=True, parents=True)
+    total = sum(STU_RECORDS[key][0] for key in VALIDATION)
+    disk_check(4 * total + 100_000_000)
+    final = directory / "scores.npy"
+    temp = directory / "scores.partial.npy"
+    state = directory / "prediction.json"
+    model = dict(
+        checkpoint=digest(checkpoint),
+        program=digest(ROOT / "train.py"),
+        environment=digest(__file__),
+    )
+    saved = json.loads(state.read_text()) if state.exists() else {}
+    if saved and saved["model"] != model:
+        raise ValueError("Use a separate output directory for a different scoring path")
+    start = saved.get("scans", 0)
+    if final.exists():
+        if start != len(VALIDATION):
+            raise ValueError("Unidentified score file")
+        return
+    scores = np.lib.format.open_memmap(
+        temp, mode="r+" if start else "w+", dtype=np.float32, shape=(total,)
+    )
+    offset = sum(STU_RECORDS[key][0] for key in VALIDATION[:start])
+    begin = time.monotonic()
+    for index in range(start, len(VALIDATION)):
+        key = VALIDATION[index]
+        x = np.frombuffer(read_bytes(*key), "<f4").reshape(-1, 4)
+        values = predict(x)
+        if (
+            values.shape != (len(x),)
+            or values.dtype != np.float32
+            or not np.isfinite(values).all()
+        ):
+            raise ValueError(f"Invalid native score vector at {key}")
+        scores[offset : offset + len(x)] = values
+        offset += len(x)
+        n = index + 1
+        if n % 25 == 0 or n == len(VALIDATION):
+            scores.flush()
+            write_json(state, dict(model=model, scans=n))
+            if n % 250 == 0:
+                disk_check(4 * (total - offset))
+            print(
+                f"Scored {n}/{len(VALIDATION)} files in {time.monotonic() - begin:.1f}s, "
+                f"peak GPU {torch.cuda.max_memory_allocated() / 1e9:.2f} GB",
+                flush=True,
+            )
+    del scores
+    temp.replace(final)
 
 
 if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command")
-    benchmark = commands.add_parser("evaluate", help="Fixed full Dev-192 research objective")
-    benchmark.add_argument("output", type=Path)
-    benchmark.add_argument("--checkpoint", type=Path, required=True)
-    benchmark.add_argument("--parent", type=Path, required=True)
-    args = parser.parse_args()
-    configure_runtime()
-    if args.command == "evaluate":
-        from train import load_model
-
-        evaluate(load_model(args.checkpoint), args.checkpoint, args.output, args.parent)
-    else:
-        fit, probe, cal = normal_populations()
-        scans = Scans()
-        host = FrozenHost()
-        print(
-            f"Frozen host verified. Normal fit/probe: {len(fit)}/{len(probe)}. Calibration: {len(cal)}. Dev: {len(scans)}."
-        )
-        print(f"Research objective: maximize official pooled AP; target >= {AP_TARGET:.1f}%.")
+    prepare()

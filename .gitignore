@@ -1,7 +1,12 @@
 __pycache__/
+*.py[cod]
 .venv/
+.ruff_cache/
+.pytest_cache/
 *.pt
 *.npy
 *.scores
-/validation-output/
 /assets/runs/
+/results.tsv
+/run.log
+/AGENTS.md

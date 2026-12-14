@@ -1,0 +1,31 @@
+[project]
+name = "atg-transformer"
+version = "0.1.0"
+description = "Normal-only appearance, template and geometry modeling for LiDAR"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "addict==2.4.0",
+    "cumm-cu118==0.7.11",
+    "numba==0.65.1",
+    "numpy==2.4.6",
+    "scikit-learn==1.8.0",
+    "scipy==1.17.1",
+    "spconv-cu118==2.3.8",
+    "threadpoolctl==3.6.0",
+    "timm==1.0.27",
+    "torch==2.12.0",
+    "torch-scatter==2.1.2",
+    "torchvision==0.27.0",
+]
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.uv.extra-build-dependencies]
+torch-scatter = [{ requirement = "torch", match-runtime = true }, "setuptools<82", "wheel"]
+
+[[tool.uv.dependency-metadata]]
+name = "torch-scatter"
+version = "2.1.2"
+requires-dist = []
