@@ -1304,6 +1304,70 @@ def spatial_support():
     p.write_json(OBSERVED.parent / "spatial.json", dict(report, frames=details))
 
 
+def paired_overlap(a, g, group, size):
+    """Average overlap with the same point vs every other point in its stratum."""
+    _, strata, n = np.unique(group, axis=0, return_inverse=True, return_counts=True)
+    other_count = n[strata] - 1
+    eligible = other_count > 0
+    report = dict(rows=int(eligible.sum()), groups=int((n > 1).sum()))
+    for k in (1, 4):
+        source, target = a[:, :k], g[:, :k]
+        shared = (source[:, :, None] == target[:, None, :]).sum((1, 2))
+        counts = np.bincount(
+            (strata[:, None] * size + target).ravel(), minlength=size * len(n)
+        )
+        total = counts.reshape(-1, size)[strata[:, None], source].sum(1)
+        # Remove the actual target from the entire matched pool, even with ties.
+        different = (total - shared)[eligible] / other_count[eligible]
+        report[f"top{k}"] = dict(
+            same=float(shared[eligible].mean() / k),
+            different=float(different.mean() / k),
+            gap=float((shared[eligible] - different).mean() / k),
+            any_shared=float((shared[eligible] != 0).mean()),
+        )
+    return report
+
+
+def associations():
+    """Test common retrieval identities without fitting a forecast or seeing OOD."""
+    import train
+
+    result = {}
+    for part in ("diagnostic", "selection", "transfer"):
+        sample = train.normal_data(part)
+        a, g, j, r, f, h, c = (
+            sample[k].cpu().numpy()
+            for k in (
+                "a_ids",
+                "g_ids",
+                "reference_ids",
+                "range",
+                "frame",
+                "semantic",
+                "label",
+            )
+        )
+        if (c < 0).any():
+            raise ValueError("A diagnostic target has no known category")
+        for ids in (a, g, j):
+            if ids.shape != (len(c), 4) or not np.all(np.diff(np.sort(ids), axis=1)):
+                raise ValueError("Expected four different reference identities")
+        band = np.searchsorted(train.BANDS, r, side="right")
+        both = np.concatenate((a, g), axis=1)
+        separate = ~(j[:, :, None] == both[:, None, :]).any((1, 2))
+        result[part] = dict(
+            rows=len(c),
+            unique_ids=[len(np.unique(ids)) for ids in (a, g, j)],
+            disjoint_joint=float(separate.mean()),
+            host=paired_overlap(a, g, np.column_stack((f, h, band)), train.NREF),
+            host_and_truth=paired_overlap(
+                a, g, np.column_stack((f, h, band, c)), train.NREF
+            ),
+        )
+        print(part, result[part], flush=True)
+    p.write_json(train.INITIAL.parent / "associations.json", result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1316,6 +1380,7 @@ def main():
             "complete",
             "spatial",
             "submission",
+            "associations",
         ],
     )
     parser.add_argument("--workers", type=int, default=3)
@@ -1325,6 +1390,8 @@ def main():
             return spatial_support()
     p.configure_runtime()
     with threadpool_limits(limits=p.THREADS):
+        if args.action == "associations":
+            return associations()
         if args.action == "submission":
             return submission()
         if args.action == "development":
