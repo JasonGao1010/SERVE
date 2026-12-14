@@ -2,11 +2,11 @@
 
 **Working name.** ATG stands for Appearance, Template and Geometry. The architectural question is how attention among these three sources of evidence can help determine whether a single known class explains a LiDAR point. The token definitions and attention pattern remain open.
 
-## Building on the original SERVE method
+## Original motivation and performance reference
 
 I want to build on the completed SERVE paper and its implementation. The original paper sets out the scientific argument I want to develop further. Its implementation gives me a concrete way to trace how each design choice contributes to anomaly detection.
 
-For each proposed change, start with the corresponding part of the paper. Explain what problem it solves, how the original implementation solves it, and where that approach falls short. Then describe the improvement and what evidence would show that it works.
+For incremental changes, start with the corresponding part of the paper. Explain what problem it solves, how the original implementation solves it, and where that approach falls short. Then describe the improvement and what evidence would show that it works.
 
 **Any hand-designed rule is open to revision. Before removing an implementation, demonstrate that its replacement preserves the discrimination it provides.**
 
@@ -104,7 +104,79 @@ The paper should express the common decision mathematically and explain why each
 
 The ambition is to improve on the original SERVE method's detection performance while explaining how a single end-to-end model acquires these capabilities independently.
 
-## Architectural hypothesis for ATG-Transformer
+## Can ATG stand on its own?
+
+An independent derivation is worth pursuing. Replacing the original detector remains conditional on evidence. This section derives a candidate from the task and the available supervision. The original method supplies a performance comparison only for this candidate.
+
+### What AP requires
+
+Let $X=(A,G,H)$ be the observed appearance, geometry and acquisition context, $Y=1$ mean semantic OOD, $\rho=P(Y=1)\in(0,1)$ and $p_y$ denote the class-conditional densities of $X$. For an alarm region with recall $r$ and false positive rate $f$,
+
+$$
+P(Y=1\mid\mathrm{alarm})=\frac{\rho r}{\rho r+(1-\rho)f}.
+$$
+
+At each fixed recall, the region with the smallest normal mass maximizes precision. Taking points in descending order of $p_1/p_0$ achieves this for population distributions with randomization at ties. To see why, let $B$ be the likelihood-ratio superlevel set at $t>0$ and $C$ any set with equal recall. Then $(1_B-1_C)(p_1-tp_0)\ge0$ pointwise. Integrating gives $P_0(B)\le P_0(C)$. Thus one ordering optimizes the whole population precision-recall curve. This argument does not predict finite-sample AP.
+
+**Identifiability.** Let two observable states have identical normal mass. Two possible unknown populations can concentrate entirely on opposite states. The normal training distribution is identical, yet the optimal rankings reverse. The true semantic label can differ for identical sensor features. No normal-only loss can identify the optimal ranking for both populations. See also [Fang et al.](https://arxiv.org/pdf/2210.14707) for distinct PAC learnability results and [Nalisnick et al.](https://arxiv.org/pdf/1810.09136) for empirical likelihood failures.
+
+**A checkable sufficient condition.** For the [pooled step AP evaluator](https://github.com/JasonGao1010/SERVE/blob/6469daaf7464824283cb52978fb7dea0a1104fac/vendor/stu/compute_point_level_ood.py#L52-L64), suppose a complete score threshold attains recall $r$ and FPR $f$. Put $b=(1-\rho)f/\rho$, using the actual eligible population. Every earlier threshold with recall $u$ has precision at least $u/(u+b)$. The right-endpoint AP sum through $r$ dominates the integral of this increasing function, including grouped ties. Later contributions are nonnegative. Hence
+
+$$
+\mathrm{AP}\ge r-b\log(1+r/b),
+$$
+
+with limit $r$ at $b=0$. For illustration only, $\rho=0.001$, $r=0.8$ and $f=0.0001$ imply AP of at least 58.04%. This is a sufficient condition on measured behavior, not a forecast or a proposed operating threshold. Failure to reach the bound does not rule out high AP.
+
+### Deriving the block from a normal observation model
+
+Use a fixed measurement space for the first derivation. Let $a$ be frozen point features and $g$ a vector of local metric observations. Let $h$ describe observable acquisition conditions and context. Spatial attention can encode neighboring evidence in $h$. Exclude the target measurements from the conditioning path to prevent copying. Overlap through the host receptive field still needs an explicit control. Treat missing geometry as unobserved and include its availability in $h$.
+
+A template $j$ has a known class $c_j$ and represents a paired normal mode. Start from real normal pairs, estimating weights and scales from other observations. A context query over template keys produces normalized prior weights $\pi_j(h)$. Assume conditional independence of the two measurements given the mode and context as a first, falsifiable approximation. A shared latent mode still induces dependence after marginalization.
+
+$$
+p_\theta(a,g\mid h)=\sum_j\pi_j(h) f_j(a\mid h) g_j(g\mid h).
+$$
+
+Here $f_j,g_j$ are normalized densities. A concrete starting family uses diagonal Gaussian emissions with strictly positive variance floors. Include the log determinant as well as the squared distance. Integrating an unobserved channel gives a factor of one under the specified conditional model. Conditioning on the mask deliberately leaves its prevalence unscored. Test for residual dependence within modes and for loss of diagnostic information through conditioning.
+
+Set $l_j=\log\pi_j+\log f_j+\log g_j$. Then $\operatorname{softmax}(l)_j$ is the posterior responsibility of template $j$ and $\operatorname{logsumexp}(l)$ is the joint conditional log density. Summing responsibilities by class preserves alternative known explanations. With appearance alone, the weights $w_j^A\propto\pi_j f_j$ select a **distribution** over geometry,
+
+$$
+p_\theta(g\mid a,h)=\sum_j w_j^A g_j(g\mid h).
+$$
+
+The reverse direction follows by symmetry. Thus cross-attention can retrieve a multimodal prediction. A weighted mean alone loses this information. The two directions factorize the same joint likelihood. Adding both joint factorizations as independent evidence double counts it.
+
+### Exact separation of individual and shared support
+
+Write $p_A,p_G$ for the model marginals at fixed $h$, and $w_j^G=\pi_jg_j/p_G$. With positive priors and densities,
+
+$$
+C=\frac{p_\theta(a,g\mid h)}{p_Ap_G}
+=\sum_j\frac{w_j^A w_j^G}{\pi_j}.
+$$
+
+This identity follows by substitution. For a reference density $q=q_Aq_G$, a candidate score is
+
+$$
+S=\log\frac{q}{p_\theta}
+=\log\frac{q_A}{p_A}+\log\frac{q_G}{p_G}-\log C.
+$$
+
+The decomposition fixes the relative coefficients algebraically. The overlap $C$ measures dependence relative to independent marginals. A large value can arise from a shared rare mode even when both measurements fit poorly. Keep the marginal terms. To isolate the value of template identity beyond class identity, replace the joint by $\sum_c P(c\mid h)p_A(a\mid c,h)p_G(g\mid c,h)$ using the same fitted marginals. This preserves class agreement and removes within-class pairing.
+
+**Explicit assumption about unknowns.** A first reference could use separate broad single Gaussians fitted to the pooled normal measurements within acquisition conditions. This is an inductive bias about diffuse alternatives, not an estimate of the unknown population. The ratio is population-optimal if the resulting ordering matches $p_1/p_0$, for example under correctly specified densities, $p_1(a,g\mid h)=q$ and equal context distributions across labels. Otherwise context shift, scarce normal classes or coherent unknown objects may reverse it. A reference equal to $p_Ap_G$ would discard both marginal signals. [Ren et al.](https://arxiv.org/pdf/1906.02845) use a different background construction. No perturbed training examples are required here.
+
+**Constructive example.** At fixed context, let two binary measurements each be uniform under both labels. Normal observations are equally split between $(0,0)$ and $(1,1)$, unknowns between $(0,1)$ and $(1,0)$. Every single-modality score has population step AP equal to prevalence. A two-template model with equal weights and independent bit-flip noise $0<\epsilon<1/2$ around each normal pair assigns greater mass to each agreement than each disagreement, since the difference is $(1-2\epsilon)^2/2$. With a uniform product reference the ratio ranks all unknowns first, giving AP one. If unknowns have the same joint law as normals, every score has population AP equal to prevalence. Both examples are mathematical illustrations.
+
+### What can be trained and what must be tested
+
+Fit the joint model by normal negative log likelihood. With exact class labels, sum only the terms for the observed class in the joint density of class and measurements. Marginalize compatible classes for coarse labels under an appropriate observation model. The expected conditional NLL equals conditional entropy plus an expected KL divergence for fixed measurements. This justifies density fitting within the model family. It gives no guarantee on unknown ranking. Train attention and density parameters jointly. A freely trainable measurement encoder can collapse the observations. Extending the guarantee requires an invertible change of variables with its Jacobian or a normalized decoder over fixed targets.
+
+Keep training references separate from queries by acquisition group, including alternate views. For a first comparison hold the measurements, priors and reference distribution fixed. Compare independent marginals, shared class and shared template. Examine unseen normal likelihood, rare-class false alarms, low-FPR recall, full pooled AP and sequence variation. Use real unknown labels for evaluation only. If template pairing improves normal fit alone, its OOD utility remains unproven. If the new score cannot preserve the original performance under matched evaluation, the independent replacement has not earned adoption. No experiment or protocol change is implied.
+
+## Attention design notes and earlier hypotheses
 
 Consider a point on an unfamiliar object. Its appearance may favor a car over every other class. Its geometry may be unlike any car observed during training. A useful attention layer must retain enough information to ask both which explanation wins and how well it fits.
 
