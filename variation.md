@@ -1,10 +1,10 @@
 # Normal variation study
 
-Question: does the position along a registered pair of observations inferred from
+Does the position along a registered pair of observations inferred from
 appearance help explain geometry on a third scan, and conversely? Compare the
 true endpoints against reversed G, midpoint, either endpoint, and matched
 same-class, same-range last-scan donors. A projection fitted on its own target
-is a descriptive lower bound. Only normal STU 206 fit frames estimate scales,
+is a descriptive lower bound. For the revisit study, only normal STU 206 fit frames estimate scales,
 neighborhood relations, candidate references and repeat statistics. Use every
 eligible fit point for moments, keep up to 16 singleton and 32 correspondence
 candidates per observed label per scan and triple respectively. Measure transfer
@@ -23,6 +23,30 @@ Fixed budget for this study is zero optimizer steps. Stop before joint
 optimization. No candidate is promoted on normal evidence. The previous
 shared-CDF initialization took 209 s and evaluation took 192 s. Allow additional
 time for neighborhood measurements, registration and each complete comparison.
+
+## Which historical mechanisms were tested
+
+The [original inference path](https://github.com/JasonGao1010/SERVE/blob/6469daa/train.py#L2154-L2210)
+combines multiple measured sources of support. The
+[Reliability 207 scorer](https://github.com/JasonGao1010/SERVE/blob/d358769/train.py#L1261-L1387)
+preserves separate evidence and learns how the neighborhood and region
+affect a point. The mixed detector changes several of these operations
+together. Its performance gap cannot identify a single missing cause.
+
+| Historical computation | Scientific question | Current test and limitation |
+| --- | --- | --- |
+| Appearance ambiguity, two-view reference displacement, range and scan normalization | Is appearance unusual for the observation conditions? | Full native coordinates and learned precision retain the raw signal. One squared distance treats departures in either direction symmetrically. Alternate hidden views are unavailable. |
+| Separate physical reference distance and measured support over multiple scales | Can geometry reject a persuasive but physically implausible semantic explanation? | Independent XYZ rings and the G-only control test local support. Fixed-rank moments lose detailed connectivity and object extent. |
+| Four joint references checked against neighboring context and measured agreement | Does joint correspondence resolve ambiguity beyond the marginal matches? | The measured state, shared position and reversed-G comparisons control reference capacity. All 512 references are scored exhaustively. |
+| Rank-based spatial pooling, learned edge weights and regional evidence | Is the unexplained evidence coherent across a physical object? | The present model gates neighbor descriptors before scoring. It does not test agreement among neighboring residuals or predict a whole object. |
+| Inherited response, training-time retrieval and regional protections | How much comes from the existing detector? | These dependencies were excluded. Historical scores and checkpoints enter evaluation comparisons only. |
+
+An [earlier controlled experiment](https://github.com/JasonGao1010/SERVE/blob/7ca54ad/docs/templates.md)
+reported a shared-reference AP difference of -0.008 points
+[-0.245, 0.372] versus independent matches. Replacing contextual evidence
+in the retained verifier cost 2.789 points [1.506, 5.653] after scale
+matching. These results motivate separate controls for correspondence
+and context. They do not transfer numerically to a different detector.
 
 ## Primary decision after the normal study
 
@@ -64,8 +88,8 @@ classification mistakes independently from correct and untyped inliers.
 Compare strict tails under shared, independent, reversed and spatial
 decisions. Swap the two leading logit channels of the query while keeping
 its feature, physical descriptor and neighborhood fixed. This intervention
-tests class sensitivity only. Measure how often a different-instance,
-nonadjacent true-class explanation lies inside the fit-derived loss
+tests class sensitivity only. Measure how often a nonadjacent
+true-class explanation excluding known same-instance references lies inside the fit-derived loss
 boundary and how often a false class also does. The boundary is not an
 alarm threshold.
 
@@ -98,7 +122,7 @@ nearest-to-runner-up ratio. A repeated return need not be the same
 material point. Replacing the last scan with another patch of the same
 raw label and meter range bin preserves that endpoint multiset. Errors
 below are mean squared residuals per standardized coordinate, pooled
-over the 64,988 exchangeable rows. Self-projection and donor projection
+over the 64,988 donor-matched rows. Self-projection and donor projection
 choose a position using the target itself. True projection had lower
 residuals than donor projection in both blocks on all 11 triples.
 
@@ -213,7 +237,8 @@ float32, masking or thresholding. The extra replay took 228.2 s,
 row uses the same 512 templates and fitted coefficients. The single
 modality controls use continuous segments. The independent control
 allows both reference and position to differ. Separate positions
-share the reference. Only the spatial rows include context.
+share the reference. The primary, full, spatial_reversed, static_reversed and static_constant
+rows include context. The latter two modify the primary.
 
 | Decision | AP | AUROC | FPR95 | 0.01% | 0.1% | 1% |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -277,6 +302,40 @@ untyped reference. These are descriptive attributions. Removing
 untyped references would deny legitimate inliers support. It would
 also change the scoring hypothesis. No such intervention was used.
 
+### Normal classification errors
+
+All 4,255,716 normal probes contribute to this diagnostic. Tail counts
+use the 425 highest scores pooled across the 35 frames for each decision.
+This descriptive cutoff differs from sampled STU 201 calibration.
+The costs below use the fit-derived loss boundary of 1.43875 and
+exclude adjacent scans and same-class source instances. Typed costs for
+unmapped examples are undefined. The two support events can overlap.
+
+| Group | Points | Mixed tail | STU-only tail | Mixed without context | Eligible own class | Own supported | Competing class supported |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Correct prediction | 3,929,188 | 165 | 119 | 330 | 3,884,785 | 2,872,119 | 274,594 |
+| Known-class mistake | 216,175 | 217 | 287 | 80 | 214,068 | 19,803 | 68,359 |
+| No fine mapping | 110,353 | 43 | 19 | 15 | – | – | – |
+
+The observed tail rate for a mapped mistake is 23.9 times the rate for
+a correct classification. At the training boundary 9.25% of eligible
+mistakes receive support from the true class, compared with 73.93% of
+correct predictions. A competing typed class supports 31.93% of the
+mistakes. A compatible wrong-class reference can still yield the right
+binary decision. Optimizing accuracy of the template label alone would
+fail to address the binary goal.
+
+Swapping the two leading query logits with all other inputs fixed
+changed the score by a median absolute 0.06939 on correct points and
+0.01251 on mistakes. The mixed tail still included 217 mistakes after
+the swap. That count does not imply identical point membership.
+Out of 382 typed high-score points, 370 had eligible own-class
+references. Adding the full STU candidate pool reduced their median
+own-class cost from 21.316 to 10.308. Only 12 entered the training
+support range, up from zero. This post hoc subset was selected for
+large residuals. It reveals a coverage limitation and cannot forecast
+the AP of a larger bank. The diagnostic took 49.4 s.
+
 ### Grouped fit check
 
 After observing weak initialization, measure potential optimism in
@@ -290,3 +349,57 @@ case. Exclude any same-class source instance from support. Report
 coverage and loss-boundary support for correct and misclassified
 mappings separately. This is an internal fit check, with no change to
 either final checkpoint or the official evaluation.
+
+Recomputing the 35 STU blocks reproduced the original candidate
+identities, descriptors, counts and three-frame records exactly.
+The grouped check took 301.7 s and peaked at 1.76 GB of CUDA tensors.
+The table pools 72,354 stratified STU singletons (including 5,040
+untyped inliers) or 15,725 external singletons. Each denominator counts
+typed queries that retain an eligible true-class reference. The final
+column measures a strict win against the best other typed class.
+Each fold estimates its own loss boundary. These proportions are
+neither population FPRs nor an evaluation of OOD generalization.
+
+| Held group and fit | Native prediction | Eligible / typed | True class supported | Competing class supported | True class wins |
+| --- | --- | ---: | ---: | ---: | ---: |
+| STU, STU only | Correct | 60,587 / 63,132 | 53.54% | 0.62% | 95.46% |
+| STU, STU only | Wrong | 4,065 / 4,182 | 5.14% | 14.29% | 24.38% |
+| STU, mixed | Correct | 61,886 / 63,132 | 55.66% | 8.85% | 90.89% |
+| STU, mixed | Wrong | 4,083 / 4,182 | 8.23% | 19.57% | 22.24% |
+| CUDAL, mixed | Correct | 10,087 / 10,087 | 49.08% | 12.06% | 87.31% |
+| CUDAL, mixed | Wrong | 5,638 / 5,638 | 15.24% | 37.37% | 17.05% |
+
+Mapped mistakes had lower true-class support than correct predictions
+in every STU block and every held CUDAL sequence. These groups may
+differ in class composition, sparsity and observation difficulty.
+This comparison does not identify a causal effect of misclassification.
+
+## Decision
+
+Keep the historical models intact. The proposed initialization fails
+the practical objective and has no formal training run. Measured
+revisits carry information about local normal variation, but one common
+linear position failed to predict the other evidence block better than
+the midpoint. Spatial context helps this detector and dominates many
+false alarms. Exhaustive retrieval excludes a shortlist miss among
+enrolled templates. The larger-pool diagnostic shows lost coverage,
+yet most measured hard inliers remain unsupported by their true class.
+
+The next discriminating question is whether a neighborhood predicts
+the observed center's **physical and semantic evidence together** on
+known mistakes. Compare a center withheld from the context estimator
+against matched donor neighborhoods, keeping the center, reference bank
+and marginal distances fixed. Check whether genuine context rescues
+known mistakes and improves ranking inside the same native predictions.
+Reject a mechanism that only changes class-level alarm allocation.
+A host feature can already encode neighbors, so this test must control
+for that information. No such model was trained in this study.
+
+The ignored local evidence is under `assets/runs/`. The study uses
+`cudal-audit/result.json`, `variation-study/study.json`,
+`variation{,-stu}/check.json`, `variation{,-stu}-dev/result.json`,
+`variation-dev/comparisons.json` and the mixed `variation/` diagnostics
+`cohorts.json`, `coverage.json` and `cross-fit.json`. A single-scan export
+matched all 102,321 eligible scores of the first development frame.
+Rebuilding the STU-only fit reproduced the entire checkpoint state,
+including ordered sources and loss reference, element for element.

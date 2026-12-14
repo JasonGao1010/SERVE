@@ -94,9 +94,10 @@ inference use the same distance function.
 Exclude both endpoints within ten frames of the query and reuse of its
 nonzero instance ID within source sequence and class for the loss and
 its reference cost. Standardization, regressions and selection use pooled
-fit data. This exclusion protects against direct self-matching. The fit
-statistics are not fully cross-fitted. The probe is held out from all
-these estimates. The loss boundary never sets the reported alarm threshold.
+fit data. This exclusion protects against direct self-matching. A
+separate grouped check recomputes estimates on the other folds before
+measuring held-out support. The normal probe is held out from all these
+estimates. The loss boundary never sets the reported alarm threshold.
 
 ## Reproduce the study
 
@@ -119,6 +120,7 @@ do
 done
 python train.py cohorts "$r/variation/cohorts.json" "$r/variation-dev" "$r/variation-stu-dev" --checkpoint "$r/variation/initial.pt"
 python train.py compare "$r/variation-dev" "$r/variation/initial.pt" --with-control "$r/variation-stu-dev" "$r/variation-stu/initial.pt"
+python train.py cross-fit "$r/variation/cross-fit.json" --study "$r/variation-study" --cudal "$r/cudal-audit/result.json"
 python train.py probe "$r/variation/coverage.json" --study "$r/variation-study" --checkpoint "$r/variation/initial.pt"
 ```
 
