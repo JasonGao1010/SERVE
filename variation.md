@@ -56,3 +56,22 @@ the primary, without changing state selection. Count changed scores, hits
 and strict identities. Summarize which witnesses and residual components
 account for false alarms and misses. Evaluate visibility with a nearer-ray
 proxy only. These are diagnostic comparisons after the primary was measured.
+
+## Coverage and label sensitivity on normal probes
+
+Post hoc failure analysis uses only STU 206 probe labels. Report known
+classification mistakes independently from correct and untyped inliers.
+Compare strict tails under shared, independent, reversed and spatial
+decisions. Swap the two leading logit channels of the query while keeping
+its feature, physical descriptor and neighborhood fixed. This intervention
+tests class sensitivity only. Measure how often a different-instance,
+nonadjacent true-class explanation lies inside the fit-derived loss
+boundary and how often a false class also does. The boundary is not an
+alarm threshold.
+
+For the primary high-score tail, test whether the original STU candidate
+pool has much better disjoint true-class explanations than the 512 selected
+pairs. Use the same mixed-model scale and zero-update precision, excluding
+the same frame block and same labeled instance throughout. This checks
+coverage loss on selected normal points only. It cannot estimate how adding
+more templates affects anomalies or the full ranking.

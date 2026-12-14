@@ -150,6 +150,20 @@ class FieldTests(unittest.TestCase):
             m.permitted(206, 17), torch.tensor([False, True, True])
         )
 
+    def test_instance_exclusion_requires_sequence_class_and_nonzero_id(self):
+        sources = torch.tensor([[[206, 1, 2, 4]], [[30, 1, 2, 4]], [[206, 1, 2, 0]]])
+        labels = torch.tensor([5, 5, 5])
+        ids = torch.tensor([4, 4, 0, 4])
+        truth = torch.tensor([5, 5, 5, 0])
+        sequences = torch.tensor([206, 30, 206, 206])[:, None]
+        excluded = train.same_instance(sources, labels, sequences, truth, ids)
+        self.assertEqual(excluded.nonzero().tolist(), [[0, 0], [1, 1]])
+        self.assertTrue(
+            torch.equal(
+                excluded[0], train.same_instance(sources, labels, 206, truth, ids)[0]
+            )
+        )
+
     def test_stu_epoch_excludes_probe_and_calibration(self):
         fit, probe, calibration = train.p.normal_populations()
         self.assertEqual((len(fit), len(probe)), (315, 35))

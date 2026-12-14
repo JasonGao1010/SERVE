@@ -653,12 +653,7 @@ def initialize(stat, capacity, device):
             & ((s[:, None, 1, None] - model.sources[:, :, 1]).abs() <= 10)
         ).any(2)
         costs = model.distances(x)[0]
-        forbidden |= (
-            (s[:, None, 3] > 0)
-            & (s[:, None, 0] == model.sources[:, 0, 0])
-            & (s[:, None, 3] == model.sources[:, 0, 3])
-            & (y[:, None] == model.labels)
-        )
+        forbidden |= same_instance(model.sources, model.labels, s[:, :1], y, s[:, 3])
         pos, _, _ = model.support(costs, y, ~forbidden)
         positives.append(pos)
     pos = torch.cat(positives)
@@ -731,6 +726,16 @@ def labeled_sample(host, seq, idx, record):
     )
 
 
+def same_instance(sources, labels, seq, truth, instances):
+    """Conservatively withhold any reuse of a nonzero instance ID in its source class."""
+    return (
+        (instances[:, None] > 0)
+        & (sources[:, 0, 0] == seq)
+        & (instances[:, None] == sources[:, 0, 3])
+        & (truth[:, None] == labels)
+    )
+
+
 def objective(model, sample, seq, idx, backward):
     x, truth, edges, _, instances = sample
     permitted = model.permitted(seq, idx)
@@ -738,13 +743,8 @@ def objective(model, sample, seq, idx, backward):
     for z, y, e, ids in zip(
         x.split(BLOCK), truth.split(BLOCK), edges.split(BLOCK), instances.split(BLOCK)
     ):
-        same_instance = (
-            (ids[:, None] > 0)
-            & (model.sources[:, 0, 0] == seq)
-            & (ids[:, None] == model.sources[:, 0, 3])
-            & (y[:, None] == model.labels)
-        )
-        losses = model.losses(z, y, e, permitted[None] & ~same_instance)
+        excluded = same_instance(model.sources, model.labels, seq, y, ids)
+        losses = model.losses(z, y, e, permitted[None] & ~excluded)
         total += losses.detach().double().sum(0)
         if backward:
             (losses.sum() / len(x)).backward()
@@ -773,11 +773,8 @@ def validation(model, host):
             score, winner = cost.min(1)
             # Exclude identical source instance and nearby frames for the
             # cross-instance diagnostic. Class identity is not a deployment input.
-            use = model.permitted(206, idx)[None] & ~(
-                (ins[:, None] > 0)
-                & (model.sources[:, 0, 0] == 206)
-                & (ins[:, None] == model.sources[:, 0, 3])
-                & (t[:, None] == model.labels)
+            use = model.permitted(206, idx) & ~same_instance(
+                model.sources, model.labels, 206, t, ins
             )
             own = (
                 cost.masked_fill(~use | (model.labels != t[:, None]), torch.inf)
@@ -817,6 +814,130 @@ def validation(model, host):
         negative=totals[2] / totals[0],
         spatial=totals[3] / totals[0],
         groups=result,
+    )
+
+
+@torch.no_grad()
+def coverage(model, host, study_dir):
+    """Diagnose errors on labeled probes without assigning anomaly targets.
+
+    A query-only logit swap holds neighborhood context fixed. A larger pool
+    tests whether compression removed valid same-class *normal* evidence.
+    Neither intervention trains parameters or alters the checkpoint.
+    """
+    if model.mode != "spatial_static" or model.template_precision.count_nonzero():
+        raise ValueError("Coverage requires the initial unmodified metric")
+    start = time.perf_counter()
+    groups = p.normal_populations()[1]
+    count = 4_255_716
+    rows, tail = [], []
+    modes = (
+        "spatial_static",
+        "shared",
+        "independent",
+        "static",
+        "static_reversed",
+        "swap_logits",
+    )
+    for idx, record in groups:
+        x, y, _, native, ids = labeled_sample(host, 206, idx, record)
+        blocks = []
+        for z, t, i in zip(x.split(BLOCK), y.split(BLOCK), ids.split(BLOCK)):
+            variants = {}
+            cost, _, _ = model.distances(z, controls=variants)
+            variants["spatial_static"] = cost.min(1).values
+            changed = z.clone()
+            logits = changed[:, model.features : model.features + model.classes]
+            top = logits.topk(2, dim=1).indices
+            logits.scatter_(1, top, logits.gather(1, top.flip(1)))
+            variants["swap_logits"] = model(changed)
+            use = model.permitted(206, idx) & ~same_instance(
+                model.sources, model.labels, 206, t, i
+            )
+            same = model.labels == t[:, None]
+            own = cost.masked_fill(~use | ~same, torch.inf).min(1).values
+            other = (
+                cost.masked_fill(~use | same | (model.labels < 0), torch.inf)
+                .min(1)
+                .values
+            )
+            blocks.append(torch.stack([*(variants[k] for k in modes), own, other], 1))
+        scores = torch.cat(blocks)
+        rows.append(torch.cat((scores, y[:, None], native[:, None]), 1).cpu())
+        # An exact pooled upper tail cannot contain more than its entire
+        # budget from any single frame.
+        keep = scores[:, 0].topk(min(len(scores), count // 10000)).indices
+        tail.append(
+            (x[keep], y[keep], ids[keep], torch.full_like(y[keep], idx), scores[keep])
+        )
+    matrix = torch.cat(rows)
+    if len(matrix) != count or not matrix[:, : len(modes)].isfinite().all():
+        raise ValueError("Invalid probe measurements")
+    own, other, truth, native = matrix[:, -4:].T
+    values = matrix[:, : len(modes)]
+    cutoff = values.kthvalue(len(values) - len(values) // 10000, dim=0).values
+    active = values > cutoff
+    result = {}
+    for name, mask in dict(
+        correct=truth == native,
+        mapped_error=(truth >= 0) & (truth != native),
+        unmapped=truth < 0,
+    ).items():
+        eligible = mask & own.isfinite() & (truth >= 0)
+        result[name] = dict(
+            points=int(mask.sum()),
+            tail={m: int(v) for m, v in zip(modes, active[mask].sum(0))},
+            eligible=int(eligible.sum()),
+            own_supported=int((eligible & (own <= model.boundary.item())).sum()),
+            other_supported=int((eligible & (other <= model.boundary.item())).sum()),
+            logit_swap_median_absolute_shift=float(
+                (values[mask, 0] - values[mask, -1]).abs().median()
+            ),
+        )
+    x, y, ids, frame_id, scores = (torch.cat(v) for v in zip(*tail))
+    high = scores[:, 0] > cutoff[0].item()
+    if int(high.sum()) != int(active[:, 0].sum()):
+        raise ValueError("Incomplete high-score tail")
+    mapped = high & (y >= 0)
+    x, y, ids, frame_id, scores = (v[mapped] for v in (x, y, ids, frame_id, scores))
+    selected = scores[:, -2]
+    expanded = selected.clone()
+    study = torch.load(study_dir / "normal.pt", map_location="cpu", weights_only=True)
+    if study["host"] != p.HOST_SHA or int(study["counts"].sum()) != 38_189_873:
+        raise ValueError("Expected the STU fit study")
+    if len(x):
+        query, q, _ = model.encode(x)
+        # Zero initial per-template log precision lets unseen fit candidates
+        # use exactly the same acquisition weights as enrolled references.
+        weights = [w[:, None] for w in F.linear(q, model.reliability).tanh().exp().T]
+        for bank, sources, labels in zip(
+            *(study[k].split(BLOCK) for k in ("bank", "sources", "labels"))
+        ):
+            bank, sources, labels = (v.to(x.device) for v in (bank, sources, labels))
+            costs, _ = segment_cost(query, model.encode(bank)[0], weights, model.mode)
+            adjacent = ((frame_id[:, None, None] - sources[:, :, 1]).abs() <= 10).any(2)
+            same = same_instance(sources, labels, 206, y, ids)
+            reject = adjacent | same | (labels != y[:, None])
+            expanded = torch.minimum(
+                expanded, costs.masked_fill(reject, torch.inf).min(1).values
+            )
+    both = selected.isfinite()
+
+    def median(t):
+        return float(t.median()) if len(t) else None
+
+    return dict(
+        groups=result,
+        cutoff=float(cutoff[0]),
+        mapped_tail=len(x),
+        disjoint_selected=int(both.sum()),
+        disjoint_expanded=int(expanded.isfinite().sum()),
+        selected_median=median(selected[both]),
+        expanded_median=median(expanded[both]),
+        selected_supported=int((selected <= model.boundary).sum()),
+        expanded_supported=int((expanded <= model.boundary).sum()),
+        seconds=time.perf_counter() - start,
+        peak_cuda_bytes=torch.cuda.max_memory_allocated(),
     )
 
 
@@ -1156,6 +1277,10 @@ if __name__ == "__main__":
     cmd.add_argument("destination", type=Path)
     cmd.add_argument("checkpoint", type=Path)
     cmd.add_argument("--with-control", type=Path, nargs=2, action="append", default=[])
+    cmd = commands.add_parser("probe")
+    cmd.add_argument("output", type=Path)
+    cmd.add_argument("--checkpoint", type=Path, required=True)
+    cmd.add_argument("--study", type=Path, required=True)
     cmd = commands.add_parser("cohorts")
     cmd.add_argument("output", type=Path)
     cmd.add_argument("directories", type=Path, nargs="+")
@@ -1165,6 +1290,13 @@ if __name__ == "__main__":
     if args.command == "predict":
         predict_scan(
             load_model(args.checkpoint), args.scan, args.output, args.native_output
+        )
+    elif args.command == "probe":
+        if args.output.exists():
+            raise FileExistsError(args.output)
+        p.write_json(
+            args.output,
+            coverage(load_model(args.checkpoint), p.FrozenHost(), args.study),
         )
     elif args.command == "control":
         control(args.checkpoint, args.mode, args.output)
