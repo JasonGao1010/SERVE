@@ -741,6 +741,7 @@ def gather(data, idx):
     return batch
 
 
+@torch.inference_mode()
 def measure(network, data):
     """Preserve the original full-scan regression and 8,192-row query layout."""
     expected = data["context"] @ network.ridge + network.bias
@@ -1098,12 +1099,12 @@ def mask_test(net, data):
 
 
 @torch.inference_mode()
-def normal_report(net, data, *, detail=False):
-    y = measure(net, data)
+def normal_report(net, data, *, forecasts=None):
+    y = measure(net, data) if forecasts is None else forecasts
     row = {k: float(v.double().mean()) for k, v in y.items()}
     row["rows"] = len(data["feature"])
     row["objective"] = sum(row[k] for k in LOSSES)
-    if not detail:
+    if forecasts is None:
         return row
     for name, key, q in zip("ECLU", MEASUREMENTS, net.quantiles):
         row[name + "_rate"] = float((y[key] > q[3]).double().mean())
@@ -1133,7 +1134,7 @@ def normal_report(net, data, *, detail=False):
         if high - low > 1:
             group = rng.permutation(indices[low:high])
             donor[group] = np.roll(group, 1)
-    valid = torch.as_tensor(donor != np.arange(len(donor)), device="cuda")
+    valid = torch.as_tensor(donor != np.arange(len(donor)), device=data["frame"].device)
     alternative = measure(net, dict(data, feature=data["feature"][donor]))
     row["matched_rows"] = int(valid.sum())
     for name in ("a", "g"):
@@ -1144,6 +1145,31 @@ def normal_report(net, data, *, detail=False):
             )
         row[name + "_improved"] = float((y[name + "_change"] < 0).double().mean())
     return row
+
+
+def forecast_differences(data, aligned, permuted):
+    """Descriptive paired intervals over consecutive blocks of four sampled frames."""
+    _, frame = np.unique(data["frame"].cpu().numpy(), return_inverse=True)
+    block = frame // 4
+    counts = np.bincount(block)
+    n = len(counts)
+    draws = np.random.default_rng(206).multinomial(n, np.full(n, 1 / n), size=1000)
+    result = {}
+    for target in ("a", "g"):
+        for metric, baseline in (("loss", "base"), ("event", "base_event")):
+            name = target + "_" + metric
+            for source, other in (
+                ("context", aligned[target + "_" + baseline]),
+                ("permuted", permuted[name]),
+            ):
+                difference = (aligned[name].double() - other.double()).cpu().numpy()
+                total = np.bincount(block, weights=difference)
+                distribution = (draws @ total) / (draws @ counts)
+                result[f"{name}_minus_{source}"] = dict(
+                    mean=float(difference.mean()),
+                    interval=np.quantile(distribution, [0.025, 0.975]).tolist(),
+                )
+    return result
 
 
 def batches(n, steps, batch_size):
@@ -1229,22 +1255,40 @@ def fit():
     other.order.copy_(order)
     transfer = normal_data("transfer")
     baseline["transfer"] = normal_report(load_model(INITIAL)[1], transfer)
+    reports = {name: {} for name in ("aligned", "permuted")}
+    subsets = {"selection": selection, "diagnostic": diagnostic, "transfer": transfer}
     for name, model in (("aligned", fitted), ("permuted", other)):
         mask_test(model, diagnostic)
         model.quantiles.copy_(calibration(measure(model, calib), MEASUREMENTS))
         model.quantiles[3, 3].clamp_(min=0)
         row[name] = dict(quantiles=model.quantiles.tolist())
-        for part, data in (
-            ("selection", selection),
-            ("diagnostic", diagnostic),
-            ("transfer", transfer),
-        ):
-            row[name][part] = normal_report(model, data, detail=True)
+        for part, data in subsets.items():
+            values = measure(model, data)
+            reports[name][part] = values
+            row[name][part] = normal_report(model, data, forecasts=values)
         save_model(PAIRED / f"{name}.pt", weights, model, "paired")
         d = row[name]["diagnostic"]
         print(
             f"{name} normal diagnostic A and G changes {d['a_change']:.5f}, {d['g_change']:.5f}"
         )
+    row["normal_contrasts"] = {
+        part: forecast_differences(
+            data, reports["aligned"][part], reports["permuted"][part]
+        )
+        for part, data in subsets.items()
+    }
+    row["removals"] = {}
+    for component, keys in (
+        ("face_attention", ("mix",)),
+        ("row_projections", ("keys", "values")),
+    ):
+        reduced = deepcopy(fitted)
+        with torch.no_grad():
+            for key in keys:
+                getattr(reduced, key).zero_()
+        row["removals"][component] = {
+            k: normal_report(reduced, data) for k, data in subsets.items()
+        }
     row.update(
         seconds=time.monotonic() - start,
         peak_gpu_bytes=torch.cuda.max_memory_allocated(),

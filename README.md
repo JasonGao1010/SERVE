@@ -72,7 +72,7 @@ python train.py regions
 python study.py development
 ```
 
-The parity check streams over the full reference, retaining frozen features for the 192 development scans and the fixed additive control. Collection and fitting are restricted to normal data. The selection rule also allows the initial state to win. The spatial experiment learns which neighbors may share evidence. With fitted predictors, score both locked versions on raw scans in one pass. The development study fits operating thresholds on 32 full normal scans. The final comparison checks every eligible development prediction against the live export.
+The parity check streams over the full reference, retaining frozen features for the 192 development scans and the fixed additive control. Where the original local submission archive is available, run `python study.py submission` after parity to check 51 unlabeled scans against the historical export. Collection and fitting are restricted to normal data. The selection rule also allows the initial state to win. The spatial experiment learns which neighbors may share evidence. With fitted predictors, score both locked versions on raw scans in one pass. The development study fits operating thresholds on 32 full normal scans. The final comparison checks every eligible development prediction against the live export.
 
 ```bash
 run=assets/runs/atg/regions

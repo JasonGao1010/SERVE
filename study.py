@@ -770,7 +770,9 @@ def verify():
         expected = scores[offset : offset + len(x)]
         if dev:
             check_trace(key, z)
-        check_output(f"raw export {key}", prediction, expected)
+        check_output(
+            f"raw export {key}", prediction.view(np.uint32), expected.view(np.uint32)
+        )
         check_output(f"normal alarms {key}", prediction > cutoff, expected > cutoff)
         _, extra = train.readout(z, z["space"], "additive")
         vector = np.zeros_like(prediction)
@@ -804,6 +806,66 @@ def verify():
     del summed
     partial.replace(final)
     print(state, flush=True)
+
+
+@torch.inference_mode()
+def submission():
+    """Audit the converted initializer against archived raw outputs. Never load labels."""
+    from collections import defaultdict
+    from pathlib import Path
+    from zipfile import ZipFile
+    import train
+
+    archive = p.STU / "serve-3af591b/SERVE-3af591b-STU-point.zip"
+    manifest = p.STU / "manifests/test_acquisition.json"
+    if (
+        p.digest(manifest)
+        != "562ce78dfef4bbdc81c97a77ed5e7975202adc9b777cba51f6e52ef56347e531"
+    ):
+        raise ValueError("The historical export used another inventory")
+    if (
+        p.digest(archive)
+        != "51d6d842e2a3b5e626d3893cf295789ae635bb7e2b454f75b0f1d0c7b32c4506"
+    ):
+        raise ValueError("The archived submission changed")
+    groups = defaultdict(list)
+    for row in json.loads(manifest.read_text())["file_manifest"]:
+        path = Path(row["path"])
+        if path.parent.name == "velodyne" and path.suffix == ".bin":
+            groups[path.parent.parent.name].append((path, row["sha256"]))
+    if len(groups) != 51 or sum(map(len, groups.values())) != 14608:
+        raise ValueError("Wrong inventory")
+    model = train.ATGFormer(train.INITIAL)
+    result = dict(scans=0, slots=0, returns=0, different=0, members=[])
+    start = time.monotonic()
+    with ZipFile(archive) as z:
+        for drive, scans in sorted(groups.items()):
+            path, digest = sorted(scans)[len(scans) // 2]
+            if p.digest(p.STU / path) != digest:
+                raise ValueError(f"Different input for {path}")
+            xyzi = np.fromfile(p.STU / path, dtype="<f4").reshape(-1, 4)
+            predicted = model.predict(xyzi)
+            name = f"{drive}/{path.stem}.txt"
+            with z.open(name) as stream:
+                expected = np.loadtxt(stream, comments=None, ndmin=1).astype(np.float32)
+            if expected.shape != predicted.shape:
+                raise ValueError(f"Different slot count for {name}")
+            diff = int(
+                np.count_nonzero(predicted.view(np.uint32) != expected.view(np.uint32))
+            )
+            result["scans"] += 1
+            result["slots"] += len(xyzi)
+            result["returns"] += len(p.decode(xyzi))
+            result["different"] += diff
+            result["members"].append(dict(name=name, different=diff))
+            if result["scans"] % 10 == 0:
+                print(
+                    f"Archived scores {result['scans']}/51, differences {result['different']}",
+                    flush=True,
+                )
+    result["seconds"] = time.monotonic() - start
+    p.write_json(train.INITIAL.parent / "submission.json", result)
+    print({k: v for k, v in result.items() if k != "members"}, flush=True)
 
 
 class ForecastStudy:
@@ -916,6 +978,52 @@ def calibrate(study, version):
     return result
 
 
+def transfer(study, cuts):
+    """Full mapped normal returns, fixed STU thresholds and no CUDAL refitting."""
+    from train import normal_partitions
+
+    n = np.zeros(p.CLASSES, np.int64)
+    wrong = np.zeros_like(n)
+    flagged = {k: np.zeros_like(n) for k in cuts}
+    errors = {k: np.zeros_like(n) for k in cuts}
+    frames = []
+    for key in normal_partitions()["transfer"]:
+        x, _, c, _, source, _, _ = p.normal_scan(*key)
+        z = {}
+        study.detector.predict(x, trace=z)
+        if len(z["slots"]) != len(x):
+            raise ValueError("Unexpected empty point in transfer input")
+        valid = c >= 0
+        misclassified = valid & (c != z["semantic"].cpu().numpy())
+        n += np.bincount(c[valid], minlength=p.CLASSES)
+        wrong += np.bincount(c[misclassified], minlength=p.CLASSES)
+        frame = dict(frame=key[1], source=source, known=int(valid.sum()), alarms={})
+        for name, score in study.readouts(z, z["space"], x).items():
+            hit = (score > cuts[name]["threshold"]) & valid
+            flagged[name] += np.bincount(c[hit], minlength=p.CLASSES)
+            errors[name] += np.bincount(c[hit & misclassified], minlength=p.CLASSES)
+            frame["alarms"][name] = int(hit.sum())
+        frames.append(frame)
+        if len(frames) % 8 == 0:
+            print(f"Normal transfer {len(frames)}/32", flush=True)
+    if n.sum() != 2828996:
+        raise ValueError("Normal transfer population changed")
+    result = dict(
+        known=n.tolist(), misclassified=wrong.tolist(), frames=frames, readouts={}
+    )
+    for name, alarms in flagged.items():
+        present = n > 0
+        result["readouts"][name] = dict(
+            alarms=alarms.tolist(),
+            errors=errors[name].tolist(),
+            fpr=100 * float(alarms.sum() / n.sum()),
+            macro_fpr=100 * float((alarms[present] / n[present]).mean()),
+            error_fpr=100 * float(errors[name].sum() / wrong.sum()),
+            correct_fpr=100 * float((alarms - errors[name]).sum() / (n - wrong).sum()),
+        )
+    p.write_json(study.output / "transfer.json", result)
+
+
 def compare(scores, meta, cuts, pairs, metrics=None):
     """Paired ranking, operating points and exchanges on exactly matched returns."""
     y, ids = meta["positive"], meta["instance"]
@@ -994,6 +1102,7 @@ def development(study):
     version = dev_version()
     start = time.monotonic()
     cuts = calibrate(study, version)
+    transfer(study, cuts)
     sections = dict(native_sections())
     anchors = {
         k: np.load(d / "scores.npy", mmap_mode="r")
@@ -1199,7 +1308,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=["ablate", "diagnose", "verify", "development", "complete", "spatial"],
+        choices=[
+            "ablate",
+            "diagnose",
+            "verify",
+            "development",
+            "complete",
+            "spatial",
+            "submission",
+        ],
     )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
@@ -1208,6 +1325,8 @@ def main():
             return spatial_support()
     p.configure_runtime()
     with threadpool_limits(limits=p.THREADS):
+        if args.action == "submission":
+            return submission()
         if args.action == "development":
             return development(ForecastStudy())
         if args.action == "complete":
