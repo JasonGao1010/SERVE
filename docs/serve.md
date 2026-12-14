@@ -78,3 +78,16 @@ Selection used the largest scan-instance in each specified outcome group. All re
 - **Loss at a matched false-alarm budget.** At 125/000146, instance 1 has 286 points. D alone found 13, D+C lost them all and the full model retained two. Adding a nonnegative channel can move the cutoff and suppress a previous hit in the ranking.
 
 The local measurements, exchanges and case data live in `assets/runs/serve/{ablation,diagnostics,limits}.json`. Reproduce them with `python study.py ablate` and `python study.py diagnose`. The complete-validation archive and the separate normal calibration should be read alongside this development study.
+
+## Are the fixed neighborhoods homogeneous on real normals?
+
+The measurement in `python study.py spatial` uses every mapped, in-range center in 49 sequence-206 diagnostic scans and the original nearest-neighbor ordering. It excludes unmapped endpoints. Two mapped classes always define distinct labeled regions. For matching thing categories, compare positive instance IDs. For matching stuff categories the available relation is only semantic. Of 186,395 mapped thing centers, 186,386 had instance IDs. Labels provide no direct physical surface identity for stuff.
+
+| Footprint | Directed pairs | Between regions | Centers with mixing | At least half foreign including self |
+| --- | ---: | ---: | ---: | ---: |
+| 1 m | 45,949,950 | 520,965 (1.134%) | 195,353 (3.371%) | 30,067 (0.519%) |
+| 0.25 m | 39,397,506 | 294,243 (0.747%) | 124,594 (2.150%) | 19,680 (0.340%) |
+
+At 1 m, 520,866 boundaries are between categories and 99 between identified instances of one category. At 0.25 m all observed crossings are between categories. The studied centers total 5,795,525. Among 1 m pairs with a larger radial than tangential separation, 1.706% cross regions, compared with 1.011% among the remaining pairs. At 0.25 m the rates are 1.038% and 0.689%. These are overlapping directed edges from one sequence. Radial separation alone would admit many incorrect conclusions about slanted surfaces.
+
+The count above measures potential mixing. Different regions need not supply different scores. A change in neighborhood purity need not improve detection. See [the proposed test](../program.md) and local `assets/runs/atg/spatial.json`. The counting pass used one CPU for 30.2 seconds plus startup.

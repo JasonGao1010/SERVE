@@ -4,24 +4,35 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 
+def neighbor_index(xyz, rows=None, *, workers=4):
+    """Use the full 32-neighbor query to preserve equal-distance tie ordering."""
+    if len(xyz) < 33:
+        raise ValueError("Expected at least 33 aligned returns")
+    full = rows is None
+    self_row = (np.arange(len(xyz)) if full else rows)[:, None]
+    d, ids = cKDTree(xyz).query(
+        xyz if full else xyz[rows], k=33, eps=0, workers=workers
+    )
+    order = np.argsort(np.where(ids == self_row, np.inf, d), axis=1, kind="stable")[
+        :, :8
+    ]
+    near = np.take_along_axis(ids, order, axis=1)
+    dist = np.take_along_axis(d, order, axis=1)
+    if (near == self_row).any():
+        raise ValueError("Repeated center")
+    return (
+        np.column_stack((self_row, near)).astype(np.int32),
+        np.column_stack((np.zeros(len(ids)), dist)),
+    )
+
+
 class Neighborhood:
     """Native LiDAR coordinates in metres. Retain self and up to eight other returns."""
 
     def __init__(self, xyz, classes, workers=4):
-        # The width of the original 32-neighbor query affects equal-distance ties.
-        if len(xyz) < 33 or len(classes) != len(xyz):
-            raise ValueError("Expected at least 33 aligned returns")
-        d, ids = cKDTree(xyz).query(xyz, k=33, eps=0, workers=workers)
-        self_row = np.arange(len(ids))[:, None]
-        order = np.argsort(np.where(ids == self_row, np.inf, d), axis=1, kind="stable")[
-            :, :8
-        ]
-        near = np.take_along_axis(ids, order, axis=1)
-        dist = np.take_along_axis(d, order, axis=1)
-        if (near == self_row).any():
-            raise ValueError("Repeated center")
-        self.ids = np.column_stack((self_row, near)).astype(np.int32)
-        self.metric = np.column_stack((np.zeros(len(ids)), dist))
+        if len(classes) != len(xyz):
+            raise ValueError("Misaligned class predictions")
+        self.ids, self.metric = neighbor_index(xyz, workers=workers)
         self.local = self.metric <= 1
         self.same = self.local & (classes[self.ids] == classes[:, None])
         self.distance = np.linalg.norm(xyz.astype(np.float64), axis=1)
@@ -60,3 +71,44 @@ def region_relation(classes, instances, rows, columns):
     )
     related = same & (~things | (instances[rows] == instances[columns]))
     return determined, related & determined
+
+
+def count_prefix(probability):
+    """Probability of each possible number of selected earlier entries."""
+    import torch
+    from torch.nn import functional as F
+
+    n, k = probability.shape
+    dist = probability.new_ones(n, 1)
+    counts = [F.pad(dist, (0, k - 1))]
+    for p in probability[:, :-1].split(1, dim=1):
+        dist = F.pad(dist * (1 - p), (0, 1)) + F.pad(dist * p, (1, 0))
+        counts.append(F.pad(dist, (0, k - dist.shape[1])))
+    return torch.stack(counts, dim=1)
+
+
+def expected_order(values, probability, *, maximum=False):
+    """Expected max or conventional median for independent memberships.
+
+    Each row includes its own center with probability one. Given a selected
+    sample, let b and a count selected entries below and above it in sorted
+    order. Its median weight is one if b=a and one half if |b-a|=1. Sorting
+    equal values in any order gives the same statistic. All arithmetic is FP64.
+    """
+    import torch
+    from torch.nn import functional as F
+
+    sorted_values, order = torch.sort(values.double(), dim=1, stable=True)
+    p = probability.double().gather(1, order)
+    if maximum:
+        higher = (1 - p[:, 1:]).flip(1).cumprod(1).flip(1)
+        weight = p * F.pad(higher, (0, 1), value=1)
+    else:
+        before = count_prefix(p)
+        after = count_prefix(p.flip(1)).flip(1)
+        equal = (before * after).sum(-1)
+        adjacent = (before[:, :, :-1] * after[:, :, 1:]).sum(-1) + (
+            before[:, :, 1:] * after[:, :, :-1]
+        ).sum(-1)
+        weight = p * (equal + 0.5 * adjacent)
+    return (weight * sorted_values).sum(1)

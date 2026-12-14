@@ -8,6 +8,7 @@ from surrounding cells. A second prediction reveals just the opposite stream.
 import argparse
 import hashlib
 import inspect
+import json
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +21,13 @@ from torch import nn
 from torch.nn import functional as F
 
 import prepare as p
-from spatial import Neighborhood
+from spatial import (
+    Neighborhood,
+    expected_order,
+    neighbor_index,
+    region_relation,
+    scan_iqr,
+)
 
 PAPER = p.RUNS / "recovery/paper/model.pt"
 INITIAL = p.RUNS / "atg/initial.pt"
@@ -233,6 +240,66 @@ def source_weights(state):
     return {k: state[k] for k in keep}
 
 
+def edge_features(xyzi, ids, metric, features, probability, semantic):
+    """One observed token per adjacent return. No target label or anomaly score enters.
+
+    Positions use the sensor frame in metres. Project separation into its
+    radial and remaining components. Remission contrast uses a bounded ratio
+    because the two data sources have different intensity ranges.
+    """
+    rows, cols = ids[:, :1], ids[:, 1:]
+    distance = metric[:, 1:]
+    x = xyzi.astype(np.float64)
+    r = np.linalg.norm(x[:, :3], axis=1)
+    radial = r[cols] - r[rows]
+    lateral = np.sqrt(np.maximum(distance**2 - radial**2, 0.0))
+    dz = x[cols, 2] - x[rows, 2]
+    i, j = x[rows, 3], x[cols, 3]
+    contrast = np.abs(i - j) / (np.abs(i) + np.abs(j) + 1e-8)
+    physical = np.stack(
+        (
+            distance,
+            lateral,
+            radial,
+            np.abs(radial) / distance.clip(min=1e-9),
+            dz,
+            np.abs(dz),
+            np.broadcast_to(r[rows] / 50, distance.shape),
+            contrast,
+        ),
+        axis=2,
+    )
+    cues = []
+    device = features.device
+    confidence = probability.amax(1)
+    for group in torch.as_tensor(ids, device=device).split(CHUNK):
+        left, right = group[:, :1], group[:, 1:]
+        similarity = features[left] * features[right]
+        a, b = semantic[left], semantic[right]
+        cues.append(
+            torch.stack(
+                (
+                    similarity[:, :, :48].sum(2),
+                    similarity[:, :, 48:].sum(2),
+                    (probability[left] * probability[right]).sum(2),
+                    probability[left, b],
+                    probability[right, a],
+                    confidence[left].expand_as(b),
+                    confidence[right],
+                    (a == b).float(),
+                ),
+                dim=2,
+            )
+        )
+    return torch.cat(
+        (
+            torch.as_tensor(physical, dtype=torch.float32, device=device),
+            torch.cat(cues),
+        ),
+        dim=2,
+    )
+
+
 class Sensor(nn.Module):
     """The immutable adapted host, physical taps and normal calibration."""
 
@@ -372,15 +439,18 @@ class Sensor(nn.Module):
         return score.to(context.device)
 
     @torch.no_grad()
-    def observe(self, xyzi, indices=None):
+    def observe(self, xyzi, indices=None, *, graph=None):
         """Encode every return. A fitting query subset only restricts pointwise targets."""
         full = indices is None
         choose = slice(None) if full else indices
         sample = p.to_device(p.voxelize(xyzi), "cuda")
         idx = choose if full else torch.as_tensor(indices, device="cuda")
-        a, energy, context, gn, shallow = self.view(sample, idx)
+        # Relations need endpoint features on the same native scan. Restrict
+        # the expensive retrieval to the selected centers during normal fitting.
+        taps = idx if graph is None else slice(None)
+        a, energy, context, gn, shallow = self.view(sample, taps)
         alternate, second, other, gr, second_shallow = self.view(
-            p.complementary_view(sample), idx
+            p.complementary_view(sample), taps
         )
         use = p.semantic_ambiguity(second) < p.semantic_ambiguity(energy)
         energy = torch.where(use[:, None], second, energy)
@@ -389,6 +459,14 @@ class Sensor(nn.Module):
         geometry = geometry + (self.orbit(orbit) + geometry @ self.geometry_weight)
         av = F.normalize(a, dim=1)
         gv = F.normalize(geometry, dim=1)
+        probs = torch.softmax(-energy, dim=1)
+        semantic = energy.argmin(1)
+        if graph is not None:
+            edges = edge_features(xyzi, *graph, torch.cat((av, gv), 1), probs, semantic)
+            a, alternate, geometry, av, gv, shallow, second_shallow = (
+                v[idx]
+                for v in (a, alternate, geometry, av, gv, shallow, second_shallow)
+            )
         difference = torch.cat(
             [
                 self.scene_a(x * math.sqrt(48)) - self.scene_g(y * math.sqrt(64))
@@ -400,8 +478,11 @@ class Sensor(nn.Module):
         evidence["feature"] = torch.cat((av, gv), dim=1)
         evidence["local"] = self.local_ids(shallow, second_shallow)
         evidence["range"] = torch.linalg.vector_norm(sample["xyzi"][idx, :3], dim=1)
-        probs = torch.softmax(-energy, dim=1)
-        evidence["semantic"] = energy[idx].argmin(1)
+        if graph is not None:
+            evidence["edges"] = edges
+        if full:
+            evidence["probability"] = probs
+        evidence["semantic"] = semantic[idx]
         evidence["confidence"] = probs[idx].amax(1)
         probabilities = probs.cpu().numpy()
         neighborhoods = [
@@ -425,8 +506,8 @@ class Sensor(nn.Module):
         q = self.score_quantiles
         values = torch.stack((evidence["ambiguity"], evidence["appearance_radius"]), 1)
         raw = ((values - q[:2, 1]) / (q[:2, 2] - q[:2, 0])).sum(1)
-        a = space.appearance(
-            raw.cpu().numpy(),
+        scaled = raw.cpu().numpy() / np.interp(
+            space.distance,
             self.weights["range_centers"].numpy(),
             self.weights["range_scales"].numpy(),
         )
@@ -435,8 +516,8 @@ class Sensor(nn.Module):
             excess(evidence["scale_error"], self.fine_quantiles),
         )
         evidence.update(
-            A=torch.from_numpy(a).to(g.device),
             G=g,
+            scaled=torch.from_numpy(scaled),
             raw_appearance_score=raw.float(),
             D=excess(evidence["joint_distance"], q[3]),
         )
@@ -446,6 +527,58 @@ def set_loss(logits, ids):
     """Separate the mean log loss of four identities from the loss of their union."""
     lp = F.log_softmax(logits, dim=1).gather(1, ids)
     return -lp.mean(1), -torch.logsumexp(lp, dim=1)
+
+
+class RegionAttention(nn.Module):
+    """Infer which adjacent measurements belong together, starting at SERVE's masks."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("center", torch.zeros(16))
+        self.register_buffer("scale", torch.ones(16))
+        self.register_buffer("context", torch.ones(()))
+        self.query = nn.Parameter(torch.eye(16))
+        self.key = nn.Parameter(torch.eye(16))
+        self.value = nn.Parameter(torch.eye(16))
+        self.mix = nn.Parameter(torch.eye(32))
+        self.bias = nn.Parameter(torch.zeros(32))
+        self.output = nn.Parameter(torch.zeros(32, 2))
+        self.offset = nn.Parameter(torch.zeros(2))
+
+    def forward(self, edges, nearby):
+        """Predict two conditional means. Clamp only for deployment and evaluation."""
+        x = ((edges - self.center) / self.scale) * nearby.unsqueeze(-1)
+
+        def heads(matrix):
+            return (x @ matrix).reshape(-1, 8, 4, 4).transpose(1, 2)
+
+        query, key, value = (heads(w) for w in (self.query, self.key, self.value))
+        attention = (query @ key.transpose(-1, -2)) / 2
+        valid = nearby[:, None, None, :]
+        mass = attention.masked_fill(~valid, -1e4).softmax(-1) * valid
+        pooled = (mass @ value).transpose(1, 2).reshape(-1, 8, 16)
+        individual = value.transpose(1, 2).reshape(-1, 8, 16)
+        joint = torch.cat((x, torch.lerp(individual, pooled, self.context)), dim=-1)
+        change = F.gelu(joint @ self.mix + self.bias) @ self.output + self.offset
+        same = edges[:, :, 15]
+        initial = torch.stack((torch.ones_like(same), same), dim=2)
+        return initial + change
+
+    def memberships(self, data, xyzi, space):
+        edges = edge_features(
+            xyzi,
+            space.ids,
+            space.metric,
+            data["feature"],
+            data["probability"],
+            data["semantic"],
+        )
+        valid = torch.as_tensor(space.local[:, 1:], device=edges.device)
+        probability = torch.cat(
+            [self(e, mask) for e, mask in zip(edges.split(CHUNK), valid.split(CHUNK))]
+        )
+        probability = probability.clamp(0, 1) * valid[:, :, None]
+        return F.pad(probability, (0, 0, 1, 0), value=1.0)
 
 
 class TemplateAttention(nn.Module):
@@ -458,6 +591,7 @@ class TemplateAttention(nn.Module):
 
     def __init__(self):
         super().__init__()
+        self.region = RegionAttention()
         self.stem = nn.Linear(41, 64)
         self.scene = nn.Linear(64, NREF)
         self.ridge = nn.Parameter(torch.zeros(40, 112))
@@ -617,7 +751,17 @@ def measure(network, data):
     return {k: torch.cat([part[k] for part in parts]) for k in parts[0]}
 
 
-def readout(values, space, mode):
+def pool_appearance(scaled, membership, space):
+    """Use one learned relation for the radius-limited median and dilation."""
+    ids = torch.as_tensor(space.ids, device=membership.device)
+    narrow = torch.as_tensor(space.metric <= 0.25, device=membership.device)
+    p_a = membership[:, :, 0]
+    filtered = expected_order(scaled.to(membership.device)[ids], p_a)
+    dilated = expected_order(filtered[ids], p_a * narrow, maximum=True)
+    return torch.from_numpy(scan_iqr(dilated.cpu().numpy()))
+
+
+def readout(values, space, mode, membership=None):
     """Return FP64 spatial evidence and FP32 scores for the actual returns."""
     if mode not in READOUTS:
         raise ValueError(f"Unknown readout {mode}")
@@ -628,7 +772,12 @@ def readout(values, space, mode):
         interaction = d + e + c + local
     if mode in ("paired", "paired-maximum"):
         interaction = interaction + u
-    pooled = space.median(interaction)
+    if membership is None:
+        pooled = space.median(interaction)
+    else:
+        ids = torch.as_tensor(space.ids, device=membership.device)
+        points = torch.as_tensor(interaction, device=membership.device)
+        pooled = expected_order(points[ids], membership[:, :, 1]).cpu().numpy()
     return pooled, (a + g + pooled).astype(np.float32)
 
 
@@ -681,6 +830,11 @@ class ATGFormer:
         weights, self.network, self.mode = load_model(path)
         self.sensor = Sensor(p.FrozenHost(), weights).cuda().eval()
 
+    def pool(self, data, points, space, region):
+        membership = region.memberships(data, points, space)
+        data["A"] = pool_appearance(data["scaled"], membership, space)
+        return readout(data, space, self.mode, membership)
+
     @torch.inference_mode()
     def predict(self, xyzi, *, trace=None):
         slots = p.decode(xyzi)
@@ -692,7 +846,7 @@ class ATGFormer:
         space = Neighborhood(points[:, :3], data["semantic"].cpu().numpy())
         self.sensor.marginals(data, space)
         data.update(support(self.network, data))
-        interaction, score = readout(data, space, self.mode)
+        interaction, score = self.pool(data, points, space, self.network.region)
         result[slots] = score
         if trace is not None:
             trace.update(data)
@@ -727,7 +881,7 @@ def normal_partitions():
 
 def normal_points(key, calibration):
     s, f = key
-    xyzi, slots, labels, _, source, annotation, start = p.normal_scan(s, f)
+    xyzi, slots, labels, instance, source, annotation, start = p.normal_scan(s, f)
     if calibration:
         if s != 201:
             raise ValueError("Only STU 201 calibrates support")
@@ -743,7 +897,7 @@ def normal_points(key, calibration):
         indices = rng.choice(allowed, count, replace=False)
     if not len(indices) or len(np.unique(indices)) != len(indices):
         raise ValueError("Invalid normal identities")
-    return xyzi, indices, slots[indices], labels[indices], source, annotation
+    return xyzi, indices, slots[indices], labels, instance, source, annotation
 
 
 def sensor_version(*extra):
@@ -755,6 +909,7 @@ def sensor_version(*extra):
         recovered_rows,
         NormalMemory,
         face_cells,
+        neighbor_index,
         Sensor,
         *extra,
     )
@@ -769,7 +924,9 @@ def sensor_version(*extra):
 
 def normal_version():
     return dict(
-        sensor_version(normal_partitions, normal_points, gather),
+        sensor_version(
+            normal_partitions, normal_points, gather, edge_features, region_relation
+        ),
         enrollment=list(ENROLLMENT),
         operating=OPERATING,
         fields=list(INPUTS),
@@ -789,12 +946,12 @@ def collect_normal():
     sensor = Sensor(p.FrozenHost(), weights).cuda().eval()
     version = normal_version()
     OBSERVATIONS.mkdir(exist_ok=True)
-    p.disk_check(2_500_000_000)
+    p.disk_check(3_000_000_000)
     start = time.monotonic()
     for part, keys in normal_partitions().items():
         total = 0
         for i, key in enumerate(keys):
-            xyzi, idx, slots, classes, source, annotation = normal_points(
+            xyzi, idx, slots, classes, instances, source, annotation = normal_points(
                 key, part == "calibration"
             )
             path = OBSERVATIONS / f"{key[0]}-{key[1]}.pt"
@@ -806,13 +963,29 @@ def collect_normal():
                 ):
                     raise ValueError(f"Stale normal features {key}")
             else:
-                z = sensor.observe(xyzi, idx)
+                graph = (
+                    None if part == "calibration" else neighbor_index(xyzi[:, :3], idx)
+                )
+                z = sensor.observe(xyzi, idx, graph=graph)
                 data = gather(z, slice(None))
+                if graph is not None:
+                    ids, distances = graph
+                    valid, related = region_relation(
+                        classes, instances, ids[:, :1], ids[:, 1:]
+                    )
+                    target = np.where(
+                        valid & (distances[:, 1:] <= 1), related, -1
+                    ).astype(np.int8)
+                    data.update(
+                        edges=z["edges"],
+                        relation=torch.from_numpy(target),
+                        nearby=torch.from_numpy(distances[:, 1:] <= 1),
+                    )
                 data.update(
                     semantic=z["semantic"],
                     confidence=z["confidence"],
                     slot=torch.from_numpy(slots),
-                    label=torch.from_numpy(classes),
+                    label=torch.from_numpy(classes[idx]),
                     frame=torch.full((len(slots),), key[1]),
                 )
                 if not all(v.isfinite().all() for v in data.values()):
@@ -833,7 +1006,7 @@ def collect_normal():
             raise ValueError("Historical support calibration sample changed")
 
 
-def normal_data(part):
+def normal_data(part, *, relations=False):
     keys = normal_partitions()[part]
     version = normal_version()
     batches = []
@@ -850,7 +1023,12 @@ def normal_data(part):
             ):
                 raise ValueError("Different normal scan or annotation")
         batches.append(obs["data"])
-    return {k: torch.cat([b[k] for b in batches]).cuda() for k in batches[0]}
+    fields = (
+        ("edges", "nearby", "relation", "frame")
+        if relations
+        else (*INPUTS, "tokens", "frame", "semantic", "confidence", "label", "slot")
+    )
+    return {k: torch.cat([b[k] for b in batches]).cuda() for k in fields}
 
 
 LOSSES = (
@@ -863,6 +1041,7 @@ LOSSES = (
     "g_loss",
 )
 PAIRED = INITIAL.parent / "paired"
+REGIONS = INITIAL.parent / "regions"
 
 
 @torch.no_grad()
@@ -996,6 +1175,7 @@ def fit():
     fit_prior(net, train)
     control = deepcopy(net.query)
     order = torch.from_numpy(np.random.default_rng(206).permutation(NREF)).cuda()
+    net.region.requires_grad_(False)
     opt = torch.optim.Adam([*net.parameters(), *control.parameters()], lr=0.001)
     start = time.monotonic()
     history = {}
@@ -1077,9 +1257,190 @@ def fit():
     )
 
 
+@torch.inference_mode()
+def region_report(model, data):
+    outputs = torch.cat(
+        [
+            model(x, m)
+            for x, m in zip(data["edges"].split(CHUNK), data["nearby"].split(CHUNK))
+        ]
+    )
+    p = outputs.clamp(0, 1)
+    y = data["relation"]
+    valid = y >= 0
+    residual = (p[valid] - y[valid][:, None]).double()
+    return dict(
+        pairs=int(valid.sum()),
+        boundaries=int((y == 0).sum()),
+        brier=float(residual.square().mean()),
+        by_prior=residual.square().mean(0).tolist(),
+        across=p[y == 0].double().mean(0).tolist(),
+        within=p[y == 1].double().mean(0).tolist(),
+        hard_error=(((p[valid] >= 0.5) != y[valid][:, None]).double().mean(0)).tolist(),
+    )
+
+
+def fit_regions():
+    """Fit region relations under two initial masks with identical batches."""
+    from copy import deepcopy
+
+    if REGIONS.exists():
+        raise FileExistsError(REGIONS)
+    parent = PAIRED / "aligned.pt"
+    weights, net, mode = load_model(parent)
+    train = normal_data("train", relations=True)
+    selection = normal_data("selection", relations=True)
+    diagnostic = normal_data("diagnostic", relations=True)
+    initial = net.region
+    start = time.monotonic()
+    valid = train["relation"] >= 0
+    values = train["edges"][valid].double()
+    std, mean = torch.std_mean(values, dim=0)
+    initial.center.copy_(mean)
+    initial.scale.copy_(std.clamp_min(1e-6))
+    del values
+    pointwise = deepcopy(initial)
+    pointwise.context.zero_()
+    models = {"attention": initial, "individual": pointwise}
+    opt = torch.optim.Adam(
+        [p for m in models.values() for p in m.parameters()], lr=0.001
+    )
+    stream = batches(len(valid), max(p.UPDATES), 1024)
+    history = {}
+    best = None
+    for step in range(max(p.UPDATES) + 1):
+        if step:
+            idx = next(stream)
+            x, nearby, truth = (train[k][idx] for k in ("edges", "nearby", "relation"))
+            mask = truth >= 0
+            opt.zero_grad(set_to_none=True)
+            loss = 0
+            for model in models.values():
+                # The unclipped squared loss gives a gradient at a wrong hard
+                # assignment. Deployment projects the conditional mean to [0, 1].
+                residual = model(x, nearby) - truth.unsqueeze(2)
+                loss = loss + (residual.square() * mask.unsqueeze(2)).sum() / (
+                    2 * mask.sum()
+                )
+            loss.backward()
+            opt.step()
+        if step not in p.UPDATES:
+            continue
+        item = {
+            name: dict(
+                selection=region_report(model, selection),
+                diagnostic=region_report(model, diagnostic),
+            )
+            for name, model in models.items()
+        }
+        history[step] = item
+        error = item["attention"]["selection"]["brier"]
+        if not math.isfinite(error):
+            raise ArithmeticError("Nonfinite region objective")
+        print(
+            f"Update {step}, selection Brier {error:.8f}, "
+            f"individual {item['individual']['selection']['brier']:.8f} "
+            f"in {time.monotonic() - start:.1f}s",
+            flush=True,
+        )
+        if best is None or error < best[1]:
+            best = step, error, deepcopy(models)
+    step, _, selected = best
+    transfer = normal_data("transfer", relations=True)
+    result = dict(
+        parent=p.digest(parent),
+        updates=history,
+        selected=step,
+        train_pairs=int(valid.sum()),
+        train_boundaries=int((train["relation"] == 0).sum()),
+    )
+    result["transfer"] = {"initial": region_report(RegionAttention().cuda(), transfer)}
+    REGIONS.mkdir()
+    for name, model in selected.items():
+        result["transfer"][name] = region_report(model, transfer)
+        net.region = model
+        save_model(REGIONS / f"{name}.pt", weights, net, mode)
+    result.update(
+        seconds=time.monotonic() - start,
+        peak_gpu_bytes=torch.cuda.max_memory_allocated(),
+    )
+    p.write_json(REGIONS / "normal.json", result)
+    print(f"Selected {step}, peak {result['peak_gpu_bytes'] / 1e9:.2f} GB", flush=True)
+
+
+def check_region_parent(network, parent):
+    state = parent.state_dict()
+    for key, value in network.state_dict().items():
+        if not key.startswith("region.") and not torch.equal(state[key], value):
+            raise ValueError(f"Spatial comparison changed {key}")
+
+
+def score_with_parent(model, directory, checkpoint):
+    """Share the verified frozen sensor and identical queries for both native exports."""
+    if (
+        directory.resolve() != REGIONS
+        or checkpoint.resolve() != REGIONS / "attention.pt"
+    ):
+        raise ValueError("The paired export is defined for the fitted region model")
+    weights, parent, mode = load_model(PAIRED / "aligned.pt")
+    check_region_parent(model.network, parent)
+    if mode != model.mode or any(
+        not torch.equal(model.sensor.weights[k], v) for k, v in weights.items()
+    ):
+        raise ValueError("Unmatched readout or sensor")
+    final, partial = PAIRED / "scores.npy", PAIRED / "scores.partial.npy"
+    if final.exists():
+        raise FileExistsError(final)
+    state = directory / "prediction.json"
+    i = json.loads(state.read_text())["scans"] if state.exists() else 0
+    n = sum(p.STU_RECORDS[k][0] for k in p.VALIDATION)
+    offset = sum(p.STU_RECORDS[k][0] for k in p.VALIDATION[:i])
+    p.disk_check(8 * (n - offset) + 150_000_000)
+    companion = np.lib.format.open_memmap(
+        partial, "r+" if i else "w+", dtype=np.float32, shape=(n,)
+    )
+
+    def predict(x):
+        nonlocal i, offset
+        trace = {}
+        primary = model.predict(x, trace=trace)
+        slots = trace["slots"]
+        _, score = model.pool(trace, x[slots], trace["space"], parent.region)
+        if not np.isfinite(score).all():
+            raise ValueError("Invalid parent scores")
+        companion[offset : offset + len(x)] = 0
+        companion[offset + slots] = score
+        i += 1
+        offset += len(x)
+        if i % 25 == 0 or i == len(p.VALIDATION):
+            companion.flush()
+        return primary
+
+    p.score_validation(predict, directory, checkpoint)
+    if offset != n:
+        raise ValueError("Parent prediction length changed")
+    companion.flush()
+    partial.replace(final)
+    p.write_json(
+        PAIRED / "prediction.json",
+        dict(
+            scans=i,
+            model=dict(
+                checkpoint=p.digest(PAIRED / "aligned.pt"),
+                program=p.digest(__file__),
+                environment=p.digest(p.__file__),
+                pilot=False,
+            ),
+        ),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("initialize", "collect", "fit", "score"))
+    parser.add_argument(
+        "action", choices=("initialize", "collect", "fit", "regions", "score")
+    )
+    parser.add_argument("--include-parent", action="store_true")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--directory", type=Path)
     args = parser.parse_args()
@@ -1088,11 +1449,15 @@ def main():
         return initialize()
     if args.action == "collect":
         return collect_normal()
+    if args.action == "regions":
+        return fit_regions()
     if args.action == "fit":
         return fit()
     if args.checkpoint is None or args.directory is None:
         parser.error("Scoring requires --checkpoint and --directory")
     model = ATGFormer(args.checkpoint)
+    if args.include_parent:
+        return score_with_parent(model, args.directory, args.checkpoint)
     p.score_validation(model.predict, args.directory, args.checkpoint)
 
 

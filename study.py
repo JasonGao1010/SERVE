@@ -669,6 +669,8 @@ def save_observation(key, trace, version):
         "D",
         "semantic",
         "confidence",
+        "probability",
+        "scaled",
     )
     data = {k: trace[k].cpu() for k in fields}
     data["slots"] = torch.from_numpy(trace["slots"])
@@ -748,7 +750,7 @@ def verify():
         return
     partial = ADDITIVE / "scores.partial.npy"
     p.disk_check(
-        130_000_000 * (len(DEV) - state["dev"]) + 4 * (len(scores) - state["slots"])
+        165_000_000 * (len(DEV) - state["dev"]) + 4 * (len(scores) - state["slots"])
     )
     summed = np.lib.format.open_memmap(
         partial, "r+" if state["scans"] else "w+", dtype="<f4", shape=scores.shape
@@ -791,7 +793,7 @@ def verify():
             summed.flush()
             p.write_json(path, state)
             if (i + 1) % 200 == 0:
-                p.disk_check(130_000_000 * (len(DEV) - state["dev"]))
+                p.disk_check(165_000_000 * (len(DEV) - state["dev"]))
             print(
                 f"Exact {i + 1}/{len(p.VALIDATION)}, {state['dev']} traces, "
                 f"{state['seconds']:.1f}s, peak {state['peak_gpu_bytes'] / 1e9:.2f} GB",
@@ -816,6 +818,11 @@ class ForecastStudy:
         self.fitted, self.other = [
             self.load(self.output / f"{name}.pt") for name in ("aligned", "permuted")
         ]
+        self.regions = {}
+        for name in ("attention", "individual"):
+            model = self.load(train.REGIONS / f"{name}.pt")
+            train.check_region_parent(model, self.fitted)
+            self.regions[name] = model.region
 
     def load(self, path):
         import train
@@ -828,7 +835,7 @@ class ForecastStudy:
             raise ValueError("Changed sensor requires fresh measurements")
         return net
 
-    def readouts(self, data, space):
+    def readouts(self, data, space, xyzi):
         import train
 
         def predict(net, modes):
@@ -838,6 +845,11 @@ class ForecastStudy:
         scores = predict(
             self.initial, {"paper": "paired-maximum", "additive": "additive"}
         )
+        region = self.regions["attention"].memberships(data, xyzi, space)
+        adapted = train.pool_appearance(data["scaled"], region, space)
+        scores["fixed-region"] = train.readout(
+            dict(data, A=adapted), space, "additive", region
+        )[1]
         scores.update(predict(self.other, {"permuted": "paired"}))
         scores.update(
             predict(
@@ -850,6 +862,15 @@ class ForecastStudy:
                 },
             )
         )
+        changed = dict(data, A=adapted)
+        scores["appearance-region"] = train.readout(changed, space, "paired")[1]
+        scores["joint-region"] = train.readout(data, space, "paired", region)[1]
+        scores["regions"] = train.readout(changed, space, "paired", region)[1]
+        individual = self.regions["individual"].memberships(data, xyzi, space)
+        point = train.pool_appearance(data["scaled"], individual, space)
+        scores["individual"] = train.readout(
+            dict(data, A=point), space, "paired", individual
+        )[1]
         return scores
 
 
@@ -874,7 +895,7 @@ def calibrate(study, version):
             del trace
         slots, data, space = observation(key, x, version)
         valid = p.in_range(x[slots]) & (target[slots] == 1)
-        scores = study.readouts(data, space)
+        scores = study.readouts(data, space, x[slots])
         for k, v in scores.items():
             samples.setdefault(k, []).append(v[valid])
         if (i + 1) % 8 == 0:
@@ -993,7 +1014,7 @@ def development(study):
     for i, key in enumerate(DEV):
         x, y, eligible = frame(key)
         slots, data, space = observation(key, x, version)
-        predictions = study.readouts(data, space)
+        predictions = study.readouts(data, space, x[slots])
         for k, anchor in anchors.items():
             check_output(
                 f"cached {k} {key}", predictions[k], anchor[sections[key]][slots]
@@ -1024,13 +1045,22 @@ def development(study):
         ("paired", "permuted"),
         ("paired", "additive"),
         ("paired", "paper"),
+        ("appearance-region", "paired"),
+        ("joint-region", "paired"),
+        ("fixed-region", "additive"),
+        ("regions", "paired"),
+        ("regions", "individual"),
+        ("regions", "fixed-region"),
+        ("regions", "additive"),
+        ("regions", "paper"),
     ]
     result = compare(scores, meta, cuts, pairs)
     result.update(
         seconds=time.monotonic() - start,
         peak_gpu_bytes=torch.cuda.max_memory_allocated(),
     )
-    np.save(study.output / "dev.npy", scores["paired"])
+    for name in ("paired", "regions"):
+        np.save(study.output / f"{name}.npy", scores[name])
     p.write_json(study.output / "dev.json", result)
 
 
@@ -1038,13 +1068,20 @@ def complete(directory):
     """Compare native full runs. Recheck cached development scores on the raw path."""
     if DEV != sorted(DEV):
         raise ValueError("Unexpected development order")
-    paths = dict(paper=SERVE, additive=ADDITIVE, paired=directory)
+    paths = dict(
+        paper=SERVE,
+        additive=ADDITIVE,
+        paired=directory,
+        regions=directory.parent / "regions",
+    )
     metrics = {
         k: json.loads((d / "metrics.json").read_text()) for k, d in paths.items()
     }
     source = {k: np.load(d / "scores.npy", mmap_mode="r") for k, d in paths.items()}
     cuts = json.loads((directory / "calibration.json").read_text())
-    cached = np.load(directory / "dev.npy", mmap_mode="r")
+    cached = {
+        k: np.load(directory / f"{k}.npy", mmap_mode="r") for k in ("paired", "regions")
+    }
     n = 193792470 + 87499
     meta = {
         k: np.empty(n, dtype)
@@ -1070,21 +1107,27 @@ def complete(directory):
             scores[k][s] = raw[sl][keep]
         if key in DEV:
             stop = dev_offset + len(truth)
-            check_output(
-                f"live learned readout {key}",
-                scores["paired"][s],
-                cached[dev_offset:stop],
-            )
+            for name, dev in cached.items():
+                check_output(
+                    f"live {name} readout {key}", scores[name][s], dev[dev_offset:stop]
+                )
             dev_offset = stop
         cursor = s.stop
     if (cursor, valid, meta["positive"].sum(), dev_offset) != (
         n,
         1960,
         87499,
-        len(cached),
+        len(cached["paired"]),
     ):
         raise ValueError("Full population or subset changed")
-    pairs = [("additive", "paper"), ("paired", "additive"), ("paired", "paper")]
+    pairs = [
+        ("additive", "paper"),
+        ("paired", "additive"),
+        ("paired", "paper"),
+        ("regions", "paired"),
+        ("regions", "additive"),
+        ("regions", "paper"),
+    ]
     result = compare(scores, meta, cuts, pairs, metrics)
     ref = result["readouts"]["paper"]["calibrated"]
     if (ref["tp"], ref["fp"]) != (74459, 991452):

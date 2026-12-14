@@ -67,16 +67,19 @@ python train.py initialize
 python study.py verify
 python train.py collect
 python train.py fit
+python study.py spatial
+python train.py regions
 python study.py development
 ```
 
-The parity check streams over the full reference, retaining frozen features for the 192 development scans and the fixed additive control. Collection and fitting are restricted to normal data. The selection rule also allows the initial state to win. With a fitted predictor, score the locked primary on raw scans. The development study fits operating thresholds on 32 full normal scans. The final comparison checks every eligible development prediction against the live export.
+The parity check streams over the full reference, retaining frozen features for the 192 development scans and the fixed additive control. Collection and fitting are restricted to normal data. The selection rule also allows the initial state to win. The spatial experiment learns which neighbors may share evidence. With fitted predictors, score both locked versions on raw scans in one pass. The development study fits operating thresholds on 32 full normal scans. The final comparison checks every eligible development prediction against the live export.
 
 ```bash
-run=assets/runs/atg/paired
-python train.py score --checkpoint "$run/aligned.pt" --directory "$run"
+run=assets/runs/atg/regions
+python train.py score --checkpoint "$run/attention.pt" --directory "$run" --include-parent
 python -c 'import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / "atg/additive"))'
 python -c 'import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / "atg/paired"))'
+python -c 'import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / "atg/regions"))'
 python study.py complete
 ```
 
