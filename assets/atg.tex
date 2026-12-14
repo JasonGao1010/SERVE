@@ -19,65 +19,88 @@
 \newcommand{\boxx}[6]{\path[fill=#5,draw=#6,line width=.57pt,rounded corners=4pt] (#1,#2) rectangle (#3,#4);}
 \begin{document}
 \begin{tikzpicture}[x=1cm,y=-1cm,every node/.style={text=ink,inner sep=0pt,font=\fs{12}},flow/.style={-{Stealth[length=2.7mm,width=2mm]},line width=.95pt,draw=muted},minor/.style={text=muted,font=\fs{11}}]
-\fill[paper] (0,0) rectangle (22,23.75);
-\fill[ink] (0,0) rectangle (22,2.20);
-\node[anchor=west,text=white,font=\fs{25}\bfseries] at (.6,.75) {ATG-Transformer};
-\node[anchor=east,text=white,font=\fs{13}] at (21.35,.8) {Proposed inference for one LiDAR return};
-\node[anchor=west,text=white,font=\fs{14}] at (.64,1.65) {Can a single known group explain both the appearance and the measured shape?};
-\stage{2.93}{1}{Keep the observations fixed}
-\node[minor,anchor=east] at (21.3,2.93) {Preserve the original return identity};
-\boxx{.55}{3.55}{7.25}{5.84}{Abg}{A}
-\boxx{7.65}{3.55}{14.35}{5.84}{white}{line}
-\boxx{14.75}{3.55}{21.45}{5.84}{Gbg}{G}
-\node[text=A,font=\fs{14}\bfseries] at (3.9,4.02) {Appearance $A$};
-\node at (3.9,4.73) {Frozen host features and remission};
-\node at (3.9,5.32) {Fixed channel symbols $a_b$};
-\node[font=\fs{14}\bfseries] at (11,4.02) {Observed context $H$};
-\node at (11,4.73) {Range, ray directions, visibility};
-\node at (11,5.32) {Spatial attention outside the patch};
-\node[text=G,font=\fs{14}\bfseries] at (18.1,4.02) {Geometry $G$};
-\node at (18.1,4.73) {Signed depth differences in meters};
-\node at (18.1,5.32) {Visible sector symbols $g_b$};
-\foreach \x in {3.9,11,18.1} \draw[flow] (\x,5.85)--(\x,6.36);
-\boxx{.55}{6.4}{21.45}{9.86}{white}{line}
-\stage{7.00}{2}{Predict with paired normal templates $T$}
-\node[anchor=east,text=T,font=\fs{12}\bfseries] at (21,7) {Repeat for every supported group $c$};
-\node at (11,7.65) {Each paired template predicts A and G. Masked attention uses past observations from the corresponding stream.};
-\draw[line] (1,8.14)--(21,8.14);
-\node[text=A,font=\fs{12}\bfseries] at (3.9,8.59) {Appearance prediction};
-\node at (3.9,9.29) {$F_{bj}=p(a_b\mid a_{<b},j,c,h)$};
-\node[text=T,font=\fs{12}\bfseries] at (11,8.59) {Retain or reselect within $c$};
-\node at (11,9.29) {$s_{bj}\in[0,1],\quad\pi_b(j\mid c,h)$};
-\node[text=G,font=\fs{12}\bfseries] at (18.1,8.59) {Geometry prediction};
-\node at (18.1,9.29) {$G_{bj}=p(g_b\mid g_{<b},j,c,h)$};
-\draw[flow] (11,9.87)--(11,10.42);
-\boxx{.55}{10.47}{21.45}{17.55}{white}{line}
-\stage{11.07}{3}{Update three distributions over the same template states}
-\node[minor,anchor=east] at (21,11.08) {Blocks $b=1,\ldots,B$};
-\boxx{.95}{11.65}{6.87}{13.21}{Abg}{Abg}
-\boxx{8.04}{11.65}{13.96}{13.21}{Tbg}{Tbg}
-\boxx{15.13}{11.65}{21.05}{13.21}{Gbg}{Gbg}
-\node[text=A,font=\fs{12}\bfseries] at (3.9,12.05) {Appearance};
-\node at (3.9,12.77) {$L^A_{bj}=F_{bj}$};
-\node[text=T,font=\fs{12}\bfseries] at (11,12.05) {Joint verification};
-\node at (11,12.77) {$L^J_{bj}=F_{bj}\,G_{bj}$};
-\node[text=G,font=\fs{12}\bfseries] at (18.1,12.05) {Geometry};
-\node at (18.1,12.77) {$L^G_{bj}=G_{bj}$};
-\node at (11,13.68) {For each pass $D\in\{A,J,G\}$, start at $v^D_1=\pi_1$. For later blocks, predict the next attention weights.};
-\node[font=\fs{13}] at (11,14.63) {$\displaystyle v^D_{bk}=s_{bk}w^D_{b-1,k}+\pi_b(k)\sum_j (1-s_{bj})w^D_{b-1,j}$};
-\node[font=\fs{13}] at (11,15.88) {$\displaystyle Z^D_b=\sum_jv^D_{bj}L^D_{bj},\qquad w^D_{bj}=v^D_{bj}L^D_{bj}/Z^D_b$};
-\draw[line] (1,16.47)--(21,16.47);
-\node[text=A,font=\fs{13}] at (3.9,16.99) {$U_c=\prod_b Z_b^A$};
-\node[text=T,font=\fs{13}] at (11,16.99) {$J_c=\prod_b Z_b^J$};
-\node[text=G,font=\fs{13}] at (18.1,16.99) {$V_c=\prod_b Z_b^G$};
-\foreach \x in {3.9,11,18.1} \draw[flow] (\x,17.56)--(\x,18.08);
-\boxx{.55}{18.13}{21.45}{21.26}{white}{line}
-\stage{18.72}{4}{Test appearance, geometry, their pairing and their joint fit}
-\node at (11,19.45) {Build $B_A$ and $B_G$ from pooled normal predictions and a fixed reference measure in each stream.};
-\node[font=\fs{16}] at (11,20.48) {$\displaystyle E_c=\frac{1}{4}\left(\frac{B_A}{U_c}+\frac{B_G}{V_c}+\frac{U_cV_c}{J_c}+\frac{B_AB_G}{J_c}\right)$};
-\draw[flow] (11,21.27)--(11,21.78);
-\fill[ink,rounded corners=4pt] (.55,21.83) rectangle (21.45,23.24);
-\node[anchor=west,text=white,font=\fs{16}] at (1,22.54) {$\displaystyle S=\min_c\log E_c$};
-\node[anchor=east,text=white,font=\fs{13}] at (20.9,22.54) {A high score requires evidence against every supported group.};
+\fill[paper] (0,0) rectangle (22,25.75);
+\fill[ink] (0,0) rectangle (22,2.28);
+\node[anchor=west,text=white,font=\fs{25}\bfseries] at (.63,.76) {ATG-Transformer};
+\node[anchor=east,text=white,font=\fs{13}] at (21.35,.8) {One original return $\longrightarrow$ one OOD score};
+\node[anchor=west,text=white,font=\fs{14}] at (.65,1.65) {Can any known class explain the appearance and physical shape together?};
+
+\stage{3.02}{1}{Observe a return at its native slot}
+\node[anchor=east,minor] at (21.33,3.03) {A single full scan enters the frozen semantic host};
+\boxx{.55}{3.6}{7.13}{7.0}{Abg}{A}
+\boxx{7.49}{3.6}{14.51}{7.0}{white}{line}
+\boxx{14.87}{3.6}{21.45}{7.0}{Gbg}{G}
+\node[text=A,font=\fs{15}\bfseries] at (3.84,4.11) {Appearance $A$};
+\node at (3.84,4.89) {19 class scores, 72 features};
+\node at (3.84,5.54) {and center remission};
+\node at (3.84,6.36) {Up to 16 local remission contrasts};
+\begin{scope}[shift={(9.25,5.3)},scale=.104]
+\foreach \w/\col/\edge in {9/paper/line,3/Gbg/G,1/Abg/A}{
+\foreach \i in {-1,0,1}\foreach \j in {-1,0,1}{
+\pgfmathtruncatemacro{\s}{abs(\i)+abs(\j)}
+\ifnum\s>0
+\path[draw=\edge,fill=\col,line width=.42pt] ({(\i-.5)*\w},{(\j-.5)*\w}) rectangle ({(\i+.5)*\w},{(\j+.5)*\w});
+\fill[\edge] ({\i*\w},{\j*\w}) circle (.024cm);
+\fi}}
+\fill[ink] (-.5,-.5) rectangle (.5,.5);
+\end{scope}
+\node[anchor=west,font=\fs{13}\bfseries] at (11.05,4.22) {Angular cells};
+\node[anchor=west,text=A] at (11.05,5.01) {8 near};
+\node[anchor=west,text=G] at (11.05,5.64) {8 wider};
+\node[anchor=west,text=muted] at (11.05,6.27) {8 outer};
+\node[text=G,font=\fs{15}\bfseries] at (18.16,4.11) {Geometry $G$};
+\node at (18.16,4.89) {Up to 16 corresponding rays};
+\node at (18.16,5.54) {Signed change in range};
+\node at (18.16,6.36) {Scale by physical ray separation};
+\foreach \x in {3.84,11,18.16} \draw[flow] (\x,7.01)--(\x,7.47);
+
+\boxx{.55}{7.51}{21.45}{9.64}{white}{line}
+\stage{8.09}{2}{Predict before revealing each measured symbol}
+\node[minor,anchor=east] at (21.03,8.09) {Two layers per stream};
+\node[font=\fs{12}] at (11,8.94) {Outer rays and acquisition conditions form $h$. Each stream sees $h$ and its past. Missing pairs add no evidence.};
+\draw[flow] (11,9.65)--(11,10.09);
+
+\boxx{.55}{10.14}{21.45}{15.67}{white}{line}
+\stage{10.76}{3}{Test a shared center and its local templates}
+\node[anchor=east,text=T,font=\fs{12}\bfseries] at (21.04,10.78) {Every class $c$ and available bank};
+\boxx{1.03}{11.43}{7.21}{13.68}{Tbg}{T}
+\node[text=T,font=\fs{14}\bfseries] at (4.12,11.91) {Root $j$};
+\node at (4.12,12.60) {Real paired center prototype};
+\node at (4.12,13.23) {Prior $\pi_0(j\mid h)$};
+\draw[flow] (7.22,12.55)--(8.14,12.55);
+\boxx{8.18}{11.43}{13.82}{13.68}{paper}{line}
+\node[font=\fs{14}\bfseries] at (11,11.91) {At slot $b$};
+\node at (11,12.60) {Retain the root with $s_{bj}$};
+\node at (11,13.23) {or draw a local mode};
+\draw[flow] (14.78,12.55)--(13.87,12.55);
+\boxx{14.8}{11.43}{20.98}{13.68}{Tbg}{T}
+\node[text=T,font=\fs{14}\bfseries] at (17.89,11.91) {Local mode $k$};
+\node at (17.89,12.60) {Observed ray pairs at $b$};
+\node at (17.89,13.23) {Prior $\pi_b(k\mid h)$};
+\node[font=\fs{15}] at (11,14.46) {$\displaystyle H^D_{bj}=s_{bj}L^{r,D}_{bj}+(1-s_{bj})\sum_k\pi_b(k)L^{l,D}_{bk}$};
+\node[minor] at (11,15.23) {Both measurements use the same choice. Each slot connects directly to the root.};
+\foreach \x in {3.84,11,18.16} \draw[flow] (\x,15.68)--(\x,16.09);
+
+\boxx{.55}{16.13}{7.13}{17.77}{Abg}{A}
+\boxx{7.49}{16.13}{14.51}{17.77}{Tbg}{T}
+\boxx{14.87}{16.13}{21.45}{17.77}{Gbg}{G}
+\node[text=A,font=\fs{13}\bfseries] at (3.84,16.61) {Appearance};
+\node at (3.84,17.27) {$L^A=F\quad\longrightarrow\quad U_c$};
+\node[text=T,font=\fs{13}\bfseries] at (11,16.61) {Paired observation};
+\node at (11,17.27) {$L^J=F G\quad\longrightarrow\quad J_c$};
+\node[text=G,font=\fs{13}\bfseries] at (18.16,16.61) {Geometry};
+\node at (18.16,17.27) {$L^G=G\quad\longrightarrow\quad V_c$};
+\node[font=\fs{14}] at (11,18.54) {$\displaystyle Z^D=\sum_j\pi_0(j)L^D_{0j}\prod\nolimits_{b=1}^{16}H^D_{bj}\quad\quad$ Use the same bank weights in all three passes.};
+\draw[flow] (11,19.04)--(11,19.54);
+
+\boxx{.55}{19.59}{21.45}{23.36}{white}{line}
+\stage{20.21}{4}{Compare four departures from a normal explanation}
+\node[font=\fs{15}] at (11,21.31) {$\displaystyle \frac{Q_c}{J_c}=\frac14\left(\frac{B_{A,c}}{U_c}+\frac{B_{G,c}}{V_c}+\frac{U_c V_c}{J_c}+\frac{B_{A,c} B_{G,c}}{J_c}\right)$};
+\node at (11,22.27) {The references protect the 19 class scores and the near ring as well as both complete streams.};
+\node at (11,22.90) {Share part of the comparison law across $C$ groups using $\bar Q=C^{-1}\sum_c Q_c$ and $\lambda=(C-1)/(2C-1)$.};
+\draw[flow] (11,23.37)--(11,23.78);
+\fill[ink,rounded corners=4pt] (.55,23.82) rectangle (21.45,25.31);
+\node[anchor=west,text=white,font=\fs{15}] at (1,24.55) {$\displaystyle S=\min_c\log\frac{\lambda Q_c+(1-\lambda)\bar Q}{J_c}$};
+\node[anchor=east,text=white,font=\fs{13}] at (20.95,24.55) {A high score requires evidence against every supported group.};
 \end{tikzpicture}
 \end{document}
