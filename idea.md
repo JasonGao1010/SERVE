@@ -1,3 +1,7 @@
-# Research idea
+# Rethinking SERVE
 
-These notes will trace how the idea develops, keeping the reasoning behind each decision separate from assumptions and open questions.
+## Starting point
+
+I have completed the SERVE manuscript and implemented the full method. I am still dissatisfied with the work.
+
+The first question is what, specifically, I find unsatisfactory and why it matters.
