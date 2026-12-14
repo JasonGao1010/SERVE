@@ -804,7 +804,16 @@ def rank_check(scores, labels):
     )
 
 
-def evaluate(directory):
+def validation_keys(pilot):
+    if not pilot:
+        return VALIDATION
+    drives = {}
+    for key in VALIDATION:
+        drives.setdefault(key[0], []).append(key)
+    return [frames[len(frames) // 2] for frames in drives.values()]
+
+
+def evaluate(directory, *, pilot=False):
     """Apply the unchanged STU calculator after all scans have been scored."""
     directory = Path(directory)
     predictions = np.load(directory / "scores.npy", mmap_mode="r")
@@ -812,7 +821,7 @@ def evaluate(directory):
         raise ValueError("Expected float32 scores in native slot order")
     calculator = PointOODMetricsCalculator()
     offset = 0
-    for sequence, frame in VALIDATION:
+    for sequence, frame in validation_keys(pilot):
         x = np.frombuffer(read_bytes(sequence, frame), "<f4").reshape(-1, 4)
         y = np.frombuffer(read_bytes(sequence, frame, True), "<u4")
         scores = predictions[offset : offset + len(x)]
@@ -828,29 +837,33 @@ def evaluate(directory):
     labels = np.concatenate(calculator.all_labels).astype(np.int8)
     positives = int(labels.sum())
     negatives = len(labels) - positives
-    if (scans, negatives, positives) != (1960, 193792470, 87499):
+    if not pilot and (scans, negatives, positives) != (1960, 193792470, 87499):
         raise ValueError("The scored population changed")
     calculator.all_scores, calculator.all_labels = [scores], [labels]
     result = {k: float(v) for k, v in calculator.compute_metrics().items()}
     check = rank_check(scores, labels)
     if any(abs(result[k] - v) > 1e-9 for k, v in check.items()):
         raise ArithmeticError("Independent ranking check disagrees")
-    result.update(scans=scans, normal=negatives, anomaly=positives, independent=check)
+    result.update(
+        pilot=pilot, scans=scans, normal=negatives, anomaly=positives, independent=check
+    )
     write_json(directory / "metrics.json", result)
     return result
 
 
 @torch.inference_mode()
-def score_validation(predict, directory, checkpoint):
+def score_validation(predict, directory, checkpoint, *, pilot=False):
     """Blind inference in native file order. No label or eligibility lookup."""
     directory = Path(directory)
     directory.mkdir(exist_ok=True, parents=True)
-    total = sum(STU_RECORDS[key][0] for key in VALIDATION)
+    keys = validation_keys(pilot)
+    total = sum(STU_RECORDS[key][0] for key in keys)
     disk_check(4 * total + 100_000_000)
     final = directory / "scores.npy"
     temp = directory / "scores.partial.npy"
     state = directory / "prediction.json"
     model = dict(
+        pilot=pilot,
         checkpoint=digest(checkpoint),
         program=digest(ROOT / "train.py"),
         environment=digest(__file__),
@@ -860,16 +873,16 @@ def score_validation(predict, directory, checkpoint):
         raise ValueError("Use a separate output directory for a different scoring path")
     start = saved.get("scans", 0)
     if final.exists():
-        if start != len(VALIDATION):
+        if start != len(keys):
             raise ValueError("Unidentified score file")
         return
     scores = np.lib.format.open_memmap(
         temp, mode="r+" if start else "w+", dtype=np.float32, shape=(total,)
     )
-    offset = sum(STU_RECORDS[key][0] for key in VALIDATION[:start])
+    offset = sum(STU_RECORDS[key][0] for key in keys[:start])
     begin = time.monotonic()
-    for index in range(start, len(VALIDATION)):
-        key = VALIDATION[index]
+    for index in range(start, len(keys)):
+        key = keys[index]
         x = np.frombuffer(read_bytes(*key), "<f4").reshape(-1, 4)
         values = predict(x)
         if (
@@ -881,13 +894,13 @@ def score_validation(predict, directory, checkpoint):
         scores[offset : offset + len(x)] = values
         offset += len(x)
         n = index + 1
-        if n % 25 == 0 or n == len(VALIDATION):
+        if n % 25 == 0 or n == len(keys):
             scores.flush()
             write_json(state, dict(model=model, scans=n))
             if n % 250 == 0:
                 disk_check(4 * (total - offset))
             print(
-                f"Scored {n}/{len(VALIDATION)} files in {time.monotonic() - begin:.1f}s, "
+                f"Scored {n}/{len(keys)} files in {time.monotonic() - begin:.1f}s, "
                 f"peak GPU {torch.cuda.max_memory_allocated() / 1e9:.2f} GB",
                 flush=True,
             )

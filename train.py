@@ -1861,22 +1861,23 @@ def load_model(path, device):
     return model.to(device), state["tables"], state["step"]
 
 
-def train(tile, directory):
+def train(directory):
     """Explicitly requested joint experiment only. Never called from initialization."""
     reference = env.RUNS / "zero"
     if not (reference / "metrics.json").is_file():
         raise SystemExit("Measure the zero-update AP with 'python train.py' first.")
     proof = json.loads((reference / "prediction.json").read_text())
     metrics = json.loads((reference / "metrics.json").read_text())
-    if proof["model"]["checkpoint"] != env.digest(INIT) or not (
-        metrics["AP"] >= env.MIN_INITIAL_AP
+    if (
+        metrics["pilot"]
+        or proof["model"]["checkpoint"] != env.digest(INIT)
+        or not (metrics["AP"] >= env.MIN_INITIAL_AP)
     ):
         raise ValueError(
             "The current initialization has not passed the 20% AP requirement"
         )
     directory.mkdir(parents=True)
     model, tables, step = load_model(INIT, "cuda")
-    host = env.FrozenHost()
     points = np.load(POOL, mmap_mode="r")
     bounds = inventory()
     if (
@@ -1886,47 +1887,43 @@ def train(tile, directory):
     ):
         raise ValueError("Checkpoint and training pool do not agree")
     env.disk_check(len(points) * 104 * 4 + 1_000_000_000)
-    reports = {}
-    best, selected = math.inf, INIT
-    trained = directory / "best.pt"
     with TemporaryDirectory(dir=directory) as tmp:
         features = build_context(bounds, alphabet_of(model), Path(tmp))
         trainer = Trainer(model, points, features)
-        for step in range(env.UPDATES[-1] + 1):
-            if step:
-                trainer.step(step)
+        for step in range(1, env.UPDATES[-1] + 1):
+            trainer.step(step)
             if step in env.UPDATES:
-                result = normal_report(
-                    model, host, 201, losses=True, tail=False, tile=tile
-                )
-                reports[step] = result
-                risk = result["proper"]["weighted"]
-                log(f"Update {step}, weighted normal loss {risk:.10f}")
-                if risk < best:
-                    best = risk
-                    if step:
-                        save_model(model, tables, trained, step)
-                        selected = trained
-                env.write_json(directory / "losses.json", reports)
-    del trainer, model
-    decisions = {}
-    for path in dict.fromkeys([INIT, selected]):
-        candidate, _, step = load_model(path, "cuda")
-        decisions[path.name] = dict(
-            step=step,
-            **normal_report(candidate, host, 201, losses=False, tail=True, tile=tile),
+                save_model(model, tables, directory / f"step-{step}.pt", step)
+                log(f"Saved update {step}")
+    log(f"peak_vram_mb: {torch.cuda.max_memory_allocated() / 2**20:.1f}")
+
+
+def select(directory, tile):
+    """Compare saved candidates only when a formal normal selection is requested."""
+    host = env.FrozenHost()
+    paths = {s: directory / f"step-{s}.pt" if s else INIT for s in env.UPDATES}
+    losses = {}
+    tails = {}
+    for step, path in paths.items():
+        model, _, _ = load_model(path, "cuda")
+        losses[step] = normal_report(
+            model, host, 201, losses=True, tail=False, tile=tile
         )
-    if decisions[selected.name]["tail"]["mean"] > decisions[INIT.name]["tail"]["mean"]:
-        selected = INIT
-    candidate, _, step = load_model(selected, "cuda")
-    transfer = normal_report(candidate, host, 34, losses=True, tail=True, tile=tile)
+    selected = min(env.UPDATES, key=lambda s: losses[s]["proper"]["weighted"])
+    if selected:
+        for step in (0, selected):
+            model, _, _ = load_model(paths[step], "cuda")
+            tails[step] = normal_report(
+                model, host, 201, losses=False, tail=True, tile=tile
+            )["tail"]
+        if tails[selected]["mean"] > tails[0]["mean"]:
+            selected = 0
     env.write_json(
         directory / "selection.json",
-        dict(selected=step, validation=decisions, transfer=transfer),
+        dict(selected=selected, losses=losses, tails=tails),
     )
-    log(f"val_loss: {reports[step]['proper']['weighted']:.10f}")
-    log(f"selected_step: {step}")
-    log(f"peak_vram_mb: {torch.cuda.max_memory_allocated() / 2**20:.1f}")
+    log(f"val_loss: {losses[selected]['proper']['weighted']:.10f}")
+    log(f"selected_step: {selected}")
 
 
 # Entry points ---------------------------------------------------------------
@@ -2078,7 +2075,20 @@ def main():
         "action",
         nargs="?",
         default="evaluate",
-        choices=("initialize", "check", "evaluate", "train", "predict"),
+        choices=(
+            "initialize",
+            "check",
+            "evaluate",
+            "train",
+            "select",
+            "transfer",
+            "predict",
+        ),
+    )
+    parser.add_argument(
+        "--pilot",
+        action="store_true",
+        help="Score one middle file per STU validation sequence",
     )
     parser.add_argument("--checkpoint", type=Path, default=INIT)
     parser.add_argument(
@@ -2091,6 +2101,12 @@ def main():
     )
     parser.add_argument("--tile", type=int, help="Point batch for all-group inference")
     args = parser.parse_args()
+    if args.pilot:
+        if args.action != "evaluate":
+            parser.error("--pilot is a small evaluation only")
+        if args.checkpoint == INIT and not INIT.exists():
+            args.checkpoint = env.RUNS / "pilot/initial.pt"
+        args.output = args.output or env.RUNS / "pilot-eval"
     if args.tile is not None and args.tile < 1:
         parser.error("Expected a positive inference tile size")
     if args.action == "predict" and (args.scan is None or args.output is None):
@@ -2103,8 +2119,11 @@ def main():
         parser.error("This action uses the normal initialization under assets/runs")
     env.configure_runtime()
     numba.set_num_threads(min(8, numba.config.NUMBA_NUM_THREADS))
+    if args.action == "select":
+        select(args.output or env.RUNS / "training", args.tile or 128)
+        return
     if args.action == "train":
-        train(args.tile or 128, args.output or env.RUNS / "training")
+        train(args.output or env.RUNS / "training")
         return
     if args.action == "initialize":
         initialize()
@@ -2113,10 +2132,17 @@ def main():
         initialize()
     model, _, step = load_model(args.checkpoint, "cuda")
     host = env.FrozenHost()
-    if args.action == "check" or (args.action == "evaluate" and step == 0):
+    if args.action == "check":
         verify(model, host)
-        if args.action == "check":
-            return
+        return
+    if args.action == "transfer":
+        report = normal_report(
+            model, host, 34, losses=True, tail=True, tile=args.tile or 128
+        )
+        env.write_json(
+            args.output or env.RUNS / "transfer.json", dict(step=step, **report)
+        )
+        return
     deploy = Deployment(model)
     tile = args.tile or (1024 if deploy.tables is not None else 128)
 
@@ -2131,8 +2157,8 @@ def main():
             values.astype("<f4", copy=False).tofile(output)
         return
     directory = args.output or env.RUNS / ("zero" if step == 0 else f"step-{step}")
-    env.score_validation(predict, directory, args.checkpoint)
-    metrics = env.evaluate(directory)
+    env.score_validation(predict, directory, args.checkpoint, pilot=args.pilot)
+    metrics = env.evaluate(directory, pilot=args.pilot)
     log(f"updates: {step}")
     for key in ("AP", "AUROC", "FPR95", "scans", "normal", "anomaly"):
         log(f"{key}: {metrics[key]}")

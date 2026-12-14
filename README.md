@@ -4,6 +4,8 @@ ATG models the appearance and physical geometry of each LiDAR return using templ
 
 [Design and derivations](idea.md) · [Research instructions](program.md)
 
+**Paused after the pilot.** With 63 enrollment frames, zero-update ATG scored **0.2315% AP** on one middle file from each of 19 STU validation drives. The continuous host ambiguity control scored **18.4215%** on the same returns. The [design review](idea.md#design-review-after-the-first-zero-update-pilot) explains the failure and the limits of this small sample. Full initialization is incomplete.
+
 ![ATG-Transformer forward path](assets/atg.png)
 
 ## Workspace
@@ -26,9 +28,10 @@ Use Linux or WSL on x86-64 with an NVIDIA CUDA GPU. The local environment is `~/
 
 ```bash
 source ~/Study/SERVE/.venv/bin/activate
-python prepare.py
-python train.py
+python train.py --pilot --checkpoint assets/runs/pilot/initial.pt
 ```
+
+This command evaluates the saved local pilot in `assets/runs/pilot-eval/`. The flag selects the 19 validation files only. It does not build the pilot checkpoint. The original pilot's identities, scores, metrics and diagnostics live in `assets/runs/pilot/`.
 
 For a fresh installation use `uv sync --locked` with Python 3.13, a matching CUDA compiler and a working C++ build toolchain for `torch-scatter`. The installed local environment already contains the CUDA extensions. The raw datasets and adapted frozen semantic host are external inputs. Set `STU_ROOT` and `CUDAL_ROOT` to override the defaults.
 
@@ -40,14 +43,14 @@ For a fresh installation use `uv sync --locked` with Python 3.13, a matching CUD
 
 The host supplies all 19 semantic scores and 72 native decoder channels. It was previously adapted for semantic prediction. Its earlier exposure is a dependency of this experiment. No anomaly-detector checkpoint is an input.
 
-## Zero-update experiment
+## Full zero-update experiment
 
 1. `python prepare.py` extracts the fixed sample from 15,137 normal training scans. Every nonempty native return remains visible to the host. Shards in `assets/runs/data/` preserve physical addresses, sample weights, masks and enrollment identities. Preparation can resume after a completed shard.
 2. `python train.py initialize` fits the 206 alphabets and parents, builds measured root and local banks, then fits domain fractions and slot coefficients from opposite-fold normal queries. It creates `assets/runs/initial.pt` with zero neural updates.
 3. `python train.py check` checks raw scan alignment, the neural and tabulated probability paths, missing observations, prefix causality, training chain identities and output gradients. It takes no optimizer step.
-4. `python train.py evaluate` performs the checks and scores every STU validation file before opening any validation label. The official calculator pools the eligible points. An independent tie-aware rank calculation checks AP and AUROC.
+4. `python train.py evaluate` scores every STU validation file before opening any validation label. The official calculator pools the eligible points. An independent tie-aware rank calculation checks AP and AUROC.
 
-The default `python train.py` initializes if needed, checks and evaluates. It never starts optimization. The zero-update ranking must reach **20% AP** before formal training can be considered. Statistical enrollment and normal scalar fitting are part of initialization. This number is a readiness criterion, not an AP target for fitting or an estimate of independent generalization.
+The default `python train.py` initializes if needed and evaluates. Run `check` separately for the implementation checks. The default command never starts optimization. Formal training requires **20% AP** on the full zero-update evaluation. Statistical enrollment and normal scalar fitting are part of initialization. Keep the AP threshold out of fitting.
 
 The zero-update path uses a direct lookup of the measured probabilities when every final neural correction is exactly zero. Learned corrections require the complete attention path. Both paths use the same three likelihoods and final score. Results, checkpoints and arrays remain local under `assets/runs/`.
 
@@ -63,4 +66,6 @@ The output contains one little-endian float32 per original slot. Larger values i
 
 ## Training code
 
-`python train.py train` is the explicit training command. It reads the zero-update result for the current initialization before attempting a joint update. Both domains use independent normal draws. The preconditioned update protects the target-domain gradient. The four candidates at 0, 1,024, 4,096 and 8,192 updates are compared by a proper predictive loss on STU 201. A trained candidate must also pass the all-class normal tail comparison with initialization. Drive 34 reports transfer only after selection. The anomaly evaluation is separate from checkpoint selection.
+- `python train.py train` checks the full zero-update result and saves checkpoints at 1,024, 4,096 and 8,192 updates. Both domains use independent normal draws. The preconditioned update protects the target-domain gradient.
+- `python train.py select` compares initialization and the three checkpoints by proper predictive loss on STU 201. A trained winner must also pass the all-class normal tail comparison with initialization. The decision is saved in `assets/runs/training/selection.json`.
+- `python train.py transfer --checkpoint PATH` reports performance on CUDAL 34 for the selected checkpoint. Keep anomaly evaluation separate from selection.

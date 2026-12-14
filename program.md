@@ -4,7 +4,7 @@ The scientific goal is to recognize unknown objects while preserving normal retu
 
 ## Starting point
 
-Work within the phase the user has authorized. The current phase ends with the real zero-update STU evaluation. It includes normal statistical fitting and gradient checks without optimizer steps. Stop before training. If the initial pooled AP is below 20%, record the result and address the design before proposing training. Reaching 20% clears only this prerequisite.
+Work within the phase the user has authorized. The [zero-update pilot](idea.md#design-review-after-the-first-zero-update-pilot) is complete and work is paused at design review. Use `python train.py --pilot --checkpoint assets/runs/pilot/initial.pt` to replay the 19 files with the local checkpoint. The pilot cannot qualify a model for training. The full zero-update STU ranking must reach 20% AP before training can be considered.
 
 Use the environment in [README.md](README.md). Inspect the branch, working tree, available memory, active processes, GPU and output volume. Keep the reference code and its matching checkpoint available. Work on an isolated research branch when starting a campaign.
 
@@ -20,7 +20,7 @@ Use the environment in [README.md](README.md). Inspect the branch, working tree,
 1. State a single testable mechanism, the control and the observation that would refute it. Compare with the accepted candidate under identical normal exposure. Preserve all supported known classes and both streams until their joint explanation is evaluated.
 2. Change `train.py`. Check slot order, valid alphabets, normalized predictions, causal masks, and agreement of the two training orders with the joint law. Verify the deployment path on real normal scans. Commit the candidate before measuring it.
 3. Keep each candidate's local outputs separate. Reuse a prepared sample only under identical measurements and sampling. Rebuild the initialization when its inputs or probability law change. Preserve the accepted code and weights together.
-4. For an authorized training run use `python train.py train > run.log 2>&1`. Use 512 draws per domain and the update schedule fixed in `prepare.py`. Keep pilot draws separate. Inspect `val_loss`, `selected_step`, `peak_vram_mb`, per-group results and the 201 tail comparison. A lower weighted proper loss is better. Prefer the earlier checkpoint on exact ties.
+4. For an authorized training run use `python train.py train`. Use 512 draws per domain and the update schedule fixed in `prepare.py`. Run `python train.py select` for the comparison on STU 201. Inspect the weighted proper loss, per-group results and the tail comparison. Prefer the earlier checkpoint on exact ties. Use `python train.py transfer --checkpoint PATH` for the selected model only.
 5. Record each measured attempt locally in `results.tsv`. Keep a compatible improvement only when the normal selection criteria pass. A crash, nonfinite probability or broken input identity is a failed experiment. Restore the accepted code and matching checkpoint on rejection without rewriting shared history.
 6. Continue until the authorized budget or stopping condition. Reserve anomaly AP for the declared comparison after selection. Report the full exposure, normal evidence, uncertainty and costs. A normal-loss gain alone cannot establish an AP gain.
 

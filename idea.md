@@ -12,6 +12,8 @@ A distant pedestrian predicted as a cyclist remains an inlier. An unfamiliar obj
 
 **Decision.** The [implementation](train.py) must match the analytic probabilities in its own inference path. Measure pooled STU AP at zero neural updates before considering joint training. An AP below **20%** calls for revisiting the design or the initialization. This empirical prerequisite supplies no gradient and no fitting target. The original SERVE paper supplies the performance reference. Its anomaly parameters, scores and training decisions are unnecessary for this design.
 
+**Current status.** The [zero-update design review](#design-review-after-the-first-zero-update-pilot) found 0.2315% AP for the proposed detector and 18.4215% for a continuous host statistic on the same 19 files. Full initialization is incomplete. No training has started. The steps and diagrams below describe the measured design. The proposed revision in the review has not been implemented.
+
 **The proposed computation in five steps**
 
 1. Keep one query per real return. Encode the complete center feature and class vectors, then measure signed reflectance and depth changes on the same neighboring rays.
@@ -20,11 +22,142 @@ A distant pedestrian predicted as a cyclist remains an inlier. An unfamiliar obj
 4. Pool three likelihoods for each group, $U_c$ for A, $V_c$ for G and $J_c$ for their joint observation. Compare each joint law against four normalized alternatives. Share part of the reference across groups to limit the veto of an overly broad class.
 5. Initialize with measured normal frequencies. Learn by proper prediction in both stream orders, with explicit protection against rare normal underprediction. Choose checkpoints on normal validation only. Measure AP separately.
 
-**Evidence so far.** The eligible STU and Panoptic-CUDAL training drives jointly cover all 19 mapped groups. On a second small training sample, real local pairings improved conditional prediction in all 20 scans. A single center class score gave mixed results in the first check. Under a restricted model where the only change is broken local pairing, even the optimal ranking has an AP upper bound of about 34.36% for the target pilot tables at the archived prevalence. This is why the design preserves direct semantic, geometric and center-to-shape tests. Neither that upper bound nor the sufficient conditions in Section 5 predict ATG performance.
+**Earlier normal-data evidence.** The eligible STU and Panoptic-CUDAL training drives jointly cover all 19 mapped groups. On a second small training sample, real local pairings improved conditional prediction in all 20 scans. A single center class score gave mixed results in the first check. Under a restricted model where the only change is broken local pairing, even the optimal ranking has an AP upper bound of about 34.36% for the target pilot tables at the archived prevalence. This is why the design preserves direct semantic, geometric and center-to-shape tests. Neither that upper bound nor the sufficient conditions in Section 5 predict ATG performance.
 
 ![ATG-Transformer inference for one LiDAR return](assets/atg.png)
 
 [Editable overview](assets/atg.tex) · [QKV block diagram](assets/attention.png) · [Attention equations](#the-transformer-block-tensor-by-tensor) · [Training diagram](assets/learning.png) · [Training design](#6-initialization-learning-and-model-selection) · [Normal-data checks](#what-real-normal-measurements-support) · [Limits and failure tests](#7-what-could-still-defeat-the-model)
+
+## Design review after the first zero-update pilot
+
+**Decision.** Pause at initialization. The sampled detector achieved **0.2315% AP**. The frozen host already contained an appearance statistic with **18.4215% AP** on these points. The immediate design problem is to preserve that ranking and determine when a geometric contradiction is credible. Neither score establishes the requested 20% on the full evaluation. No neural update has been made.
+
+### What was actually measured
+
+The pilot used all 449 STU 206 scans for the weighted alphabet and scaling. Within 206 and drive 30, and the first 352 frames of drive 31, take the first frame reaching the maximum mapped count for each represented class in each drive and fold. Include frames 0 and 224 of 206 and frame 0 of drives 30 and 31. The union has 63 frames (31 target, 17 from 30, 15 from 31), 209,351 sampled returns, 62 nonempty banks and 195,324 opposite-fold queries. The center parents, enrollment and scalar fits used that pool. A center was eligible as a query only with opposite-fold support. This coverage sample overrepresents some rare observations. It is distinct from the full plan in Section 6.
+
+For each of the 19 STU validation drives take file $\lfloor n/2\rfloor$ in zero-based frame order, before opening validation labels. All 19 files passed the official inclusion rule. Across 1,515 positives and 1,887,484 negatives the prevalence was 0.0802%, AUROC was 77.70% and FPR95 was 60.01%. The first positive ranked 977th. Replaying the detector for diagnosis recovered identical scores for every in-range return. The independent positive-rank calculation agreed with the official AP. These are exploratory results on a development-exposed sample. Do not compare them directly with full-release SERVE AP or treat them as a forecast for the complete ATG bank.
+
+| Fixed measurement or control | Pooled AP (%) | Positives in top 1,000 |
+| --- | ---: | ---: |
+| Continuous host ambiguity, as used for the two-view choice | 18.4215 | 361 |
+| Lowest host prototype energy alone | 4.7191 | 127 |
+| Same ambiguity formula on 206 within-bin means | 3.1412 | 76 |
+| First 19 symbols, best-class negative log mass | 2.0091 | 15 |
+| First 19 symbols, proposed $D_{A,19}$ | 0.4272 | 0 |
+| Full A alone, $\min_c a_c$ | 0.8366 | 0 |
+| G alone, $\min_c g_c$ | 0.2017 | 0 |
+| Separate classes, $S_{\rm separate}$ | 0.6467 | 0 |
+| One shared class, $S_{\rm class}$ | 0.3449 | 0 |
+| Local evidence, $S_{\rm local}$ | 0.1942 | 0 |
+| Shared reference with $J_c=U_cV_c$, $S^\times$ | 0.3951 | 1 |
+| Complete shared reference and paired law, $S$ | **0.2315** | **1** |
+
+All controls use the same point identities and float32 export. For the tied best-class log-mass cutoff the count uses stable file order. AP always groups equal scores. The within-bin reconstruction uses the sampling-weighted training mean of each channel and bin, followed by the unchanged continuous ambiguity function. Its loss demonstrates sensitivity to this quantization and reconstruction. It gives no upper bound on other decoders of the bins. The subsequent probability ratio changes the statistic as well. The differences are not additive causal effects.
+
+The ambiguity control beat $S$ on 17 of 19 individual frames. The product control beat $S$ on 18 of 19. The latter comparison preserves every class marginal, recomputes all terms affected by $J_c$ and removes dependence within each class after averaging over its banks. The class mixture can still induce dependence. It does not isolate the value of storing real templates. Pairing can help predict normal returns and still hurt the ordering of unknowns. No control was used to tune a parameter.
+
+### How a strong false alarm is produced
+
+The highest score occurred at drive 169, frame 355, original slot 120669. This is a labeled inlier at 7.27 m. All 16 inner ray addresses were populated. The median absolute difference between their ranges and the center range was 5.01 m. Thirteen had $|g|\ge8$. Angular proximity alone cannot establish a shared physical surface. This example does not identify the object's true fine class. The [STU annotation protocol, Section 3](https://arxiv.org/pdf/2505.02148#page=4) groups inliers for anomaly segmentation. Only the binary evaluation semantics are used here.
+
+| Candidate group ID | Appearance $a_c$ | Geometry $g_c$ | $a_c+g_c$ | Final class test |
+| --- | ---: | ---: | ---: | ---: |
+| 16, best A | −0.657 | 60.431 | 59.774 | 74.039 |
+| 13, best G | 74.721 | −0.659 | 74.062 | 93.092 |
+| 14, best independent product within a class before sharing | 55.003 | 3.803 | 58.806 | 65.632 |
+| 15, best final explanation | 57.988 | 6.153 | 64.141 | 64.736 |
+
+The separate minimum was −1.316. Requiring one class raised the control to 58.806. Even the product control with reference sharing scored 59.175. Restoring pairing raised the deployed score to 64.736. The highest-scoring true unknown reached only 27.655. The class constraint alone can dominate the decision for a point.
+
+Across the 999 negatives among the top 1,000, the median $S_{\rm class}-S_{\rm separate}$ was 19.464 nats. It was 0.065 over all negatives and 1.913 over all positives. A total of 881 of the 999 had every ray present, and 337 had at least eight very large slopes ($|g|\ge8$), compared with 56,447 of 1,887,484 negatives overall. These tail-conditioned descriptions motivate checking whether rays belong together. They do not identify occlusion or establish causality. A missing-ray mask alone cannot resolve the conflict.
+
+### What BEVFormer actually does
+
+[BEVFormer, Sections 3.1–3.5](https://arxiv.org/pdf/2203.17270#page=4) assigns one spatial encoder query to each metric grid cell. The [detection head](https://github.com/fundamentalvision/BEVFormer/blob/master/projects/mmdet3d_plugin/bevformer/dense_heads/bevformer_head.py#L135-L164) has separate object queries. At each encoder layer the same cell state receives two kinds of evidence.
+
+1. **Align the memory.** Ego motion gives an initial correspondence to the preceding BEV. The [temporal module](https://github.com/fundamentalvision/BEVFormer/blob/master/projects/mmdet3d_plugin/bevformer/modules/temporal_self_attention.py#L190-L272) uses the current query and historical content to predict offsets and weights. It normalizes over scales and samples within each time source, then averages the two returned messages. A single-scan ATG model has no such temporal observation.
+2. **Constrain the search.** Lift the cell to several heights and [project those locations](https://github.com/fundamentalvision/BEVFormer/blob/master/projects/mmdet3d_plugin/bevformer/modules/encoder.py#L118-L146) with known calibration. Positive depth and image bounds determine candidate views. An in-bounds projection establishes a candidate correspondence. It does not resolve occlusion or prove object identity.
+3. **Read and refine.** As in [Deformable DETR, Eqs. 2–3](https://arxiv.org/pdf/2010.04159#page=6), the [implemented spatial operator](https://github.com/fundamentalvision/BEVFormer/blob/master/projects/mmdet3d_plugin/bevformer/modules/spatial_cross_attention.py#L323-L372) projects the query to offsets and weights. For one head and one hit view its form is
+
+$$
+\Delta_{p\ell k}=[W_\Delta q_p+b_\Delta]_{\ell k},\quad
+\alpha_{p\ell k}=[\operatorname{softmax}_{\ell,k}(W_\alpha q_p+b_\alpha)]_{\ell k},
+$$
+
+$$
+m_p=\sum_{\ell,k}\alpha_{p\ell k}\,
+W_VF_\ell\!\left(\Pi(p,z_k)+\Delta_{p\ell k}/(W_\ell,H_\ell)\right).
+$$
+
+Here $k$ includes the height assignment and the projection is in normalized image coordinates for a fixed camera. The projected addresses and learned offsets play the role of choosing where to read. There is no dense content-key dot product across all pixels in this operator. The implementation [averages over hit views](https://github.com/fundamentalvision/BEVFormer/blob/master/projects/mmdet3d_plugin/bevformer/modules/spatial_cross_attention.py#L162-L175). The [base configuration](https://github.com/fundamentalvision/BEVFormer/blob/master/projects/configs/bevformer/bevformer_base.py#L78-L148) uses six encoder layers with residual updates and normalization after temporal attention, spatial attention and the FFN. Its detection supervision includes class and box errors. In [Table 5](https://arxiv.org/pdf/2203.17270#page=10) the spatial-only local, fixed-point and global variants report 37.5, 35.1 and 32.5 mAP respectively on nuScenes validation. The global version also changes the grid and feature scales to fit memory. This is evidence from supervised detection with different resource constraints. It supplies no estimate of STU anomaly AP.
+
+**Initialization matters.** In the [spatial attention initializer](https://github.com/fundamentalvision/BEVFormer/blob/master/projects/mmdet3d_plugin/bevformer/modules/spatial_cross_attention.py#L253-L271), the offset weights start at zero with a directional pattern in the bias. The attention logits start equal, so sampled values already enter the result with uniform weights within a head and view. Value projections are active. A change in an accessible image feature can affect the query before optimization. The transferable idea is to give the initial read a useful address and a live value path. BEVFormer uses learned projections with conventional random initialization and supervised losses. These choices cannot establish a strong normal-only initialization for ATG.
+
+[Point Transformer, Eq. 3](https://arxiv.org/pdf/2012.09164#page=4) retains a state at each point and uses relative position in both weighting and value transmission. The current ATG spatial block already does part of this for the outer eight returns. The unresolved question concerns which **inner** measurements can legitimately contradict the center's class.
+
+### What an ATG query actually reads
+
+The [implemented model](train.py) uses width 64, four heads of width 16 and pre-LayerNorm attention with a residual feed-forward block. Its attention logits divide by $\sqrt{16}=4$. The symbol head uses four-dimensional keys, hence a divisor of two. The roles change across modules.
+
+| Computation | Query | Keys and values | What is normalized or pooled |
+| --- | --- | --- | --- |
+| Spatial | Center acquisition and inner ray addresses | Eight outer returns. Relative coordinates also bias logits and modify values. | Softmax over present outer returns, or one empty token if none exist |
+| A or G prefix | Next channel address, shifted inputs and spatial context | Causally visible states in the same stream | Self-attention over prefix positions, then predicted probabilities over symbols |
+| Template pool | Group, domain and root or slot identity | Enrolled symbols and their frequency summaries | One summary per mode via attention over the donor's tokens |
+| Prior and retention | Spatial state plus group and block | Mode summaries provide keys. Emission distributions supply the predictive content. | Softmax over supported modes for the prior. A sigmoid chooses the relative mass of the two slot predictors. |
+| Observed evidence | Accumulated observed prefix | Each surviving mode's predictive law | Bayes weighting by prior times likelihood, retaining the log normalizer. The final decision minimizes the rejection score over groups. |
+
+The last row is a legitimate probabilistic read. At zero updates it carries the entire data-dependent interaction between the measured center and the geometry, given the fixed acquisition context. The learned projections in the earlier rows have no influence on the score at this point. For a correction $u=Wf_\theta(x)$ with $W=0$, $\partial u/\partial\theta=W\,\partial f_\theta/\partial\theta=0$. The first gradient can reach $W$ while leaving the hidden attention weights unchanged. The same argument applies to the zero query projection in a query-key dot product. Replacing pre-LayerNorm with post-LayerNorm or adding depth behind these projections cannot repair the starting ranking.
+
+On 64 real normal queries from STU 206 (frames 0 and 224), CUDAL 30 and 31 (frame 0 each), the full neural path and the compiled lookup had the same winning group and identical float32 scores. The largest unrounded score difference was $8.53\times10^{-14}$. Backpropagating the mean training loss without an optimizer step produced nonzero gradients for exactly six of 125 parameter tensors. Those six were the two prefix outputs, the prior, retention and domain queries, and the emission bias projection. The remaining 119 had zero gradients. These measurements verify the first-step argument on this batch. They say nothing about gradient quality after the output projections change.
+
+### Where the current ATG argument fails
+
+- **The first statistic loses a useful ordering.** The continuous host measures relative strength across classes at the same return. The new first stage measures the rarity of a vector of quantized scores relative to a broad alternative. Two vectors inside the same cells at the same conditioning stratum give identical first-stage masses while their continuous class contrasts can differ. The bound $S\ge D_{A,19}-\log(8/\beta)$ in Section 4 protects a lower bound on the new statistic. It neither recovers the old contrast nor limits how far normal points can move up.
+- **The main attention state answers a different question.** The two causal streams predict the next scalar symbol. The prior and retention queries see acquisition features and class identity. Observed A can reweight the latent posterior used for G, so there is genuine interaction. But after marginalizing local A, all center-to-shape information within a bank must pass through at most four roots. The model bound $I(A_0;G\mid c,h,\mathrm{bank})\le\log 4$ follows from this conditional independence. Whether that limit binds in real data is unmeasured.
+- **The experiment tests an empirical initializer.** With all final corrections zero, changing an internal attention matrix leaves the score unchanged. The measured ranking therefore tests the input representation, probability tables, fitted gates and readout. It cannot establish how well trained attention would work. The fitted retention gate mixes two predictors of a visible pair. It never abstains from scoring that pair.
+- **Correct probability algebra does not identify semantic OOD.** A proper normal loss can identify the observable normal law under its assumptions. AP depends on the unknown law as well. The chosen reference favors particular departures. Its normalization supplies no evidence that those departures resemble real unknown objects. [Ren et al., Section 2](https://arxiv.org/pdf/1906.02845#page=4) illustrate why background statistics can dominate likelihoods. The particular ATG reference needs its own empirical justification.
+
+### A smaller next hypothesis, pending a design decision
+
+Use the continuous host as an exact control before replacing its interface. This step re-expresses the existing score as a class projection. It involves no learned retrieval and does not equate uncertainty with OOD. Let $z_i$ be its 19 negative energies, $Q_i=z_i$, $K_c=e_c-\mathbf{1}/C$ and $\tau=0.1$ from the fixed host. Then
+
+$$
+r^0_{ic}=Q_i^\top K_c=z_{ic}-\bar z_i,\qquad
+S_A^0(i)=-\tau\operatorname{LSE}_c(r^0_{ic}/\tau)
+=\bar z_i-\tau\operatorname{LSE}_c(z_{ic}/\tau).
+$$
+
+The equality holds in real arithmetic. On 179,626 sampled normal centers from the first 206 shard, explicit matrix centering differed from the host by at most $5.33\times10^{-15}$ in float64. Yet 448 values rounded differently at float32 and 30 stable sorted positions changed. To preserve ties, evaluate $\bar z_i-\tau\operatorname{LSE}_c((z_{ic}+\delta_{ic})/\tau)$ in the host's original operation order. At $\delta=0$ that expression matched the original scores exactly for all 179,626 centers.
+
+Retain the continuous 72-vector and the entire score vector. Keep a persistent state for **each return and candidate class**. Use class-specific paired donors as memory. A spatial read should address actual returns in the point's physical neighborhood, carry relative XYZ and ray offsets in the values, and distinguish absent evidence from incompatible evidence. A template read should use continuous appearance and context to retrieve a donor's **corresponding** geometry. Preserve the absolute fit as well as the relative attention weights. Pure softmax is invariant to an equally bad shift of all matches.
+
+For a testable conditional prediction, let $q_{ic}$ encode the available appearance and context. Keys describe the observed appearance of real class-$c$ templates. A value is a predictive law of the associated geometry. For normalized donor priors $\pi_{ck}$ use
+
+$$
+w_{ick}=\operatorname{softmax}_k\!\left(\log\pi_{ck}+
+q_{ic}^{\mathsf T}k_{ck}/\sqrt d\right),\qquad
+P_c(g\mid a,h)=\sum_k w_{ick} V_{ck}(g\mid h).
+$$
+
+At zero training, observed donors and measured conditional laws must supply the memory. Compare to a class-and-context predictor that cannot read A. Under true conditional laws the expected log-prediction gain is $I(G;A\mid c,H)$. This tests cross-modal prediction, while a matched direct-table control tests whether a template representation adds anything. Keep the scored G out of the query if asserting a normalized prediction. The full-scan host may already encode G. A claim of blind reconstruction requires a visible-only host or a genuinely separate observation.
+
+Let $\delta_{ic}$ denote an independently justified correction in support units. The proposed class readout has the identity
+
+$$
+S_\delta=-\tau\operatorname{LSE}_c((r^0_{ic}+\delta_{ic})/\tau)
+=S_A^0-\tau\log\sum_c \alpha^0_{ic}e^{\delta_{ic}/\tau},
+\qquad \alpha^0_i=\operatorname{softmax}_c(r_i^0/\tau).
+$$
+
+Consequently $-\max_c\delta_{ic}\le S_\delta-S_A^0\le-\min_c\delta_{ic}$. Bounded changes preserve the order of pairs whose original gap exceeds the sum of their change bounds. At $\delta=0$ this is an appearance-only control. A complete initializer must show contributions from T and G before any gradient update. A softmax classification loss alone cannot learn the absolute correction since adding the same scalar to every class leaves that loss unchanged but moves the rejection score.
+
+A candidate correction is $\tau\log[P_c(g\mid a,h)/B(g\mid h)]$ with a positive, separately motivated reference. This requires testing. If one allows an appearance-dependent denominator and sets $B(g\mid a,h)=\sum_c\alpha^0_{ic}P_c(g\mid a,h)$, the sum in the logarithm is identically one and the entire correction cancels. If the reference explains unusual geometries as poorly as every class does, geometry can lose its independent rejection power. The proposed readout has no inherited unit-expectation guarantee from Section 4.
+
+**Observational reliability.** The absolute geometry test and reliability of a conflicting neighborhood remain open design questions. One testable observation model mixes the matched law with a nuisance law, $P_c^{\rm obs}=\rho_i P_c+(1-\rho_i)B$. With $0\le\rho_i\le1$ determined before seeing the scored measurement, this is normalized. Its log ratio is $\log[1-\rho_i+\rho_i P_c/B]$. For $\rho_i=0$ it is exactly neutral. For $\rho_i<1$ the penalty against a class is bounded below by $\log(1-\rho_i)$. A gate computed from the very depth discrepancy it scores can violate normalization. It would need a joint observation model or an explicit renormalizer. The decomposition into reliability and conditional shape is generally unidentifiable without further information, so an unconstrained learned gate alone would not resolve this.
+
+**Next decision.** Keep the existing model as measured negative evidence. Require the deployed neutral setting to match the host scores on the same points. Then measure whether same-donor conditioning improves normal prediction over matched controls without recreating the high-scoring normal tail. Use normal training folds for fitting. Keep these 19 exposed files out of parameter selection. No full run or architecture replacement follows from this review.
 
 ## 1. The task and the evidence available
 
@@ -1017,7 +1150,7 @@ This evaluates the consequences of a justified perturbation bound or numerical u
 
 ### What real normal measurements support
 
-Two small **descriptive checks** used training data only. They ask whether a paired probability table predicts observed local geometry better than the product of its own marginals. No ATG initialization, gradient training or anomaly evaluation was performed. Both checks used the two sides of the training partition in Section 6 with roles reversed. They were restricted to training frames and used no anomaly scores. The different frames in the second check still come from the same drives.
+Two small **descriptive checks** used training data only. They ask whether a paired probability table predicts observed local geometry better than the product of its own marginals. Neither of these preliminary checks involved ATG initialization, gradient training or anomaly evaluation. Both checks used the two sides of the training partition in Section 6 with roles reversed. They were restricted to training frames and used no anomaly scores. The different frames in the second check still come from the same drives.
 
 In each scan take 2,048 mapped centers at native ranks $\lfloor kn/2048\rfloor$. At each visible inner ray use the four normalized depth-magnitude cells from Section 2. A positive mean $\log[P_{\rm paired}(u,v)/(P_A(u)P_G(v))]$ means the pair improves the normal conditional log prediction at fixed marginals. Pairs share rays, objects and frames. Their count must not be used as an independent sample size.
 
