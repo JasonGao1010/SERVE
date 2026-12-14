@@ -10,10 +10,10 @@ Can a model learn from real observations of known classes to decide whether any 
 
 Consider a distant pedestrian. The semantic host might predict a bicycle, and the few LiDAR returns might reveal little about body shape. The point is still an inlier. Conversely, an unknown object remains out of distribution (OOD) even when the host confidently predicts a car.
 
-For a point with true class $y$ and known class set $\\mathcal{K}$, the target is
+For a point with true class $y$ and known class set $\mathcal{K}$, the target is
 
 $$
-y_{\\mathrm{OOD}} = \\mathbf{1}\\{y \\notin \\mathcal{K}\\}.
+y_{\mathrm{OOD}} = \mathbf{1}\{y \notin \mathcal{K}\}.
 $$
 
 Misclassification, uncertainty, low confidence and geometric complexity can inform a decision. None defines the label. The model must be able to reconsider the host's prediction and reject all known classes when none provides an adequate explanation.
@@ -49,7 +49,7 @@ Keep the semantic host frozen. Train the anomaly model end to end so that the le
 
 ### 4. Early reduction loses evidence and class identity
 
-A score such as $S = A + G + D + \\max(E,C,L)$ illustrates the limitation of combining scalar verdicts. If appearance supports one class and geometry supports another, two strong scores alone cannot tell us whether the evidence agrees on a class.
+A score such as $S = A + G + D + \max(E,C,L)$ illustrates the limitation of combining scalar verdicts. If appearance supports one class and geometry supports another, two strong scores alone cannot tell us whether the evidence agrees on a class.
 
 Keep high-dimensional features and class identities available long enough to test that agreement. Appearance should guide which geometry to check. Geometry should be able to challenge an unreliable semantic prediction. Templates should help explain both observations together. Context and observation quality should influence how much each source counts. Both A and G must retain the ability to discriminate on their own.
 
