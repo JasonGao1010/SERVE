@@ -15,7 +15,7 @@ from torch.nn import functional as F
 import prepare as p
 import revisits
 
-KIND = "spatial-ranking"
+KIND = "spatial-ranking-trace"
 RUNS = p.ROOT / "assets/runs"
 DEFAULT_CHECKPOINT = RUNS / "ranking/initial.pt"
 BLOCK = 4096
@@ -448,7 +448,7 @@ class SERVE(nn.Module):
         self.match = parameter(2)
         self.appearance_gain = parameter(2)
         self.range_gain = parameter(4)
-        self.order = parameter(2, 9, 9)
+        self.order = parameter(2, 36)
         self.tail = parameter(4)
         self.propagate = nn.Parameter(
             torch.tensor([-1.0, 1.0, -1.0], dtype=torch.double)
@@ -618,13 +618,15 @@ class SERVE(nn.Module):
             if stage
             else (values[row, last // 2] + values[row, (last + 1) // 2]) / 2
         )
-        ranks = torch.arange(values.shape[1], device=x.device)
-        allowed = ranks[None] <= last[:, None]
-        delta = (
-            self.order[stage, last, : values.shape[1]].tanh().masked_fill(~allowed, 0)
-        )
-        delta = delta - delta.sum(1, keepdim=True) / (last + 1)[:, None]
-        return base + (delta * values.masked_fill(~allowed, 0)).sum(1) / (last + 1)
+        # k neighbors give k adjacent differences. Pack 1+...+8 coefficients
+        # per stage. A singleton has no contrast and requires no parameter.
+        ranks = torch.arange(near.shape[1], device=x.device)
+        valid_gap = ranks[None] < last[:, None]
+        indices = (last * (last - 1) // 2)[:, None] + ranks
+        delta = self.order[stage, indices.masked_fill(~valid_gap, 0)].tanh()
+        finite = values.masked_fill(~values.isfinite(), 0.0)
+        gaps = finite.diff(dim=1).masked_fill(~valid_gap, 0.0)
+        return base + (delta * gaps).sum(1) / (last + 1)
 
     def readout(self, local, graph, *, mode="full"):
         near, dist, agreement, (group, order, counts) = graph
@@ -890,6 +892,22 @@ def exclusion(model, sample, seq, idx, rows):
     return mask
 
 
+def shape_regression(cov, observation_dtype):
+    """Regress inner on outer shape without fitting the roundoff in its trace.
+
+    Nondegenerate RMS-normalized second moments have trace one. Centering
+    removes that direction. The covariance is accumulated in double, but
+    fitting below the resolution of the actual measurements can amplify
+    rounding noise by thousands in the geometry encoder's backward pass.
+    """
+    return torch.linalg.lstsq(
+        cov[10:, 10:],
+        cov[10:, :10],
+        rcond=torch.finfo(observation_dtype).eps,
+        driver="gelsd",
+    ).solution
+
+
 @torch.no_grad()
 def initialize(stat, capacity, host):
     """Estimate parameters from normal measurements. No optimizer or teacher."""
@@ -912,9 +930,7 @@ def initialize(stat, capacity, host):
     sl = slice(start, start + 20)
     cov = gram[1:, 1:][sl, sl] / gram[0, 0] - torch.outer(mean[sl], mean[sl])
     cov = cov / torch.outer(unit[sl], unit[sl])
-    model.shape.copy_(
-        torch.linalg.lstsq(cov[10:, 10:], cov[10:, :10], driver="gelsd").solution
-    )
+    model.shape.copy_(shape_regression(cov, stat["bank"].dtype))
     # Relative repeatability of shape and semantic context under range,
     # elevation and sample spacing changes. Never condition marginal G on A.
     _, g, c, _, q = model.encode(stat["repeats"])
@@ -990,16 +1006,24 @@ def losses(model, sample, seq, idx):
     return torch.stack((mean, tail, ranking, spatial)), scores
 
 
+def combine_gradients(direct, auxiliary):
+    """Keep only the part of an auxiliary gradient that does not oppose
+    the normal score objective on this parameter tensor, before Adam scaling.
+    A zero direct gradient imposes no constraint.
+    """
+    squared = direct.square().sum().clamp_min(torch.finfo(direct.dtype).tiny)
+    oppose = (direct * auxiliary).sum().clamp_max(0) / squared
+    return direct + auxiliary - oppose * direct
+
+
 def objective(model, sample, seq, idx, diagnostics=None):
     """One complete scan graph. Blocking never truncates spatial gradients."""
     terms, scores = losses(model, sample, seq, idx)
     valid = sample["eligible"]
+    direct = torch.autograd.grad(
+        terms[:2].sum(), (scores, *model.parameters()), retain_graph=True
+    )
     if diagnostics is not None:
-        # Compare output-only and total gradients before clipping. This also
-        # catches a parameter that only appears in auxiliary supervision.
-        direct = torch.autograd.grad(
-            terms[:2].sum(), (scores, *model.parameters()), retain_graph=True
-        )
         derivative = direct[0]
         if (derivative[valid] <= 0).any() or (derivative[~valid] != 0).any():
             raise ValueError("Incorrect direction or eligibility for normal score risk")
@@ -1014,21 +1038,33 @@ def objective(model, sample, seq, idx, diagnostics=None):
             mapped_error_derivative=derivative[wrong].sum().item(),
             min_derivative=derivative[valid].min().item(),
         )
-    terms.sum().backward()
-    if diagnostics is not None:
-        data = {}
-        for (k, param), v in zip(model.named_parameters(), direct[1:]):
-            grad = param.grad
-            cosine = F.cosine_similarity(
-                grad.flatten(), v.flatten(), dim=0, eps=1.0e-30
-            )
+    # A typed match or an edge prediction should not reverse the direction
+    # of the final normal score risk. Preserve the raw conflicts for audit.
+    auxiliary = torch.autograd.grad(
+        terms[2:].sum(), tuple(model.parameters()), allow_unused=True
+    )
+    data = {}
+    for (k, param), v, aux in zip(model.named_parameters(), direct[1:], auxiliary):
+        grad = v if aux is None else combine_gradients(v, aux)
+        param.grad = grad
+        if diagnostics is not None:
+            raw = v if aux is None else v + aux
+
+            def cosine(x):
+                return F.cosine_similarity(
+                    x.flatten(), v.flatten(), dim=0, eps=1.0e-30
+                ).item()
+
             data[k] = dict(
                 direct=v.norm().item(),
+                raw=raw.norm().item(),
                 total=grad.norm().item(),
-                cosine=cosine.item(),
+                raw_cosine=cosine(raw),
+                cosine=cosine(grad),
                 active=int(v.count_nonzero()),
                 size=v.numel(),
             )
+    if diagnostics is not None:
         diagnostics["gradients"] = data
     count = int(valid.sum())
     return np.r_[count, terms.detach().cpu().numpy() * count]
@@ -1102,6 +1138,7 @@ def check(args, host):
         external=external,
         seconds=time.perf_counter() - start,
         parameters=sum(x.numel() for x in initial.values()),
+        shape_norm=model.shape.detach().norm().item(),
         templates=args.templates,
         by_class=torch.bincount(model.labels + 1, minlength=model.classes + 1).tolist(),
         pairs=int((model.sources[:, 0, 1] != model.sources[:, 1, 1]).sum()),

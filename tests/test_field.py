@@ -47,6 +47,29 @@ class FieldTests(unittest.TestCase):
         torch.testing.assert_close(grad, weights * (scores - boundary).sigmoid())
         self.assertTrue((grad > 0).all())
 
+    def test_roundoff_in_shape_trace_is_not_an_independent_predictor(self):
+        cov = torch.eye(20, dtype=torch.double)
+        trace = torch.zeros(10, dtype=torch.double)
+        trace[[3, 6, 8]] = 1 / np.sqrt(3)
+        cov[10:, 10:] -= (1 - 1e-13) * torch.outer(trace, trace)
+        cov[10:, 0] = cov[0, 10:] = trace * 1e-9
+        cov[11, 1] = cov[1, 11] = 0.5
+        weight = train.shape_regression(cov, torch.float32)
+        self.assertLess(float((trace @ weight).norm()), 1e-12)
+        self.assertAlmostEqual(float(weight[1, 1]), 0.5)
+
+    def test_auxiliary_gradient_preserves_direct_score_direction(self):
+        direct = torch.tensor([2.0, 0.0])
+        for aux, expected in (([-3.0, 1.0], [2.0, 1.0]), ([3.0, 1.0], [5.0, 1.0])):
+            self.assertEqual(
+                train.combine_gradients(direct, torch.tensor(aux)).tolist(), expected
+            )
+        self.assertTrue(
+            torch.equal(
+                train.combine_gradients(torch.zeros_like(direct), direct), direct
+            )
+        )
+
     def test_class_ranking_skips_unsupported_rows_and_detaches_rival(self):
         # A wrong class can still explain a normal point. The class loss
         # should improve the true match without penalizing the rival score.

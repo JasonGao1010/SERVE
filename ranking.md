@@ -35,3 +35,24 @@ use native maximum softmax at least 0.9 and the global strict cutoffs.
 Use one GPU job at a time. Budget roughly two minutes for enrollment and
 normal checks, three to five minutes for evaluation and a further five to
 ten minutes for replay and paired summaries. Stop before any training.
+
+## Numerical correction before reading Dev metrics
+
+The eight backward checks of `fd01d41` showed that the geometry matrix
+accounted for a median 98.635% of the squared total gradient norm. On
+STU fit data the smallest singular value of the standardized outer-ring
+covariance was 1.51e-13 and the next was 0.787. RMS normalization forces
+the three diagonal moments to sum to one on nondegenerate rings.
+Double-precision least squares fitted float32 rounding noise in this
+direction. In the mixed model the predictor norm was 6,118.19 and the
+standardized trace accounted for 99.999992% of its squared norm.
+
+Retain that full evaluation as a numerical diagnostic under
+`ranking-unconstrained`. Use the original observation precision to discard
+the unresolved direction, and repeat the same checks and complete
+evaluation. Also pack only valid adjacent rank contrasts and remove the
+part of each auxiliary gradient opposing the direct normal risk on the
+same parameter tensor. Record both directions. These last two changes
+affect future derivatives, with zero initial contrast and no update.
+No score coefficient, threshold, sample or candidate choice depends on
+Dev outcomes. Use the corrected version for the predeclared paired replay.
