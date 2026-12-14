@@ -105,3 +105,62 @@ The model saw 6,365,231 determined directed pairs, 72,290 of which crossed a lab
 | CUDAL 34 transfer | 517,137 | 0.032449 | 0.011896 | 0.011544 | .865 / .867 | .984 / .985 |
 
 On 201 the original A and M masks retained 1.000 and 0.694 of cross-region neighbors and 1.000 and 0.974 of within-region neighbors. Attention suppresses some foreign returns in A but admits more of them in M. The high overall probability of belonging to the same region is credible given the observed prevalence. A lower Brier score can therefore coexist with weaker boundary isolation. On 34 the same tradeoff appears. Most of the improvement over the hard priors is also available from a single pair.
+
+## Detection controls for experiments 1 and 2
+
+On 32 full held-out normal STU scans, the original threshold was recovered exactly. Each readout used its own strict exceedance of the 99th percentile on 2,304,711 normal returns. CUDAL used those STU thresholds unchanged. The 32 CUDAL scans contained 2,828,996 mapped normals from 13 represented categories, with 741,190 closed-set classification errors. All of them count as negatives. Dev results below use 14 validation drives and are exposed. AP and FPR95 are in percent.
+
+| Readout | Threshold | CUDAL alarms | CUDAL FPR | CUDAL macro FPR | Dev AP | Dev FPR95 | Strict hits / instances | Dev normal cutoff TP / FP |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| paper | 3.38604 | 1,160 | 0.04100% | 0.4619% | 45.6691 | 5.3612 | 3,556 / 105 | 6,982 / 97,695 |
+| additive | 3.39970 | 1,363 | 0.04818% | 0.4810% | 48.2351 | 5.3561 | 3,783 / 117 | 6,993 / 99,112 |
+| context-max | 3.39426 | 1,225 | 0.04330% | 0.2987% | 47.3671 | 5.3140 | 3,573 / 105 | 6,960 / 94,121 |
+| paired-max | 3.50334 | 1,359 | 0.04804% | 0.2757% | 46.1624 | 5.5619 | 3,475 / 101 | 6,859 / 89,605 |
+| context | 3.41131 | 1,393 | 0.04924% | 0.3169% | 49.6953 | 5.3307 | 3,760 / 114 | 6,963 / 94,825 |
+| permuted | 3.44928 | 1,593 | 0.05631% | 0.5003% | 48.7414 | 5.4460 | 3,681 / 114 | 6,952 / 100,543 |
+| paired | 3.51715 | 1,538 | 0.05437% | 0.2913% | 48.6228 | 5.5787 | 3,719 / 114 | 6,883 / 90,651 |
+| fixed-region | 3.38901 | 1,317 | 0.04655% | 0.5104% | 48.2784 | 5.2916 | 3,763 / 112 | 7,009 / 97,903 |
+| appearance-region | 3.51565 | 1,557 | 0.05504% | 0.2941% | 48.4973 | 5.4627 | 3,716 / 114 | 6,880 / 90,272 |
+| joint-region | 3.50552 | 1,469 | 0.05193% | 0.3149% | 49.0389 | 5.6146 | 3,709 / 109 | 6,879 / 90,081 |
+| individual | 3.50875 | 1,481 | 0.05235% | 0.3167% | 48.9096 | 5.4333 | 3,710 / 110 | 6,874 / 89,412 |
+| regions | 3.50594 | 1,480 | 0.05232% | 0.3160% | 48.9640 | 5.4180 | 3,702 / 110 | 6,872 / 89,400 |
+
+Here “context” keeps the fitted E/C/L predictors without U, “paired” includes U, and “max” retains the original competition. “Fixed-region” evaluates learned membership on the fixed additive sensor scores. “Appearance-region” and “joint-region” intervene on each propagation path separately for the paired detector. “Individual” uses the same edge stream without input from its neighboring edges. “Regions” uses all learned memberships.
+
+- **Composition.** The fixed sum gained 2.566 AP points over the paper [1.376, 4.528], and exchanged 364 gains for 137 losses on strict points. It recovered 14 additional scan-instances and lost two. This is a strong non-learned control.
+- **Learning the scene.** With the original competition the fitted context gained 1.698 AP points [0.377, 4.247] over the paper, while strict object count stayed at 105 with four gains and four losses. Under addition the gain versus the fixed sum was 1.460 [−0.318, 4.479]. It exchanged 166 strict gains for 189 losses and three extra objects for six lost. The identity of the readout matters to the inferred gain.
+- **Directional comparison.** Adding U to the same learned sum cost 1.073 AP points [−1.964, −0.463] with 78 strict gains and 119 losses. With competition it cost 1.205 [−2.313, −0.596]. The aligned minus rearranged detection change was −0.119 [−0.757, 0.955]. The gain on the normal correspondence task does not establish a new detection ability. The unmodified paired model still improved 2.954 AP points over the paper [1.108, 6.619].
+- **Learning the neighborhood.** Region attention added 0.341 AP points over the paired detector [0.041, 0.877], gaining one strict object and losing five. Its gain over the single-edge control was only 0.054 [−0.002, 0.106]. Relative to the fixed sum, the full region model gained 0.729 [−1.105, 3.941] with two additional objects and nine lost. The strict instance recall interval for that change was [−5.29, −0.52] pp. Its 3.295 AP gain over the paper [1.480, 7.098] includes both composition and learned components. Of the original 829 confident unknowns, 46 were strict hits in each learned primary, compared with 43 in the paper.
+- **Normal transfer.** Against 1,160 CUDAL alarms for the paper detector, the paired and region detectors raised 1,538 and 1,480. Vegetation alone accounts for 830, 1,068 and 1,038 respectively. The lower macro false-alarm rates are sensitive to the 265-point other-vehicle category, with 14, eight and nine alarms. On wrong known predictions, alarm rates were 0.1469%, 0.1870% and 0.1803% respectively. The initial analysis offers no general transfer gain.
+
+The comparison took 440.6 s including normal calibration, transfer and 12 readouts. Each initial and fixed-sum score agreed with the native exports on every development return. One additional test initially built a checkpoint inside a PyTorch inference context. With the same inputs and tensors that changed the face message and 1,126 region scores in 125/000003, maximum score difference 5.72×10⁻⁶. The original evaluation and production entry points had constructed weights outside that context. The loader now creates ordinary parameters even when called during inference. Both construction paths recovered all 125,458 actual scores for each tested reduction and the saved primary predictions. Checks against the live full files follow separately.
+
+Local records in `assets/runs/atg/paired/{calibration,transfer,dev}.json`. The summary intervals are 1,000 paired drive resamples, without multiplicity correction. Development AP did not choose the trained checkpoints or final thresholds.
+
+## Can one normal reference explain several observations?
+
+The [categorical study at f71c637](https://github.com/JasonGao1010/SERVE/blob/f71c637/templates.py) fits A and G observation probabilities over 512 marginal indices and a distribution over 68 local codes for each range and template. Empirical Bayes concentrations were 39.59, 48.21 and 9.69 respectively on STU 206. The training centers included 22,738 cars and 374 people. Bicycle and motorcycle support was just nine and 65. No bicyclist or parking point occurred in the training sample. This matters to whether a class-specific effect is estimable.
+
+The first two contrasts below are shared minus independent log loss using the same marginals. “Single pair” averages the log loss of each of the 16 index pairs. “Set” compares log loss for their union. The two context levels use the range band alone or add the modal surrounding class at each face scale. Independent probabilities use the same fitted tables in the same context. Mean changes in nats with 95% intervals from resampling four-frame blocks.
+
+| Sample | Single pair, band | Set, band | Single pair, two scales | Set, two scales |
+| --- | ---: | ---: | ---: | ---: |
+| STU 206 diagnostic | −1.784 | −1.867 | −0.530 [−0.579, −0.493] | −0.578 [−0.635, −0.536] |
+| STU 201 selection | −1.370 | −1.554 | −0.226 [−0.286, −0.172] | −0.343 [−0.405, −0.290] |
+| CUDAL 34 transfer | −1.376 | −1.598 | −0.179 [−0.237, −0.125] | −0.293 [−0.341, −0.247] |
+
+The stronger context removes much of the apparent dependence. On the 201 thing subset the set change remained −0.749 [−0.972, −0.607] with both face scales. The CUDAL wrong-host subset gave a single-pair change of −0.049 [−0.116, 0.011] and set change of −0.190 [−0.244, −0.139]. The type of target matters. Neither calculation conditions on the complete neural predictor yet.
+
+### A withheld third measurement
+
+Each column reports the negative log probability of the actual local code using the *same* two-scale context and table. A and G update the context forecast by the measured mass of each marginal set on each row. J restricts that forecast to the retrieved joint set. No local code is used to compute the weights.
+
+| Sample | Context | + A | + G | + A,G | + J | + J,A,G |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| STU 206 | 2.0294 | 1.6716 | 1.5858 | 1.4691 | 1.4804 | 1.4101 |
+| STU 201 | 2.0229 | 1.8665 | 1.7226 | 1.7063 | 1.7934 | 1.7301 |
+| CUDAL 34 | 2.6358 | 2.5372 | 2.4332 | 2.4171 | 2.4990 | 2.4675 |
+
+With G already present, the additional gain from A was 0.0163 nats [0.0010, 0.0354] on 201 and 0.0161 [0.0060, 0.0253] on 34. Within J, updating by both A and G improved the prediction by 0.0633 [0.0577, 0.0678] and 0.0315 [0.0211, 0.0424]. For the CUDAL thing subset the latter change was uncertain. With only a range prior, adding both events to predict shape on those 747 points increased loss by 0.238 [−1.879, 0.855]. Even with context, restricting the two-event forecast to J has opposite effects on the fitting drive and on the two other drives. Limiting the weights to four matches can discard useful shape hypotheses.
+
+**Keep the normal mechanism for a neural test.** Coupling is predictive under matched marginals, and the pair helps forecast a separate local observation. Both statements concern normal data and shared encoder measurements. They do not establish new outlier evidence. CPU time was 25.4 s including startup, peak RSS 1,238,572 KiB, no GPU. Both comparisons and all six conditional local probabilities matched explicit enumeration on an arithmetic fixture to within 10⁻¹³. Local record in `assets/runs/atg/shared.json`.
