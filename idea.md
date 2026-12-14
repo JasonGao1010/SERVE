@@ -104,6 +104,65 @@ The paper should express the common decision mathematically and explain why each
 
 The ambition is to improve on the original SERVE method's detection performance while explaining how a single end-to-end model acquires these capabilities independently.
 
+## Architectural hypothesis for ATG-Transformer
+
+Consider a point on an unfamiliar object. Its appearance may favor a car over every other class. Its geometry may be unlike any car observed during training. A useful attention layer must retain enough information to ask both which explanation wins and how well it fits.
+
+### Design principles from existing models
+
+| Model and source | Mathematical design choice | Implication for ATG |
+| --- | --- | --- |
+| [Transformer, Sec. 3.2](https://arxiv.org/pdf/1706.03762) | Separate matching keys from transmitted values. Scaling by $\sqrt{d_k}$ controls dot-product variance under unit-variance, independent components. | Choose the scale for the actual metric. Keys can encode descriptors while values carry the paired evidence to inspect. |
+| [ViT, Sec. 3.1](https://arxiv.org/pdf/2010.11929) and [implementation](https://github.com/google-research/vision_transformer/blob/main/vit_jax/models_vit.py) | Project patches into tokens, encode position, then update the state through pre-normalized attention and MLP residuals. | Keep point identity through the block. Normalize the update path while retaining the original observation for comparison. |
+| [Point Transformer, Eq. 3](https://arxiv.org/pdf/2012.09164) and [implementation](https://github.com/POSTECH-CVLab/point-transformer/blob/master/model/pointtransformer/pointtransformer_seg.py) | Local vector attention uses relative position in both the weights and the messages. | Relative metric offsets can affect both which neighbors matter and what surface geometry they convey. A stored reference from another scan has no such local offset. |
+| [Deformable DETR, Eq. 2](https://arxiv.org/pdf/2010.04159) and [BEVFormer, Sec. 3](https://arxiv.org/pdf/2203.17270) | Queries specify where evidence is needed. Projection constrains visible views and learned offsets refine sampling. | Define a query by the point and the class under examination. Keep physical neighborhoods separate from normal memory retrieval. |
+
+The [BEVFormer implementation](https://github.com/fundamentalvision/BEVFormer/blob/master/projects/mmdet3d_plugin/bevformer/modules/spatial_cross_attention.py) predicts offsets and weights from queries. The transferable idea is to define admissible evidence before learning its weight. The camera projection itself has no role here.
+
+### One computation for retrieval and rejection
+
+Let $e_j$ measure mismatch to reference $j$, with a positive normalized prior $\pi_j$ and temperature $\tau>0$. Define
+
+$$
+Z=\sum_j\pi_j e^{-e_j/\tau},\qquad
+w_j=\frac{\pi_j e^{-e_j/\tau}}{Z},\qquad
+m=\sum_j w_j v_j,\qquad F=-\tau\log Z.
+$$
+
+The message $m$ summarizes the most relevant values. The energy $F$ retains the overall cost. Adding $b$ to every cost leaves the weights unchanged and raises $F$ by $b$. For fixed priors,
+
+$$
+F=\min_{p\in\Delta}\left[\sum_j p_j e_j+\tau D_{\rm KL}(p\Vert\pi)\right],
+\qquad \frac{\partial F}{\partial e_j}=w_j.
+$$
+
+Subtracting $F$ from the objective leaves $\tau D_{\rm KL}(p\Vert w)$, so attention is the minimizing distribution. This also exposes a risk. A very sharp distribution gives poor alternatives little gradient.
+
+For $e_j=\lVert q-k_j\rVert^2$, the term $\lVert q\rVert^2$ cancels in the weights but must be restored in the energy. Keep a meaningful distance scale. A free query-dependent offset is invisible to class cross-entropy and can arbitrarily reorder OOD scores. Normalized embeddings also discard radial differences. Retain a separate metric measurement if those differences matter.
+
+This connects [prototype distances](https://arxiv.org/pdf/1703.05175), [normal memory addressing in MemAE](https://arxiv.org/pdf/1904.02639) and [free energy for OOD detection](https://arxiv.org/pdf/2010.03759). These ingredients have precedents. Their utility for the proposed joint decision needs testing.
+
+### A candidate block
+
+1. Keep immutable per-point observations $a_i,g_i$ alongside a trainable query state $h_i$. Local point attention supplies context about what is observable. Never overwrite a measured feature with the normal prediction used to assess it.
+2. Give each normal template a known class and paired appearance and geometry from the same normal observation. Within class $c$, retrieve geometry values with appearance keys and appearance values with geometry keys. Keep each branch's own match costs. Templates may be updated during normal training. A test query must not enter the reference bank.
+3. Compare retrieved predictions with measured features. For example, $R_{G|A,c}=\sum_{j\in c}w^A_{ij|c}\lVert g_i-g_j\rVert^2$ measures expected discrepancy. It equals squared error to the weighted mean plus weighted template variance. A large variance can reflect several valid shapes. Compare with a mixture score that preserves separate modes before treating this as evidence against a class.
+4. Update the query through residual attention and an MLP. Keep per-class costs available to the final decision. A residual branch initialized to zero preserves the original output only if every other computation, including calibration and spatial processing, is unchanged. Check gradients after opening the branch.
+
+A diagnostic for class agreement uses comparable appearance and geometry costs $u_c,v_c$.
+
+$$
+\Delta=\min_c(u_c+v_c)-\min_c u_c-\min_c v_c\geq0.
+$$
+
+It vanishes exactly when the sets of minimizing classes intersect. A small gap can coexist with uniformly poor matches. A large gap can arise from an ordinary known-class error. Use the gap to understand behavior. It cannot define OOD. Requiring the same template is stricter than requiring the same class and needs a separate test.
+
+### First discriminating comparison
+
+Compare intact normal pairs against geometry values shuffled within the same class and comparable observation conditions, with the same appearance keys, reference pool, training budget and evaluation points. For the reverse direction keep geometry keys fixed and shuffle appearance values. Exclude self-matches and alternate views of the query from training references. Check whether pairing improves held-out normal prediction beyond class identity, then whether it improves full-detector ranking and false alarms at comparable recall. A normal prediction gain alone cannot establish OOD value. If pairing adds no measurable benefit, retain the weaker common-class hypothesis for evaluation.
+
+The block, training signal and comparison are proposals. The energy is a compatibility score with no calibrated OOD probability interpretation. No architecture or performance margin has been selected.
+
 ## Proposed discussion order
 
 Follow a point through the original detector. Start with input alignment and appearance (A), then examine geometry (G), normal references (T), joint verification, context and local structure, and spatial aggregation and calibration. A and G share inputs and can be computed in parallel. For each change, discuss its normal-only learning signal and its effect on the final score. Revisit joint training and checkpoint selection once the components are clear.
