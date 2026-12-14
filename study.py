@@ -1092,13 +1092,77 @@ def complete(directory):
     p.write_json(directory / "full.json", result)
 
 
+def spatial_support():
+    """Count real neighborhood relations before considering a learned spatial operator."""
+    from collections import Counter
+    from spatial import region_relation
+    from train import normal_partitions
+
+    total = Counter()
+    counts = {k: Counter() for k in ("one", "quarter")}
+    details = []
+    start = time.monotonic()
+    for s, f in normal_partitions()["diagnostic"]:
+        x, _, c, inst, *_ = p.normal_scan(s, f)
+        space = Neighborhood(x[:, :3], c, workers=1)
+        rows, cols = space.ids[:, :1], space.ids[:, 1:]
+        valid, same = region_relation(c, inst, rows, cols)
+        known = c >= 0
+        things = known & (c < 8)
+        radial = (
+            2 * (space.distance[rows] - space.distance[cols]) ** 2
+            > space.metric[:, 1:] ** 2
+        )
+        stats = dict(
+            centers=int(known.sum()),
+            things=int(things.sum()),
+            identified=int((things & (inst > 0)).sum()),
+        )
+        total.update(stats)
+        detail = dict(frame=f, **stats)
+        for key, limit in (("one", 1.0), ("quarter", 0.25)):
+            eligible = space.metric[:, 1:] <= limit
+            support = eligible & valid
+            foreign = support & ~same
+            different = foreign & (c[rows] != c[cols])
+            number, other = support.sum(1), foreign.sum(1)
+            current = dict(
+                edges=int(support.sum()),
+                foreign=int(foreign.sum()),
+                class_boundary=int(different.sum()),
+                instance_boundary=int((foreign & ~different).sum()),
+                inconclusive=int((eligible & ~valid & known[:, None]).sum()),
+                radial=int((support & radial).sum()),
+                radial_foreign=int((foreign & radial).sum()),
+                with_neighbor=int((number > 0).sum()),
+                mixed=int((other > 0).sum()),
+                mixed_thing=int(((other > 0) & things).sum()),
+                half=int((2 * other >= number + 1).sum()),
+                half_thing=int(((2 * other >= number + 1) & things).sum()),
+            )
+            counts[key].update(current)
+            detail[key] = current
+        details.append(detail)
+    report = dict(
+        totals=dict(total),
+        relations={k: dict(v) for k, v in counts.items()},
+        seconds=time.monotonic() - start,
+    )
+    print(report, flush=True)
+    p.write_json(OBSERVED.parent / "spatial.json", dict(report, frames=details))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=["ablate", "diagnose", "verify", "development", "complete"]
+        "action",
+        choices=["ablate", "diagnose", "verify", "development", "complete", "spatial"],
     )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+    if args.action == "spatial":
+        with threadpool_limits(limits=1):
+            return spatial_support()
     p.configure_runtime()
     with threadpool_limits(limits=p.THREADS):
         if args.action == "development":

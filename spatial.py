@@ -47,3 +47,16 @@ def scan_iqr(values):
     if not np.isfinite([low, median, high]).all() or high - low <= 1e-12:
         raise ValueError("Invalid scan spread")
     return (values - median) / (high - low)
+
+
+def region_relation(classes, instances, rows, columns):
+    """Known region labels for training or analysis. A stuff class has no instance target."""
+    left, right = classes[rows], classes[columns]
+    labeled = (left >= 0) & (right >= 0)
+    same = left == right
+    things = same & (left < 8)
+    determined = labeled & (
+        ~things | ((instances[rows] > 0) & (instances[columns] > 0))
+    )
+    related = same & (~things | (instances[rows] == instances[columns]))
+    return determined, related & determined
