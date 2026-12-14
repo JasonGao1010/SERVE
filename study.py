@@ -50,9 +50,11 @@ def trace_frame(key):
 
 
 def check_output(name, actual, expected):
+    if actual.shape != expected.shape:
+        raise ValueError(f"{name}: mismatched shape {actual.shape} vs {expected.shape}")
     if not np.array_equal(actual, expected):
         count = int(np.count_nonzero(actual != expected))
-        err = float(np.abs(actual - expected).max())
+        err = float(np.abs(actual.astype(np.float64) - expected).max())
         raise ValueError(f"{name}: {count} different values, max error {err}")
 
 
@@ -252,7 +254,7 @@ def draws(drive):
     return slices, weights
 
 
-def bootstrap(scores, positive, slices, weights):
+def bootstrap(scores, positive, slices, weights, instance=None):
     """Exact pooled AP and strict recall in each whole-drive resample.
 
     Adapted from the fixed evaluator at 9a2ac34. Positive thresholds suffice for
@@ -305,7 +307,21 @@ def bootstrap(scores, positive, slices, weights):
         [len(v) - np.searchsorted(v, thresholds[lo], side="right") for v in pos]
     )
     recall = 100 * (tp.T * weights).sum(1) / (weights @ np.array([len(x) for x in pos]))
-    return np.column_stack((np.concatenate(ap), recall))
+    result = [np.concatenate(ap), recall]
+    if instance is not None:
+        objects = []
+        for sl in slices:
+            hit = positive[sl] & (instance[sl] > 0)
+            _, labels = np.unique(instance[sl][hit], return_inverse=True)
+            best = np.full(labels.max(initial=-1) + 1, -np.inf, np.float32)
+            np.maximum.at(best, labels, scores[sl][hit])
+            objects.append(np.sort(best))
+        support = np.array([len(v) for v in objects])
+        found = np.stack(
+            [len(v) - np.searchsorted(v, thresholds[lo], side="right") for v in objects]
+        )
+        result.append(100 * (found.T * weights).sum(1) / (weights @ support))
+    return np.column_stack(result)
 
 
 def paired(candidate, reference):
@@ -315,7 +331,7 @@ def paired(candidate, reference):
             difference=float(x[0]),
             interval=np.quantile(x[1:], [0.025, 0.5, 0.975]).tolist(),
         )
-        for name, x in zip(("AP", "strict_recall"), delta.T)
+        for name, x in zip(("AP", "strict_recall", "instance_recall"), delta.T)
     }
 
 
@@ -621,13 +637,478 @@ def write_table(result):
         writer.writerows(rows)
 
 
+OBSERVED = p.RUNS / "atg/dev"
+ADDITIVE = OBSERVED.parent / "additive"
+
+
+def dev_version():
+    import train
+
+    return dict(
+        train.sensor_version(Neighborhood, scan_iqr),
+        scans=p.digest(p.ROOT / "assets/dev.txt"),
+    )
+
+
+def observation_path(key):
+    folder = OBSERVED.parent / "operating" if key[0] == 201 else OBSERVED
+    return folder / f"{key[0]}-{key[1]}.pt"
+
+
+def save_observation(key, trace, version):
+    import train
+
+    fields = (
+        *train.INPUTS,
+        "tokens0",
+        "tokens1",
+        "index0",
+        "index1",
+        "A",
+        "G",
+        "D",
+        "semantic",
+        "confidence",
+    )
+    data = {k: trace[k].cpu() for k in fields}
+    data["slots"] = torch.from_numpy(trace["slots"])
+    meta = dict(key=key, version=version, source=p.STU_RECORDS[key][1])
+    train.disk_save(dict(meta=meta, data=data), observation_path(key))
+
+
+def observation(key, xyzi, version):
+    obs = torch.load(
+        observation_path(key), map_location="cpu", weights_only=True, mmap=True
+    )
+    if obs["meta"] != dict(key=key, version=version, source=p.STU_RECORDS[key][1]):
+        raise ValueError(f"Stale measurement cache {key}")
+    data = obs["data"]
+    slots = data.pop("slots").numpy()
+    check_output("cached slots", slots, p.decode(xyzi))
+    space = Neighborhood(xyzi[slots, :3], data["semantic"].numpy())
+    return slots, {k: v.cuda() for k, v in data.items()}, space
+
+
+def check_trace(key, trace):
+    with np.load(SERVE / "dev" / f"{key[0]}-{key[1]}.npz") as reference:
+        for name, expected in reference.items():
+            x = trace[name]
+            if isinstance(x, torch.Tensor):
+                x = x.cpu().numpy()
+            check_output(f"{key} {name}", x, expected)
+    for name in ("a_change", "g_change", "U"):
+        if torch.count_nonzero(trace[name]):
+            raise ArithmeticError(f"Nonzero initial {name} for {key}")
+
+
+@torch.inference_mode()
+def verify():
+    """Compare native outputs in order, with full branch checks on Dev-192."""
+    import train
+
+    model = train.ATGFormer(train.INITIAL)
+    directory = train.INITIAL.parent
+    OBSERVED.mkdir(exist_ok=True)
+    scores = np.load(SERVE / "scores.npy", mmap_mode="r")
+    version = dev_version()
+    source = dict(
+        features=version,
+        detector=p.digest(train.__file__),
+        reference=p.digest(SERVE / "scores.npy"),
+    )
+    path = directory / "parity.json"
+    state = (
+        json.loads(path.read_text())
+        if path.exists()
+        else dict(
+            source=source,
+            scans=0,
+            dev=0,
+            actual=0,
+            dev_returns=0,
+            slots=0,
+            alarms=0,
+            seconds=0.0,
+        )
+    )
+    if source != state["source"]:
+        raise ValueError("Different model or reference for interrupted parity check")
+    if not all(
+        observation_path(k).is_file()
+        for k in p.VALIDATION[: state["scans"]]
+        if k in DEV
+    ):
+        raise FileNotFoundError("Missing previously checked development features")
+    # The untrained additive control shares every measured input and spatial
+    # relation. Export it alongside the comparison, before any fitting.
+    ADDITIVE.mkdir(exist_ok=True)
+    final = ADDITIVE / "scores.npy"
+    if state["scans"] == len(p.VALIDATION) and final.exists():
+        print(state, flush=True)
+        return
+    partial = ADDITIVE / "scores.partial.npy"
+    p.disk_check(
+        130_000_000 * (len(DEV) - state["dev"]) + 4 * (len(scores) - state["slots"])
+    )
+    summed = np.lib.format.open_memmap(
+        partial, "r+" if state["scans"] else "w+", dtype="<f4", shape=scores.shape
+    )
+    start = time.monotonic()
+    elapsed = state["seconds"]
+    cutoff = json.loads((PAPER.parent / "config.json").read_text())[
+        "normal_score_cutoff"
+    ]["threshold"]
+    for i in range(state["scans"], len(p.VALIDATION)):
+        key = p.VALIDATION[i]
+        x = np.frombuffer(p.read_bytes(*key), "<f4").reshape(-1, 4)
+        dev = key in DEV
+        z = {}
+        prediction = model.predict(x, trace=z)
+        offset = state["slots"]
+        expected = scores[offset : offset + len(x)]
+        if dev:
+            check_trace(key, z)
+        check_output(f"raw export {key}", prediction, expected)
+        check_output(f"normal alarms {key}", prediction > cutoff, expected > cutoff)
+        _, extra = train.readout(z, z["space"], "additive")
+        vector = np.zeros_like(prediction)
+        vector[z["slots"]] = extra
+        summed[offset : offset + len(x)] = vector
+        if dev:
+            save_observation(key, z, version)
+            state["dev"] += 1
+            state["dev_returns"] += len(z["slots"])
+        state["actual"] += len(z["slots"])
+        del z
+        state["slots"] += len(x)
+        state["scans"] += 1
+        state["alarms"] += int((prediction > cutoff).sum())
+        if i == 0 or (i + 1) % 25 == 0 or i + 1 == len(p.VALIDATION):
+            state["seconds"] = elapsed + time.monotonic() - start
+            state["peak_gpu_bytes"] = max(
+                state.get("peak_gpu_bytes", 0), torch.cuda.max_memory_allocated()
+            )
+            summed.flush()
+            p.write_json(path, state)
+            if (i + 1) % 200 == 0:
+                p.disk_check(130_000_000 * (len(DEV) - state["dev"]))
+            print(
+                f"Exact {i + 1}/{len(p.VALIDATION)}, {state['dev']} traces, "
+                f"{state['seconds']:.1f}s, peak {state['peak_gpu_bytes'] / 1e9:.2f} GB",
+                flush=True,
+            )
+    if state["slots"] != len(scores) or state["dev"] != len(DEV):
+        raise ValueError("Incomplete comparison")
+    del summed
+    partial.replace(final)
+    print(state, flush=True)
+
+
+class ForecastStudy:
+    """Matched query changes on one set of inherited measurements."""
+
+    def __init__(self):
+        import train
+
+        self.output = train.PAIRED
+        self.detector = train.ATGFormer(train.INITIAL)
+        self.initial = self.detector.network
+        self.fitted, self.other = [
+            self.load(self.output / f"{name}.pt") for name in ("aligned", "permuted")
+        ]
+
+    def load(self, path):
+        import train
+
+        weights, net, _ = train.load_model(path)
+        original = self.detector.sensor.weights
+        if weights.keys() != original.keys() or not all(
+            torch.equal(weights[k], original[k]) for k in weights
+        ):
+            raise ValueError("Changed sensor requires fresh measurements")
+        return net
+
+    def readouts(self, data, space):
+        import train
+
+        def predict(net, modes):
+            data.update(train.support(net, data))
+            return {k: train.readout(data, space, mode)[1] for k, mode in modes.items()}
+
+        scores = predict(
+            self.initial, {"paper": "paired-maximum", "additive": "additive"}
+        )
+        scores.update(predict(self.other, {"permuted": "paired"}))
+        scores.update(
+            predict(
+                self.fitted,
+                {
+                    "context-max": "maximum",
+                    "paired-max": "paired-maximum",
+                    "context": "additive",
+                    "paired": "paired",
+                },
+            )
+        )
+        return scores
+
+
+def calibrate(study, version):
+    """Fit one full-scan cutoff per readout, independently of the branch quantiles."""
+    import train
+
+    p.disk_check(4_500_000_000)
+    folder = observation_path(train.OPERATING[0]).parent
+    folder.mkdir(exist_ok=True)
+    samples = {}
+    for i, key in enumerate(train.OPERATING):
+        x = np.frombuffer(p.read_bytes(*key), "<f4").reshape(-1, 4)
+        y = np.frombuffer(p.read_bytes(*key, True), "<u4")
+        target = p.unified_labels(y)
+        if len(x) != 131072 or np.any(target == 2):
+            raise ValueError("Unexpected operating sample")
+        if not observation_path(key).exists():
+            trace = {}
+            study.detector.predict(x, trace=trace)
+            save_observation(key, trace, version)
+            del trace
+        slots, data, space = observation(key, x, version)
+        valid = p.in_range(x[slots]) & (target[slots] == 1)
+        scores = study.readouts(data, space)
+        for k, v in scores.items():
+            samples.setdefault(k, []).append(v[valid])
+        if (i + 1) % 8 == 0:
+            p.disk_check(150_000_000 * (len(train.OPERATING) - i - 1))
+            print(f"Calibrated {i + 1}/{len(train.OPERATING)} normal scans", flush=True)
+    result = {}
+    for k, chunks in samples.items():
+        v = np.concatenate(chunks)
+        if len(v) != 2304711 or v.dtype != np.float32 or not np.isfinite(v).all():
+            raise ValueError("Invalid operating sample")
+        cutoff = float(np.quantile(v, 0.99, method="higher"))
+        result[k] = dict(
+            threshold=cutoff, normal=len(v), flagged=int((v > cutoff).sum())
+        )
+    if result["paper"]["threshold"] != 3.386042833328247:
+        raise ValueError(f"Original normal operating point changed: {result['paper']}")
+    p.write_json(study.output / "calibration.json", result)
+    return result
+
+
+def compare(scores, meta, cuts, pairs, metrics=None):
+    """Paired ranking, operating points and exchanges on exactly matched returns."""
+    y, ids = meta["positive"], meta["instance"]
+    groups, w = draws(meta["drive"])
+    objects = len(np.unique(ids[y & (ids > 0)]))
+    result = dict(
+        normal=len(y) - int(y.sum()),
+        anomaly=int(y.sum()),
+        objects=objects,
+        drives=len(groups),
+        readouts={},
+        contrasts={},
+    )
+    distributions = {}
+    for name, values in scores.items():
+        if values.dtype != np.float32 or not np.isfinite(values).all():
+            raise ValueError(f"Invalid point scores: {name}")
+        perf = official(values, y) if metrics is None else metrics[name]
+        ceilings = operating(values, y, ids)
+        a = ceilings[10000]
+        cutoff = cuts[name]["threshold"]
+        alarm = values > cutoff
+        rates = dict(
+            threshold=cutoff,
+            fp=int((alarm & ~y).sum()),
+            tp=int((alarm & y).sum()),
+            instances=len(np.unique(ids[alarm & y & (ids > 0)])),
+        )
+        summary = dict(metrics=perf, ceilings=ceilings, calibrated=rates)
+        if "confident" in meta:
+            hit = values > a["threshold"]
+            subset = meta["confident"]
+            summary["confident"] = dict(
+                unknown=int((subset & y).sum()),
+                strict_tp=int((hit & subset & y).sum()),
+                strict_fp=int((hit & subset & ~y).sum()),
+            )
+        distributions[name] = bootstrap(values, y, groups, w, ids)
+        expected = [perf["AP"], 100 * a["tp"] / y.sum(), 100 * a["instances"] / objects]
+        np.testing.assert_allclose(distributions[name][0], expected, atol=1e-9, rtol=0)
+        result["readouts"][name] = summary
+        print(
+            f"{name} AP {perf['AP']:.6f}, strict {a['tp']}/{a['instances']}, "
+            f"calibrated TP/FP {rates['tp']}/{rates['fp']}",
+            flush=True,
+        )
+    for new, parent in pairs:
+        ref = result["readouts"][parent]
+        ops = operating(scores[new], y, ids, (scores[parent], ref["ceilings"]))
+        row = dict(
+            paired=paired(distributions[new], distributions[parent]), exchanges=ops
+        )
+        if "confident" in meta:
+            old = scores[parent] > ref["ceilings"][10000]["threshold"]
+            current = scores[new] > ops[10000]["threshold"]
+            in_subset = y & meta["confident"]
+            row["confident"] = dict(
+                gained=int((in_subset & current & ~old).sum()),
+                lost=int((in_subset & old & ~current).sum()),
+            )
+        result["contrasts"][f"{new} over {parent}"] = row
+    return result
+
+
+def native_sections():
+    offset = 0
+    for key in p.VALIDATION:
+        stop = offset + p.STU_RECORDS[key][0]
+        yield key, slice(offset, stop)
+        offset = stop
+
+
+@torch.inference_mode()
+def development(study):
+    """Run matched cached queries, verify their inherited inputs and compare on Dev."""
+    version = dev_version()
+    start = time.monotonic()
+    cuts = calibrate(study, version)
+    sections = dict(native_sections())
+    anchors = {
+        k: np.load(d / "scores.npy", mmap_mode="r")
+        for k, d in (("paper", SERVE), ("additive", ADDITIVE))
+    }
+    length = 18_904_679
+    scores = {k: np.empty(length, np.float32) for k in cuts}
+    meta = {
+        k: np.empty(length, dtype)
+        for k, dtype in (
+            ("positive", bool),
+            ("drive", np.int16),
+            ("instance", np.int32),
+            ("confident", bool),
+        )
+    }
+    offset = 0
+    for i, key in enumerate(DEV):
+        x, y, eligible = frame(key)
+        slots, data, space = observation(key, x, version)
+        predictions = study.readouts(data, space)
+        for k, anchor in anchors.items():
+            check_output(
+                f"cached {k} {key}", predictions[k], anchor[sections[key]][slots]
+            )
+        keep = eligible[slots]
+        s = slice(offset, offset + int(keep.sum()))
+        for k, values in predictions.items():
+            scores[k][s] = values[keep]
+        truth = y[slots[keep]]
+        meta["positive"][s] = (truth & 65535) == 2
+        meta["instance"][s] = identity(truth, i)
+        meta["drive"][s] = key[0]
+        meta["confident"][s] = data["confidence"].cpu().numpy()[keep] >= 0.95
+        offset = s.stop
+        if (i + 1) % 16 == 0:
+            print(
+                f"Matched {i + 1}/{len(DEV)} scans, {time.monotonic() - start:.1f}s",
+                flush=True,
+            )
+    if offset != length or meta["positive"].sum() != 8450:
+        raise ValueError("Dev population changed")
+    pairs = [
+        ("additive", "paper"),
+        ("context-max", "paper"),
+        ("paired-max", "context-max"),
+        ("context", "additive"),
+        ("paired", "context"),
+        ("paired", "permuted"),
+        ("paired", "additive"),
+        ("paired", "paper"),
+    ]
+    result = compare(scores, meta, cuts, pairs)
+    result.update(
+        seconds=time.monotonic() - start,
+        peak_gpu_bytes=torch.cuda.max_memory_allocated(),
+    )
+    np.save(study.output / "dev.npy", scores["paired"])
+    p.write_json(study.output / "dev.json", result)
+
+
+def complete(directory):
+    """Compare native full runs. Recheck cached development scores on the raw path."""
+    if DEV != sorted(DEV):
+        raise ValueError("Unexpected development order")
+    paths = dict(paper=SERVE, additive=ADDITIVE, paired=directory)
+    metrics = {
+        k: json.loads((d / "metrics.json").read_text()) for k, d in paths.items()
+    }
+    source = {k: np.load(d / "scores.npy", mmap_mode="r") for k, d in paths.items()}
+    cuts = json.loads((directory / "calibration.json").read_text())
+    cached = np.load(directory / "dev.npy", mmap_mode="r")
+    n = 193792470 + 87499
+    meta = {
+        k: np.empty(n, dtype)
+        for k, dtype in (
+            ("positive", bool),
+            ("drive", np.int16),
+            ("instance", np.int32),
+        )
+    }
+    scores = {k: np.empty(n, np.float32) for k in source}
+    cursor = dev_offset = valid = 0
+    for i, (key, sl) in enumerate(native_sections()):
+        _, label, keep = frame(key)
+        if not keep.any():
+            continue
+        valid += 1
+        s = slice(cursor, cursor + int(keep.sum()))
+        truth = label[keep]
+        meta["positive"][s] = (truth & 65535) == 2
+        meta["drive"][s] = key[0]
+        meta["instance"][s] = identity(truth, i)
+        for k, raw in source.items():
+            scores[k][s] = raw[sl][keep]
+        if key in DEV:
+            stop = dev_offset + len(truth)
+            check_output(
+                f"live learned readout {key}",
+                scores["paired"][s],
+                cached[dev_offset:stop],
+            )
+            dev_offset = stop
+        cursor = s.stop
+    if (cursor, valid, meta["positive"].sum(), dev_offset) != (
+        n,
+        1960,
+        87499,
+        len(cached),
+    ):
+        raise ValueError("Full population or subset changed")
+    pairs = [("additive", "paper"), ("paired", "additive"), ("paired", "paper")]
+    result = compare(scores, meta, cuts, pairs, metrics)
+    ref = result["readouts"]["paper"]["calibrated"]
+    if (ref["tp"], ref["fp"]) != (74459, 991452):
+        raise ValueError("Full normal-cutoff reference differs from the archive")
+    p.write_json(directory / "full.json", result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["ablate", "diagnose"])
+    parser.add_argument(
+        "action", choices=["ablate", "diagnose", "verify", "development", "complete"]
+    )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
     p.configure_runtime()
     with threadpool_limits(limits=p.THREADS):
+        if args.action == "development":
+            return development(ForecastStudy())
+        if args.action == "complete":
+            import train
+
+            return complete(train.PAIRED)
+        if args.action == "verify":
+            return verify()
         if args.action == "diagnose":
             return diagnose()
         scores, meta = build_controls(args.workers)

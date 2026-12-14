@@ -56,6 +56,31 @@ PYTHONPATH="$arch/paper" python -P reference.py score
 python -c 'import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / "serve"))'
 ```
 
+## ATGFormer
+
+The active model uses a frozen sensor, learned attention over two scales of occupied scene cells and three queries into real paired normal references. See [the architecture](idea.md) and [the experiment design](program.md). The [old diagrams and discrete pilot](https://github.com/JasonGao1010/SERVE/tree/7f91f5b/assets) describe a superseded proposal.
+
+The conversion reads the reconstructed state once. Deployment requires the resulting ATGFormer checkpoint and `assets/host.pt`. It does not import the paper checkout or require the historical fitting modules, training-only classifiers, normal calibration data or paper predictions. The commands below use the same environment as the reconstruction. Set `CUDAL_ROOT` if the normal transfer data are outside `~/Data/Panoptic-CUDAL`.
+
+```bash
+python train.py initialize
+python study.py verify
+python train.py collect
+python train.py fit
+python study.py development
+```
+
+The parity check streams over the full reference, retaining frozen features for the 192 development scans and the fixed additive control. Collection and fitting are restricted to normal data. The selection rule also allows the initial state to win. With a fitted predictor, score the locked primary on raw scans. The development study fits operating thresholds on 32 full normal scans. The final comparison checks every eligible development prediction against the live export.
+
+```bash
+run=assets/runs/atg/paired
+python train.py score --checkpoint "$run/aligned.pt" --directory "$run"
+python -c 'import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / "atg/additive"))'
+python -c 'import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / "atg/paired"))'
+python study.py complete
+```
+
+
 ## Provenance and scope
 
 The Git repositories exclude the original initializer, intermediate and final checkpoints. The retained semantic parameters were extracted from the original detector. The other active parameters were reconstructed from historical training code, records and normal scans. Original and reconstructed checkpoint byte identities differ. The detector path includes a constructor dependency on the initializer, even though its state is replaced by the final checkpoint.
