@@ -164,3 +164,48 @@ Each column reports the negative log probability of the actual local code using 
 With G already present, the additional gain from A was 0.0163 nats [0.0010, 0.0354] on 201 and 0.0161 [0.0060, 0.0253] on 34. Within J, updating by both A and G improved the prediction by 0.0633 [0.0577, 0.0678] and 0.0315 [0.0211, 0.0424]. For the CUDAL thing subset the latter change was uncertain. With only a range prior, adding both events to predict shape on those 747 points increased loss by 0.238 [−1.879, 0.855]. Even with context, restricting the two-event forecast to J has opposite effects on the fitting drive and on the two other drives. Limiting the weights to four matches can discard useful shape hypotheses.
 
 **Keep the normal mechanism for a neural test.** Coupling is predictive under matched marginals, and the pair helps forecast a separate local observation. Both statements concern normal data and shared encoder measurements. They do not establish new outlier evidence. CPU time was 25.4 s including startup, peak RSS 1,238,572 KiB, no GPU. Both comparisons and all six conditional local probabilities matched explicit enumeration on an arithmetic fixture to within 10⁻¹³. Local record in `assets/runs/atg/shared.json`.
+
+## Does a shared template predict another scan's surface geometry?
+
+The measured local code and retrieved features share the original encoder. We ran a separate [surface measurement](../revisits.py) using only the categorical count study to forecast a physical observation on a later scan. This tests whether the original information has predictive content outside that encoder. No additional view enters deployment or gradient fitting. See [the observation protocol](../program.md#independent-surface-measurements-on-normal-scans).
+
+### File overlap and pose direction
+
+On four preliminary adjacent pairs in each sequence, the median nearest measured distance was lower after applying the relative pose than with no motion or the inverse motion. All three released calibration matrices are identity and the rotations are orthonormal within 10⁻¹⁰. On CUDAL 34, a near-zero median distance prompted a direct test on all 2,828,996 mapped source observations. At each offset, every match within 0.1 mm had exactly equal remission. This is strong evidence of overlapping observations in the files. It does not determine how the files were produced.
+
+| Offset in CUDAL files | Aligned returns within 0.1 mm |
+| ---: | ---: |
+| 1 | 1,883,239 |
+| 2 | 921,888 |
+| 3 | 326 |
+| 5 | 0 |
+
+Use offset five for CUDAL surface measurements. The earlier standalone transfer evaluation used 32 source frames spaced 78 or 79 files apart and did not compare adjacent observations. At offset one the corresponding counts were zero in all 22,674,025 STU 206 and 4,633,918 STU 201 mapped source returns in these pairs. The absence of exact repeats does not guarantee independent measurement noise.
+
+### Normal registration and forecasts
+
+| Sample | File pairs | Sampled centers | Mutual matches | Static labels and instances | Both moments measurable |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| STU 206 fit | 192 | 393,216 | 192,277 | 191,472 | 190,911 |
+| STU 201 | 64 | 123,641 | 54,260 | 53,857 | 53,574 |
+| CUDAL 34 | 32 | 65,536 | 19,748 | 19,663 | 19,594 |
+
+The target is a second moment of unit displacements to nearby returns. The measurement is expressed in the earlier sensor's radial, tangential and vertical basis. Lower squared Frobenius error means a better prediction of later sampled support. The oracle conditions on a true static raw class and a range band. The count forecasts use their two surrounding modes and range. A, G and J indicate the additional observations used to update the same row probabilities. The direct persistence baseline simply predicts the current moment again.
+
+| Prediction | STU 201 | CUDAL 34 |
+| --- | ---: | ---: |
+| Range | .18060 | .22043 |
+| Known class and range | .11804 | .12040 |
+| Context | .11758 | .11963 |
+| Context + A | .11402 | .11540 |
+| Context + G | .11044 | .11101 |
+| Context + A,G | .11029 | .11235 |
+| Context + J | .11173 | .11442 |
+| Context + J,A,G | .11097 | .11405 |
+| Current moment | .04852 | .07402 |
+
+Relative to context, using the marginal sets decreased error by .00729 [.00572, .00865] on STU 201 and .00727 [.00665, .00789] on CUDAL. Given G, the change from A was −.00016 [−.00058, .00028] and +.00134 [.00081, .00177] respectively. Conditioning the original J posterior on both sets decreased error by .00076 and .00037. A claim that both streams help in every physical prediction would be too strong.
+
+Within fixed raw class, file and metre bins, we exchanged the later targets for distant observations at 42,550 and 16,068 endpoints. The two baseline means conditional only on those controls had unchanged error to numerical precision. The change for the shared A,G prediction was +.00489 [.00396, .00596] and +.00534 [.00450, .00635]. For the measured current moment it was +.14806 [.13968, .15682] and +.12623 [.11961, .13245]. Direct geometry contains much more location-specific information in this test than the shortlists preserve. Repeating that geometry can also repeat sampling artifacts. It is neither an anomaly score nor evidence that adding a raw surface penalty will improve detection.
+
+All intervals resample four source-frame blocks. Cases are restricted to stable, labeled surfaces. The 71.2 s CPU run used one thread and 1,323,472 KiB peak RSS. The numerical checks independently reconstructed five later moments on 206/000001 to within 4.53×10⁻¹⁵ and verified reciprocal indices against full distance vectors. Local record in `assets/runs/atg/revisits.json`, command `python study.py revisits`.
