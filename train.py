@@ -817,7 +817,13 @@ def initialize():
     )
 
 
+@torch.inference_mode(False)
 def load_model(path):
+    """Keep normal parameter tensors even if a caller is already doing inference.
+
+    Slicing the stem inside face attention with inference tensors can change
+    the FP32 linear kernel. Training and deployment both use ordinary weights.
+    """
     model = torch.load(path, map_location="cpu", weights_only=True)
     network = TemplateAttention()
     network.load_state_dict(model["network"], strict=True)
@@ -1442,7 +1448,7 @@ def check_region_parent(network, parent):
 
 
 def score_with_parent(model, directory, checkpoint):
-    """Share the verified frozen sensor and identical queries for both native exports."""
+    """Share sensor and query measurements for locked models and readout interventions."""
     if (
         directory.resolve() != REGIONS
         or checkpoint.resolve() != REGIONS / "attention.pt"
@@ -1454,51 +1460,69 @@ def score_with_parent(model, directory, checkpoint):
         not torch.equal(model.sensor.weights[k], v) for k, v in weights.items()
     ):
         raise ValueError("Unmatched readout or sensor")
-    final, partial = PAIRED / "scores.npy", PAIRED / "scores.partial.npy"
-    if final.exists():
-        raise FileExistsError(final)
+    exports = {"paired": mode, "context": "additive", "context-max": "maximum"}
     state = directory / "prediction.json"
     i = json.loads(state.read_text())["scans"] if state.exists() else 0
     n = sum(p.STU_RECORDS[k][0] for k in p.VALIDATION)
     offset = sum(p.STU_RECORDS[k][0] for k in p.VALIDATION[:i])
-    p.disk_check(8 * (n - offset) + 150_000_000)
-    companion = np.lib.format.open_memmap(
-        partial, "r+" if i else "w+", dtype=np.float32, shape=(n,)
-    )
+    p.disk_check(4 * (1 + len(exports)) * (n - offset) + 150_000_000)
+    companion = {}
+    for name in exports:
+        folder = directory.parent / name
+        folder.mkdir(exist_ok=True)
+        if (folder / "scores.npy").exists():
+            raise FileExistsError(folder)
+        companion[name] = np.lib.format.open_memmap(
+            folder / "scores.partial.npy",
+            "r+" if i else "w+",
+            dtype=np.float32,
+            shape=(n,),
+        )
 
     def predict(x):
         nonlocal i, offset
         trace = {}
         primary = model.predict(x, trace=trace)
-        slots = trace["slots"]
-        _, score = model.pool(trace, x[slots], trace["space"], parent.region)
-        if not np.isfinite(score).all():
-            raise ValueError("Invalid parent scores")
-        companion[offset : offset + len(x)] = 0
-        companion[offset + slots] = score
+        slots, space = trace["slots"], trace["space"]
+        # Only the two reductions differ between the three parent readouts.
+        membership = parent.region.memberships(trace, x[slots], space)
+        trace["A"] = pool_appearance(trace["scaled"], membership, space)
+        for name, read in exports.items():
+            _, score = readout(trace, space, read, membership)
+            if not np.isfinite(score).all():
+                raise ValueError(f"Invalid {name} scores")
+            output = companion[name]
+            output[offset : offset + len(x)] = 0
+            output[offset + slots] = score
         i += 1
         offset += len(x)
         if i % 25 == 0 or i == len(p.VALIDATION):
-            companion.flush()
+            for output in companion.values():
+                output.flush()
+            if i % 250 == 0:
+                p.disk_check(4 * (1 + len(exports)) * (n - offset))
         return primary
 
     p.score_validation(predict, directory, checkpoint)
     if offset != n:
         raise ValueError("Parent prediction length changed")
-    companion.flush()
-    partial.replace(final)
-    p.write_json(
-        PAIRED / "prediction.json",
-        dict(
-            scans=i,
-            model=dict(
-                checkpoint=p.digest(PAIRED / "aligned.pt"),
-                program=p.digest(__file__),
-                environment=p.digest(p.__file__),
-                pilot=False,
+    for name, output in companion.items():
+        folder = directory.parent / name
+        output.flush()
+        (folder / "scores.partial.npy").replace(folder / "scores.npy")
+        p.write_json(
+            folder / "prediction.json",
+            dict(
+                scans=i,
+                model=dict(
+                    checkpoint=p.digest(PAIRED / "aligned.pt"),
+                    program=p.digest(__file__),
+                    environment=p.digest(p.__file__),
+                    pilot=False,
+                ),
+                readout=exports[name],
             ),
-        ),
-    )
+        )
 
 
 def main():

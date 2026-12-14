@@ -1173,6 +1173,27 @@ def development(study):
     p.write_json(study.output / "dev.json", result)
 
 
+@torch.inference_mode()
+def check_context_controls(directory, scores):
+    """Use the unmodified cached development path for the two extra interventions."""
+    import train
+
+    _, net, _ = train.load_model(directory / "aligned.pt")
+    version = dev_version()
+    sections = dict(native_sections())
+    for idx, key in enumerate(DEV):
+        x = np.frombuffer(p.read_bytes(*key), "<f4").reshape(-1, 4)
+        slots, data, space = observation(key, x, version)
+        data.update(train.support(net, data))
+        for name, mode in (("context", "additive"), ("context-max", "maximum")):
+            cached = train.readout(data, space, mode)[1]
+            check_output(
+                f"{name} control {key}", scores[name][sections[key]][slots], cached
+            )
+        if (idx + 1) % 64 == 0:
+            print(f"Checked {idx + 1} paired context scans", flush=True)
+
+
 def complete(directory):
     """Compare native full runs. Recheck cached development scores on the raw path."""
     if DEV != sorted(DEV):
@@ -1183,10 +1204,13 @@ def complete(directory):
         paired=directory,
         regions=directory.parent / "regions",
     )
+    for name in ("context", "context-max"):
+        paths[name] = directory.parent / name
     metrics = {
         k: json.loads((d / "metrics.json").read_text()) for k, d in paths.items()
     }
     source = {k: np.load(d / "scores.npy", mmap_mode="r") for k, d in paths.items()}
+    check_context_controls(directory, source)
     cuts = json.loads((directory / "calibration.json").read_text())
     cached = {
         k: np.load(directory / f"{k}.npy", mmap_mode="r") for k in ("paired", "regions")
@@ -1231,6 +1255,11 @@ def complete(directory):
         raise ValueError("Full population or subset changed")
     pairs = [
         ("additive", "paper"),
+        ("context-max", "paper"),
+        ("context", "additive"),
+        ("context", "paper"),
+        ("context", "context-max"),
+        ("paired", "context"),
         ("paired", "additive"),
         ("paired", "paper"),
         ("regions", "paired"),

@@ -90,6 +90,8 @@ python train.py score --checkpoint "$run/attention.pt" --directory "$run" --incl
 python -c 'import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / "atg/additive"))'
 python -c 'import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / "atg/paired"))'
 python -c 'import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / "atg/regions"))'
+python -c 'import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / "atg/context"))'
+python -c 'import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / "atg/context-max"))'
 python study.py complete
 ```
 
