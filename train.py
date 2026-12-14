@@ -1067,9 +1067,29 @@ def calibration(measured, names):
 
 
 @torch.inference_mode()
+def calibration_values(net, data):
+    """Reproduce the two different FP32 layouts of the archived normal fits.
+
+    The regression and scene fits processed all eligible draws together. The
+    local-shape fit queried posterior weights separately inside each frame.
+    Matrix products can round differently from deployment in 8192-row blocks.
+    """
+    values = net(gather(data, slice(None)))
+    sizes = torch.unique_consecutive(data["frame"], return_counts=True)[1].tolist()
+    local = []
+    start = 0
+    for size in sizes:
+        stop = start + size
+        local.append(net(gather(data, slice(start, stop)))["shape_surprise"])
+        start = stop
+    values["shape_surprise"] = torch.cat(local)
+    return values
+
+
+@torch.inference_mode()
 def audit_initial(net, data):
     """Check the original calibration sample and the new zero contribution."""
-    y = measure(net, data)
+    y = calibration_values(net, data)
     for k in ("a_change", "g_change", "cross_surprise"):
         if torch.count_nonzero(y[k]):
             raise ValueError(f"Untrained comparison changed scores: {k}")
@@ -1259,7 +1279,9 @@ def fit():
     subsets = {"selection": selection, "diagnostic": diagnostic, "transfer": transfer}
     for name, model in (("aligned", fitted), ("permuted", other)):
         mask_test(model, diagnostic)
-        model.quantiles.copy_(calibration(measure(model, calib), MEASUREMENTS))
+        model.quantiles.copy_(
+            calibration(calibration_values(model, calib), MEASUREMENTS)
+        )
         model.quantiles[3, 3].clamp_(min=0)
         row[name] = dict(quantiles=model.quantiles.tolist())
         for part, data in subsets.items():
