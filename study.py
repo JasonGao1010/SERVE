@@ -1,6 +1,7 @@
 """Paired evaluation and fixed-weight interventions. No fitting or model selection."""
 
 import argparse
+import csv
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -589,6 +590,37 @@ def diagnose():
     p.write_json(SERVE / "limits.json", result)
 
 
+def write_table(result):
+    """Compact public record of all planned contrasts. Full slot IDs remain local."""
+    rows = []
+    for name, value in result["readouts"].items():
+        row = dict(readout=name, AP=value["AP"], AUROC=value["AUROC"])
+        for metric, change in value["paired"].items():
+            row[metric + "_delta"] = change["difference"]
+            row[metric + "_low"], _, row[metric + "_high"] = change["interval"]
+        for b, values in value["ceilings"].items():
+            for field in (
+                "fp",
+                "tp",
+                "instances",
+                "gain",
+                "loss",
+                "new_fp",
+                "removed_fp",
+                "new_instances",
+                "lost_instances",
+            ):
+                x = values[field]
+                row[f"{field}_{b}"] = len(x) if isinstance(x, list) else x
+        rows.append(row)
+    with (p.ROOT / "assets/ablation.tsv").open("w", newline="") as stream:
+        writer = csv.DictWriter(
+            stream, fieldnames=list(rows[0]), delimiter="\t", lineterminator="\n"
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["ablate", "diagnose"])
@@ -601,6 +633,7 @@ def main():
         scores, meta = build_controls(args.workers)
         result = report(scores, meta)
         p.write_json(SERVE / "ablation.json", result)
+        write_table(result)
         p.write_json(SERVE / "diagnostics.json", errors(scores, meta, result))
 
 

@@ -1,6 +1,6 @@
 # ATGFormer
 
-LiDAR point anomaly detection from real normal observations. [Scientific design and evidence](idea.md) · [Research protocol](program.md)
+LiDAR point anomaly detection from real normal observations. [Scientific design and evidence](idea.md) · [Research protocol](program.md) · [SERVE controls and failure cases](docs/serve.md)
 
 The reference is the conditional-reference SERVE detector at `3af591b`. Its [portable implementation](https://github.com/JasonGao1010/SERVE/tree/6469daaf) and the [revised manuscript](https://github.com/JasonGao1010/Anomaly/tree/c9efd0b/paper) describe the same readout. The earlier discrete ATG pilot is preserved at [7f91f5b](https://github.com/JasonGao1010/SERVE/tree/7f91f5b).
 
@@ -51,6 +51,7 @@ Check the paper's archived frame and score the original scans. The original dete
 PYTHONPATH="$arch/paper" python -P reference.py verify
 PYTHONPATH="$arch/trace" python -P reference.py trace
 python study.py ablate
+python study.py diagnose
 PYTHONPATH="$arch/paper" python -P reference.py score
 python -c 'import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / "serve"))'
 ```
