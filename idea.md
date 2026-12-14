@@ -47,3 +47,23 @@ A complete-success criterion must account for two questions. Can a learned model
 ## Retired discrete pilot
 
 [Revision 7f91f5b](https://github.com/JasonGao1010/SERVE/blob/7f91f5b/idea.md) preserves the full derivations, enrollment identities, figures, counterexamples and controls. The 63-frame pilot evaluated one middle file per validation drive (1,515 positives and 1,887,484 negatives). Continuous host ambiguity achieved 18.4215% AP. Reconstructing channels from bin means reduced it to 3.1412%. Separate-class scoring yielded 0.6467%, a shared class 0.3449%, an independent paired law 0.3951% and the full discrete model 0.2315%. There were no gradient updates. Quantization and the chosen readout lost substantial information. This comparison neither tests a full enrollment corpus nor establishes a general limit for templates. The pilot is retired. Its middle-file population differs from Dev-192 and full validation.
+
+## Working hypothesis after the failure study
+
+The [closest work](docs/related.md) and our own prior attempts make a simple bidirectional feature regressor a weak test. Real surfaces have several compatible appearances. A regression average can be unlike every one of them. The more precise question is whether a visible feature *changes support for the actual normal matches of a withheld feature*, beyond what the surrounding scan already explains.
+
+Let row $j$ be the same normal return in two aligned dictionaries $T_A,T_G$. Recover its two unit vectors from the 128-dimensional joint memory by undoing the stored affine whitening. The original joint distance and four support IDs continue to use the original key with its 16-dimensional learned difference term. Independently define $J_A$ and $J_G$ as the four nearest entries under the respective marginal normal metrics. These sets can differ. They are observed training targets on normal points, with no semantic agreement requirement.
+
+For $V,W$ equal to A,G in either order, compare the context-only forecast $p_0(j\mid N,r)$ of the target W identity with a forecast $p_1(j\mid N,r,V)$ that can also read V through the paired bank. The latter sees neither the target feature W nor its retrieved set as a query. Compute
+
+$$U_{V\to W}=\log \sum_{j\in J_W}p_0(j\mid N,r)-\log \sum_{j\in J_W}p_1(j\mid N,r,V).$$
+
+A positive value means the added observation made the actual target matches harder to explain. Both forecasts use the same target event. An ambiguous set can retain high probability even when its nearest member changes. The two directions are dependent. A and G share a frozen encoder, and the neighboring features also have receptive fields. Withholding one input from a prediction head cannot establish independent sensors or causal absence of the target from the whole network.
+
+Probe three distinct claims.
+
+1. **Predictability.** Does revealing V improve W's forecast on real normal scans beyond context alone? Evaluate log loss on all four target indices and separately the log mass of their set. These objectives differ. A change in sharpness need not improve both.
+2. **Correspondence.** Does preserving pairing help over stable rearranged keys with the same number of parameters, actual normal inputs, fixed labels and the same optimizer? Is the contribution still visible after accounting for coarse host predictions and range? No mismatched scan is ever assigned an anomaly label.
+3. **Detection.** Does the information reach ranking beyond the paper detector, a fixed additive control, and the same learned context without counterpart information? Report object exchanges, false-alarm burden, confident misses and transfer. A better normal forecast alone is insufficient to establish OOD utility.
+
+The first implementation should make scene prediction, retrieval, center prediction and local-shape likelihood share attention over real references. Its initial parameter state must also represent the full recovered computation. Keep absolute support for each feature stream and the spatial path. Evaluate learned changes independently of breaking the previous one-unit limit on the three contextual checks.
