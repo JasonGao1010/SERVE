@@ -107,3 +107,27 @@ The [first predictive study](docs/experiments.md) supports a restricted interpre
 The learned model also beat a stable rearrangement on both set prediction tasks. On 201, appearance improved geometry set loss by 0.1698 nats overall but worsened it by 0.0686 on thing classes. The opposite direction still helped on these objects. For regions, the two priors converged to almost identical probabilities. The learned A mask retained less cross-region mass than the original A mask, and the learned M mask retained more than its original counterpart. Lower overall predictive risk does not imply that these observations should be treated as equally informative when recognizing an unfamiliar object.
 
 Further work should distinguish a weak normal observation from a genuinely contradictory one. A plausible test is whether normal measurements available *before* seeing a withheld target can predict when its counterpart will improve the forecast. The two observed levels of improvement also need separation. Correctly predicting an acceptable group of normal modes may transfer better than predicting all four individual identities. Any claim of a new detection ability needs matched deployment readouts, including the readout with unchanged evidence and no directional comparison.
+
+## One distribution for the joint matches, appearance, geometry and local shape
+
+The raw reference and shape comparisons in the paper have an exact relationship. Let $\pi_t$ be the scene forecast, $b_t$ its range prior, $J$ the retrieved four joint rows, $k$ the measured local code, $h_t(k)$ its conditional frequency at this range and $b_L(k)$ its range frequency. Then
+
+$$C_{\rm raw}+L_{\rm raw} =
+\log\frac{\sum_{t\in J}b_t}{\sum_{t\in J}\pi_t}
++\log\frac{b_L(k)}{\sum_{t\in J}\pi_t h_t(k)/\sum_{t\in J}\pi_t}
+=\log\frac{b_L(k)\sum_{t\in J} b_t}{\sum_{t\in J}\pi_t h_t(k)}.$$
+
+This is an identity before normalization, clipping and competition. Applying a maximum to two individually calibrated terms has a different meaning. We can test whether the same posterior can explain additional observations, and whether combining compatible likelihoods preserves the distinct forms of evidence identified in [the original study](docs/serve.md).
+
+Let $a_t(i)$ and $g_t(j)$ be distributions over the two observed marginal dictionary indices given a latent normal row $t$. The target is an index drawn uniformly from each four-neighbor set. Each training point contributes probability mass one, irrespective of how many candidate combinations it permits. The first model assumes conditional independence of the two indices given a shared row and the scene.
+
+$$P(i,j\mid N,r)=\sum_t \pi_t a_t(i)g_t(j),\qquad
+P(i\mid N,r)=\sum_t\pi_t a_t(i),\quad P(j\mid N,r)=\sum_t\pi_t g_t(j).$$
+
+For observed sets $I=J_A$ and $K=J_G$, write $a_t(I)=\sum_{i\in I}a_t(i)$ and define $g_t(K)$ analogously. Compare the shared prediction with two independent draws of a normal row at the same scene forecast.
+
+$$U_{\rm shared}=\log\frac{(\sum_t\pi_t a_t(I))(\sum_t\pi_t g_t(K))}{\sum_t\pi_t a_t(I)g_t(K)}.$$
+
+By Bayes' rule this equals the change in negative log mass of $K$ when revealing $I$, and also the reverse change. The two factors are no longer free to predict conflicting changes. The comparison asks whether a *single distribution of explanations* supports both observations. The retrieved marginal sets can be disjoint even at high shared probability. If the scene selects one row with certainty, the two probabilities coincide and this term contributes no evidence. Absolute appearance, geometry and joint support still have to handle a poor fit to that row.
+
+The local code provides a further check. The predicted distribution of $k$ uses the same scene weights, optionally updated by the appearance event, the geometry event, both or the actual joint set. The code is withheld when constructing the predictor. It is computed from related shallow encoder features, so predictive success does not imply physical independence. Test whether combining observations improves a measured third outcome beyond either one in isolation. See the [conditional dependence controls](program.md) and [prior work on multi-view latent variables](docs/related.md).

@@ -1463,6 +1463,202 @@ def strata():
     p.write_json(train.PAIRED / "strata.json", result)
 
 
+def normal_identities(part):
+    """Stream the sampled IDs and context modes without loading dense features."""
+    import train
+
+    version = train.normal_version()
+    fields = ("a_ids", "g_ids", "reference_ids", "local", "semantic", "label", "frame")
+    result = {k: [] for k in (*fields, "band", "modes")}
+    for key in train.normal_partitions()[part]:
+        path = train.OBSERVATIONS / f"{key[0]}-{key[1]}.pt"
+        obs = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+        meta = obs["meta"]
+        if meta["key"] != key or meta["version"] != version:
+            raise ValueError(f"Stale identity observations {key}")
+        _, _, slots, _, _, source, annotation = train.normal_points(key, False)
+        d = obs["data"]
+        if (source, annotation) != (meta["source"], meta["annotation"]):
+            raise ValueError(f"Normal scan or annotation changed at {key}")
+        check_output("normal target identity", slots, d["slot"].numpy())
+        for k in fields:
+            result[k].append(d[k].numpy().copy())
+        band = np.searchsorted(train.BANDS, d["range"].numpy(), side="right")
+        result["band"].append(band)
+        code = band.copy()
+        for face in np.split(d["context"].numpy(), 2, axis=1):
+            code = code * (p.CLASSES + 1) + np.where(
+                face[:, 19] > 0, face[:, :19].argmax(1), 19
+            )
+        result["modes"].append(code)
+    return {k: np.concatenate(v) for k, v in result.items()}
+
+
+def empirical_scene(d, size):
+    from templates import normalize
+
+    nx = (p.CLASSES + 1) ** 2
+    ids = d["modes"][:, None] * size + d["reference_ids"]
+    count = np.bincount(ids.ravel(), minlength=4 * nx * size).reshape(4, nx, size) / 4
+    by_band = normalize(count.sum(1) + 1)
+    by_scene = normalize(count + by_band[:, None, :]).reshape(-1, size)
+    return dict(band=by_band, modes=by_scene)
+
+
+def shared_losses(d, table, forecasts):
+    """Score two marginal events, their joint mass and a withheld local code.
+
+    The 16 equally weighted pair targets and their observed union are different
+    statistics. Both marginal probabilities are exactly the same on both sides.
+    """
+    a, g, shape = (
+        np.ascontiguousarray(table[k].swapaxes(-2, -1)) for k in ("a", "g", "local")
+    )
+    panels = {k: [] for k in forecasts}
+
+    def local_loss(weight, probability):
+        return -np.log((weight * probability).sum(1) / weight.sum(1))
+
+    for start in range(0, len(d["local"]), 384):
+        s = slice(start, start + 384)
+        av, gv = a[d["a_ids"][s]], g[d["g_ids"][s]]
+        ref = d["reference_ids"][s]
+        likelihood = shape[d["band"][s], d["local"][s]]
+        ma, mg = av.sum(1), gv.sum(1)
+        for name, prior in forecasts.items():
+            pi = prior[d[name][s]]
+            ai = (av * pi[:, None, :]).sum(2)
+            gj = (gv * pi[:, None, :]).sum(2)
+            both = (av * pi[:, None, :]) @ gv.transpose(0, 2, 1)
+            independent = ai[:, :, None] * gj[:, None, :]
+            observed = np.log(independent) - np.log(both)
+            event = np.log(independent.sum((1, 2))) - np.log(both.sum((1, 2)))
+            # Compare the local code with the same observations in each arm.
+            known = np.take_along_axis(pi, ref, axis=1)
+            lp = np.take_along_axis(likelihood, ref, axis=1)
+            weights = pi * ma * mg
+            panels[name].append(
+                np.column_stack(
+                    (
+                        observed.mean((1, 2)),
+                        event,
+                        local_loss(pi, likelihood),
+                        local_loss(pi * ma, likelihood),
+                        local_loss(pi * mg, likelihood),
+                        local_loss(weights, likelihood),
+                        local_loss(known, lp),
+                        local_loss(np.take_along_axis(weights, ref, axis=1), lp),
+                    )
+                )
+            )
+    return {k: np.concatenate(v) for k, v in panels.items()}
+
+
+def shared_report(d, loss):
+    if not np.isfinite(loss).all():
+        raise ValueError("Nonfinite categorical comparison")
+    _, frame = np.unique(d["frame"], return_inverse=True)
+    group = frame // 4
+    n = group.max() + 1
+    w = np.random.default_rng(206).multinomial(n, np.full(n, 1 / n), size=1000)
+    summary = {}
+    for name, use in (
+        ("all", d["label"] >= 0),
+        ("thing", d["label"] < 8),
+        ("wrong", d["label"] != d["semantic"]),
+    ):
+        b = group[use]
+        count = np.bincount(b, minlength=n)
+        a = loss[use]
+        paired = np.column_stack(
+            (
+                a[:, 0],
+                a[:, 1],
+                a[:, 5] - a[:, 2],
+                a[:, 5] - a[:, 3],
+                a[:, 5] - a[:, 4],
+                a[:, 7] - a[:, 6],
+            )
+        )
+        total = np.stack(
+            [np.bincount(b, weights=col, minlength=n) for col in paired.T], axis=1
+        )
+        mass = w @ count
+        valid = mass > 0
+        resamples = (w[valid] @ total) / mass[valid, None]
+        row = dict(
+            n=len(a),
+            frames=int(np.unique(frame[use]).size),
+            draws=int(valid.sum()),
+            mean=dict(
+                zip(
+                    (
+                        "pair",
+                        "event",
+                        "context",
+                        "a",
+                        "g",
+                        "both",
+                        "joint",
+                        "restricted",
+                    ),
+                    a.mean(0).tolist(),
+                )
+            ),
+        )
+        row["contrasts"] = {
+            k: dict(
+                mean=float(paired[:, j].mean()),
+                interval=np.quantile(resamples[:, j], [0.025, 0.975]).tolist(),
+            )
+            for j, k in enumerate(
+                (
+                    "pair",
+                    "event",
+                    "both_vs_context",
+                    "both_vs_a",
+                    "both_vs_g",
+                    "restricted_vs_joint",
+                )
+            )
+        }
+        summary[name] = row
+    return summary
+
+
+def shared():
+    """Check the common explanation on the training partition without a learned query."""
+    from templates import estimate
+    import train
+
+    start = time.monotonic()
+    initial = torch.load(train.INITIAL, weights_only=True, map_location="cpu")
+    codes = int(initial["sensor"]["fine_support.count"])
+    sample = normal_identities("train")
+    table, concentration = estimate(sample, train.NREF, codes)
+    forecasts = empirical_scene(sample, train.NREF)
+    result = dict(
+        codes=codes,
+        concentration=concentration,
+        training=np.bincount(sample["label"], minlength=p.CLASSES).tolist(),
+    )
+    for y in (*table.values(), *forecasts.values()):
+        np.testing.assert_allclose(y.sum(-1), 1, atol=1e-12, rtol=0)
+        if y.min() <= 0:
+            raise ValueError("Empty prior probability")
+    print("Fitted normal frequency tables", result, flush=True)
+    for part in ("diagnostic", "selection", "transfer"):
+        x = normal_identities(part)
+        result[part] = {
+            name: shared_report(x, z)
+            for name, z in shared_losses(x, table, forecasts).items()
+        }
+        result[part]["classes"] = np.bincount(x["label"], minlength=p.CLASSES).tolist()
+        print(part, result[part]["modes"]["all"]["mean"], flush=True)
+    result["seconds"] = time.monotonic() - start
+    p.write_json(train.INITIAL.parent / "shared.json", result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1477,10 +1673,14 @@ def main():
             "submission",
             "associations",
             "strata",
+            "shared",
         ],
     )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+    if args.action == "shared":
+        with threadpool_limits(limits=1):
+            return shared()
     if args.action == "spatial":
         with threadpool_limits(limits=1):
             return spatial_support()
