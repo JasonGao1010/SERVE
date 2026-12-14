@@ -1547,7 +1547,16 @@ def normal_identities(part):
     """Stream the sampled IDs and context modes without loading dense features."""
     import train
 
-    fields = ("a_ids", "g_ids", "reference_ids", "local", "semantic", "label", "frame")
+    fields = (
+        "a_ids",
+        "g_ids",
+        "reference_ids",
+        "local",
+        "semantic",
+        "label",
+        "frame",
+        "slot",
+    )
     result = {k: [] for k in (*fields, "band", "modes")}
     for key, obs in train.normal_observations(part):
         meta = obs["meta"]
@@ -1884,6 +1893,78 @@ def neural():
     p.write_json(train.SHARED / "neural.json", result)
 
 
+def moment_report(d, predictions):
+    from revisits import donors
+
+    def errors(target, predicted):
+        return np.square(target - predicted).sum(1)
+
+    block = d["block"]
+    n = block.max() + 1
+    draws = np.random.default_rng(206).multinomial(n, np.full(n, 1 / n), size=1000)
+
+    def bootstrap(v, b):
+        total = np.bincount(b, weights=v, minlength=n)
+        count = draws @ np.bincount(b, minlength=n)
+        vals = (draws @ total)[count > 0] / count[count > 0]
+        return dict(
+            mean=float(v.mean()), interval=np.quantile(vals, [0.025, 0.975]).tolist()
+        )
+
+    error = {k: errors(d["after"], predicted) for k, predicted in predictions.items()}
+    pairs = (
+        ("both", "context"),
+        ("both", "a"),
+        ("both", "g"),
+        ("restricted", "joint"),
+        ("both", "joint"),
+        ("both", "oracle"),
+        ("both", "current"),
+        ("both", "restricted"),
+    )
+    comparisons = {
+        f"{a} over {b}": bootstrap(error[a] - error[b], block) for a, b in pairs
+    }
+    idx, other = donors(d)
+    same = {}
+    for key, prediction in predictions.items():
+        cost = errors(d["after"][other], prediction[idx]) - error[key][idx]
+        same[key] = bootstrap(cost, block[idx])
+    return dict(
+        frames=len(np.unique(d["frame"])),
+        matched=len(idx),
+        errors={k: float(v.mean()) for k, v in error.items()},
+        contrasts=comparisons,
+        donor_cost=same,
+    )
+
+
+def surface_forecasts():
+    """Hold the encoding and reference law fixed and change the recorded outcome."""
+    import revisits
+    import train
+    from templates import estimate
+
+    start = time.monotonic()
+    parts = train.normal_partitions()
+    initial = torch.load(train.INITIAL, map_location="cpu", weights_only=True)
+    codes = int(initial["sensor"]["fine_support.count"])
+    sample = normal_identities("train")
+    table, _ = estimate(sample, train.NREF, codes)
+    prior = empirical_scene(sample, train.NREF)["modes"]
+    fitted, train_counts = revisits.collect(parts["train"], sample, training=True)
+    moments = revisits.fit_moments(fitted, train.NREF)
+    result = dict(train=train_counts)
+    for k in ("selection", "transfer"):
+        d, info = revisits.collect(parts[k], normal_identities(k))
+        estimates = revisits.predictions(d, prior, table, moments)
+        report = moment_report(d, estimates)
+        print(k, info["counts"], info["overlap"], report["errors"], flush=True)
+        result[k] = dict(info, **report)
+    result["seconds"] = time.monotonic() - start
+    p.write_json(train.INITIAL.parent / "revisits.json", result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1901,12 +1982,16 @@ def main():
             "shared",
             "inherit",
             "neural",
+            "revisits",
             "joint-dev",
             "joint-full",
         ],
     )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+    if args.action == "revisits":
+        with threadpool_limits(limits=1):
+            return surface_forecasts()
     if args.action == "shared":
         with threadpool_limits(limits=1):
             return shared()
