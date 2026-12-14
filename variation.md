@@ -37,3 +37,22 @@ as the primary model. Compare 512 reference slots on STU only and with the
 each sequence. Keep the fitted references and parameters fixed across decision
 controls. Retain all mapped and unmapped STU inliers for fitting. Do not
 supply development scores or historical detectors as targets.
+
+## Paired readout checks
+
+The two fitted models use the complete immutable evaluation separately.
+For the mixed model, share one extra host replay across all decision
+interventions. Verify each raw score vector and native signature against
+the primary evaluation before using any control. Reuse the official point
+calculator, tie-aware cutoffs and sequence draws on all Dev-192 returns.
+These comparisons have no separate calibration or deployment selection.
+
+Hold slots, bank, scales and parameters fixed. Compare A and G separately,
+unconstrained continuous A/G matches, one pair with independent positions,
+one shared position, and only measured endpoints. Reverse G within pairs
+to preserve the marginals. Compare spatial and nonspatial decisions for
+discrete and continuous states. Also remove repeat-based reliability from
+the primary, without changing state selection. Count changed scores, hits
+and strict identities. Summarize which witnesses and residual components
+account for false alarms and misses. Evaluate visibility with a nearer-ray
+proxy only. These are diagnostic comparisons after the primary was measured.

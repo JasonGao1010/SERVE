@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import time
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -352,52 +353,77 @@ MODES = (
     "shared",
     "reversed",
     "spatial_reversed",
-    "constant",
+    "static_constant",
+    "static_reversed",
+    "separate_position",
 )
+SPATIAL = {
+    "full",
+    "spatial_static",
+    "spatial_reversed",
+    "static_constant",
+    "static_reversed",
+}
+REVERSE_G = {"reversed", "spatial_reversed", "static_reversed"}
+DISCRETE = {"static", "spatial_static", "static_constant", "static_reversed"}
 
 
-def segment_cost(query, endpoints, weights, mode="full"):
-    """Profile one shared position over all active evidence, without a search grid.
+def active_block(j, mode):
+    if j == 2:
+        return mode in SPATIAL
+    return mode != ("geometry" if j == 0 else "appearance")
 
-    For block v, ||x - a - u(b-a)||² = C - 2uB + u²A. Summing the
-    coefficients before projecting enforces the same physical state. Swapping
-    just the G endpoints preserves each marginal segment and its endpoints.
-    A singleton contributes a constant term and never requires division by zero.
+
+def segment_cost(query, endpoints, weights, mode="full", *, controls=None):
+    """Profile a shared position over all active evidence, without a search grid.
+
+    For block v, ||x - a - u(b-a)||² = C - 2uB + u²A. Sum the
+    coefficients before projecting to enforce the same physical state.
+    A singleton has zero curvature. Only a paired diagnostic reuses terms
+    across several constraints, strictly within this block of one scan.
     """
-    coefficients = []
-    for j, (x, t) in enumerate(zip(query, endpoints)):
-        if mode == "appearance" and j != 0 or mode == "geometry" and j != 1:
-            continue
-        if j == 2 and mode not in (
-            "full",
-            "spatial_static",
-            "spatial_reversed",
-            "constant",
-        ):
-            continue
+
+    @cache
+    def terms(j, reverse, constant):
         # Expanded distances subtract norms of large rare-class vectors.
-        x = x.double()
-        a, b = t.double().unbind(1)
-        if j == 1 and mode in ("reversed", "spatial_reversed"):
+        x = query[j].double()
+        a, b = endpoints[j].double().unbind(1)
+        if reverse:
             a, b = b, a
         d = b - a
         c = x.square().sum(1, keepdim=True) + a.square().sum(1) - 2 * (x @ a.T)
         linear = x @ d.T - (a * d).sum(1)
         curvature = d.square().sum(1)
-        scale = weights[j].double() / x.shape[1]
-        coefficients.append((c * scale, linear * scale, curvature * scale))
+        scale = (1.0 if constant else weights[j].double()) / x.shape[1]
+        return c * scale, linear * scale, curvature * scale
 
-    def minimize(c, h, g):
-        if mode in ("static", "spatial_static"):
+    def minimize(c, h, g, discrete=False):
+        if discrete:
             u = (2 * h > g).to(c)
         else:
             u = (h / g.clamp_min(torch.finfo(g.dtype).tiny)).clamp(0, 1)
         return (c + u * (u * g - 2 * h)).clamp_min(0), u
 
-    if mode == "independent":
-        # Each marginal may choose a different normal observation and state.
-        return [minimize(*abc)[0] for abc in coefficients], None
-    return minimize(*(sum(group) for group in zip(*coefficients)))
+    def profile(name):
+        coefficients = [
+            terms(j, j == 1 and name in REVERSE_G, name == "static_constant")
+            for j in range(len(query))
+            if active_block(j, name)
+        ]
+        if name in ("independent", "separate_position"):
+            # Isolate sharing a template from sharing its position.
+            a, g = [minimize(*abc)[0] for abc in coefficients]
+            if name == "independent":
+                return a.min(1).values + g.min(1).values, None
+            return a + g, None
+        return minimize(*(sum(group) for group in zip(*coefficients)), name in DISCRETE)
+
+    if controls is not None:
+        for name in MODES:
+            if name != mode:
+                score, _ = profile(name)
+                controls[name] = score if score.ndim == 1 else score.min(1).values
+    return profile(mode)
 
 
 class SERVE(nn.Module):
@@ -438,27 +464,25 @@ class SERVE(nn.Module):
         )
         return codes, q, predicted
 
-    def distances(self, x):
+    def distances(self, x, controls=None):
         z, q, edge = self.encode(x)
         t = self.encode(self.bank)[0]
         # Log precision is bounded in fitted normal units. No unconstrained
         # uncertainty can make all residuals arbitrarily small.
         log_precision = F.linear(q, self.reliability).tanh()
-        if self.mode == "constant":
-            log_precision = torch.zeros_like(log_precision)
         weights = [
             a[:, None].exp() * b.tanh().exp()[None]
             for a, b in zip(log_precision.T, self.template_precision.T)
         ]
-        costs, position = segment_cost(z, t, weights, self.mode)
+        costs, position = segment_cost(z, t, weights, self.mode, controls=controls)
         return costs, position, (z, t, weights, edge)
 
-    def forward(self, x, *, explain=False):
-        costs, u, (z, t, weights, _) = self.distances(x)
-        if self.mode == "independent":
-            if explain:
-                raise ValueError("Independent diagnostic has two different witnesses")
-            return sum(d.min(1).values for d in costs)
+    def forward(self, x, *, explain=False, controls=None):
+        costs, u, (z, t, weights, _) = self.distances(x, controls)
+        if explain and u is None:
+            raise ValueError("This diagnostic has no single shared witness")
+        if costs.ndim == 1:
+            return costs
         score, ids = costs.min(1)
         if not explain:
             return score
@@ -466,21 +490,16 @@ class SERVE(nn.Module):
         components = []
         for j, (v, templates) in enumerate(zip(z, t)):
             a, b = templates[ids].double().unbind(1)
-            if j == 1 and self.mode in ("reversed", "spatial_reversed"):
+            if j == 1 and self.mode in REVERSE_G:
                 a, b = b, a
-            use = (
-                j == 0
-                and self.mode != "geometry"
-                or j == 1
-                and self.mode != "appearance"
-                or j == 2
-                and self.mode
-                in ("full", "spatial_static", "spatial_reversed", "constant")
+            weight = (
+                1.0
+                if self.mode == "static_constant"
+                else weights[j].gather(1, ids[:, None])[:, 0]
             )
             components.append(
-                (v.double() - a.lerp(b, position)).square().mean(1)
-                * weights[j].gather(1, ids[:, None])[:, 0]
-                if use
+                (v.double() - a.lerp(b, position)).square().mean(1) * weight
+                if active_block(j, self.mode)
                 else torch.zeros_like(score)
             )
         return dict(
@@ -492,9 +511,18 @@ class SERVE(nn.Module):
             position=position[:, 0],
         )
 
-    def predict(self, obs, *, evidence=None):
+    def predict(self, obs, *, evidence=None, controls=None):
         x, _ = observations(obs)
-        data = [self(b, explain=evidence is not None) for b in x.split(BLOCK)]
+        data, diagnostics = [], []
+        for b in x.split(BLOCK):
+            block = {} if controls is not None else None
+            data.append(self(b, explain=evidence is not None, controls=block))
+            if block is not None:
+                diagnostics.append(block)
+        if controls is not None:
+            controls.update(
+                {k: torch.cat([d[k] for d in diagnostics]) for k in diagnostics[0]}
+            )
         if evidence is None:
             scores = torch.cat(data)
         else:
@@ -1131,6 +1159,7 @@ if __name__ == "__main__":
     cmd = commands.add_parser("cohorts")
     cmd.add_argument("output", type=Path)
     cmd.add_argument("directories", type=Path, nargs="+")
+    cmd.add_argument("--checkpoint", type=Path, required=True)
     args = parser.parse_args()
     p.configure_runtime()
     if args.command == "predict":
@@ -1148,7 +1177,10 @@ if __name__ == "__main__":
             p.write_json(
                 args.output,
                 comparisons.cohorts(
-                    p.FrozenHost(), [*comparisons.CONTROLS, *args.directories]
+                    p.FrozenHost(),
+                    [*args.directories, *comparisons.CONTROLS],
+                    load_model(args.checkpoint),
+                    args.checkpoint,
                 ),
             )
         else:
