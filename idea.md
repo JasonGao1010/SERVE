@@ -1,4 +1,8 @@
-# Improving the original SERVE method
+# ATG-Transformer
+
+**Working name.** ATG stands for Appearance, Template and Geometry. The architectural question is how attention among these three sources of evidence can help determine whether a single known class explains a LiDAR point. The token definitions and attention pattern remain open.
+
+## Building on the original SERVE method
 
 I want to build on the completed SERVE paper and its implementation. The original paper sets out the scientific argument I want to develop further. Its implementation gives me a concrete way to trace how each design choice contributes to anomaly detection.
 
