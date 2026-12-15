@@ -981,7 +981,7 @@ class SharedStudy:
     """Compare coupling at identical weights and after matched independent fitting."""
 
     outputs = ("shared", "independent", "shared-hard")
-    extra = ()
+    extra = ("uncoupled",)
     anchors = ("paper", "additive", "context", "paired", "regions")
     primary = [
         ("shared", "paper"),
@@ -994,9 +994,9 @@ class SharedStudy:
         ("shared-hard", "additive"),
         ("shared-hard", "context"),
         ("independent", "additive"),
+        ("shared", "uncoupled"),
     ]
     pairs = primary + [
-        ("shared", "uncoupled"),
         ("shared-hard", "independent-hard"),
         ("shared-max", "paper"),
         ("shared-hard", "shared-max"),
@@ -1472,24 +1472,39 @@ def development(study):
 
 
 @torch.inference_mode()
-def check_context_controls(directory, scores):
-    """Use the unmodified cached development path for the two extra interventions."""
+def check_extra_controls(directory, study):
+    """Check extra native interventions against independent cached Dev execution."""
     import train
 
-    _, net, _ = train.load_model(directory / "aligned.pt")
+    scores = {
+        k: np.load(run_directory(k) / "scores.npy", mmap_mode="r") for k in study.extra
+    }
+    if study is ForecastStudy:
+        _, net, _ = train.load_model(directory / "aligned.pt")
+    else:
+        model = train.ATGFormer(directory / "shared.pt")
     version = dev_version()
     sections = dict(native_sections())
     for idx, key in enumerate(DEV):
         x = np.frombuffer(p.read_bytes(*key), "<f4").reshape(-1, 4)
         slots, data, space = observation(key, x, version)
-        data.update(train.support(net, data))
-        for name, mode in (("context", "additive"), ("context-max", "maximum")):
-            cached = train.readout(data, space, mode)[1]
+        if study is ForecastStudy:
+            data.update(train.support(net, data))
+            computed = {
+                k: train.readout(data, space, mode)[1]
+                for k, mode in (("context", "additive"), ("context-max", "maximum"))
+            }
+        else:
+            data.update(train.support(model.network, data, condition=False))
+            computed = {
+                "uncoupled": model.pool(data, x[slots], space, model.network.region)[1]
+            }
+        for name, cached in computed.items():
             check_output(
                 f"{name} control {key}", scores[name][sections[key]][slots], cached
             )
         if (idx + 1) % 64 == 0:
-            print(f"Checked {idx + 1} paired context scans", flush=True)
+            print(f"Checked {idx + 1} scans for {study.extra}", flush=True)
 
 
 def complete(directory, study):
@@ -1501,9 +1516,8 @@ def complete(directory, study):
     metrics = {
         k: json.loads((d / "metrics.json").read_text()) for k, d in paths.items()
     }
-    source = {k: np.load(d / "scores.npy", mmap_mode="r") for k, d in paths.items()}
-    if study is ForecastStudy:
-        check_context_controls(directory, source)
+    if study.extra:
+        check_extra_controls(directory, study)
     cuts = json.loads((directory / "calibration.json").read_text())
     cached = {k: np.load(directory / f"{k}.npy", mmap_mode="r") for k in study.outputs}
     n = 193792470 + 87499
@@ -1520,10 +1534,14 @@ def complete(directory, study):
         packed = np.load(directory / "confidence.npy", mmap_mode="r")
         meta["confident"] = np.empty(n, bool)
         far, exposed = [], []
-    scores = {k: np.empty(n, np.float32) for k in source}
-    cursor = dev_offset = valid = 0
+    # Build the immutable population once. Open one raw export at a time to
+    # bound resident pages as the number of matched comparisons grows.
+    retain = np.zeros(sum(p.STU_RECORDS[k][0] for k in p.VALIDATION), bool)
+    on_dev = np.zeros(n, bool)
+    cursor = valid = 0
     for i, (key, sl) in enumerate(native_sections()):
         xyz, label, keep = frame(key)
+        retain[sl] = keep
         if not keep.any():
             continue
         valid += 1
@@ -1550,23 +1568,26 @@ def complete(directory, study):
                     conf[old["slots"].numpy()],
                     old["confidence"].numpy() >= 0.95,
                 )
-        for k, raw in source.items():
-            scores[k][s] = raw[sl][keep]
         if key in DEV:
-            stop = dev_offset + len(truth)
-            for name, dev in cached.items():
-                check_output(
-                    f"live {name} readout {key}", scores[name][s], dev[dev_offset:stop]
-                )
-            dev_offset = stop
+            on_dev[s] = True
         cursor = s.stop
-    if (cursor, valid, meta["positive"].sum(), dev_offset) != (
+    if (cursor, valid, meta["positive"].sum(), on_dev.sum()) != (
         n,
         1960,
         87499,
         len(cached[study.outputs[0]]),
     ):
         raise ValueError("Full population or subset changed")
+    scores = {}
+    for name, path in paths.items():
+        raw = np.load(path / "scores.npy", mmap_mode="r")
+        if raw.shape != retain.shape or raw.dtype != np.float32:
+            raise ValueError(f"Invalid native shape for {name}")
+        scores[name] = raw[retain]
+        del raw
+        if name in cached:
+            check_output(f"live {name} readout", scores[name][on_dev], cached[name])
+    del retain, on_dev, cached
     if packed is not None:
         meta["far"] = np.concatenate(far)
         meta["development"] = np.concatenate(exposed)

@@ -112,7 +112,7 @@ python train.py joint
 python study.py joint-dev
 run=assets/runs/atg/shared
 python train.py score --checkpoint "$run/shared.pt" --directory "$run" --include-parent
-for name in shared independent shared-hard
+for name in shared independent shared-hard uncoupled
 do
     python -c "import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / 'atg/$name'))"
 done

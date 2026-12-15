@@ -2112,7 +2112,11 @@ def score_with_controls(model, directory, checkpoint):
     use_shared = directory == SHARED
     if use_shared and checkpoint == SHARED / "shared.pt":
         companion_path = SHARED / "independent.pt"
-        exports = {"shared-hard": "additive", "independent": "additive"}
+        exports = {
+            "shared-hard": "additive",
+            "independent": "additive",
+            "uncoupled": "additive",
+        }
     elif directory == REGIONS and checkpoint == REGIONS / "attention.pt":
         companion_path = PAIRED / "aligned.pt"
         exports = {"paired": "paired", "context": "additive", "context-max": "maximum"}
@@ -2174,6 +2178,11 @@ def score_with_controls(model, directory, checkpoint):
                 scan_iqr(space.dilate(space.median(raw, same=False)))
             )
             results = {"shared-hard": readout(trace, space, mode)[1]}
+            no_update = dict(trace, **support(model.network, trace, condition=False))
+            results["uncoupled"] = model.pool(
+                no_update, x[slots], space, model.network.region
+            )[1]
+            del no_update
             trace.update(support(parent, trace))
             results["independent"] = model.pool(trace, x[slots], space, parent.region)[
                 1
@@ -2221,13 +2230,16 @@ def score_with_controls(model, directory, checkpoint):
                 scans=i,
                 model=dict(
                     checkpoint=p.digest(
-                        checkpoint if name == "shared-hard" else companion_path
+                        checkpoint
+                        if name in ("shared-hard", "uncoupled")
+                        else companion_path
                     ),
                     program=p.digest(__file__),
                     environment=p.digest(p.__file__),
                     pilot=False,
                 ),
                 readout=exports[name],
+                intervention=name,
             ),
         )
 
