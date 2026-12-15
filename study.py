@@ -1144,10 +1144,16 @@ class EnergyStudy:
             self.detector = train.FrozenATG(train.INITIAL)
             self.context = load_sensor_match(self.detector, train.PAIRED / "aligned.pt")
 
-    def readouts(self, data, space, xyzi):
+    def readouts(self, data, space, xyzi, *, semantics=None):
         import train
 
-        outputs = {k: net(xyzi).cpu().numpy() for k, net in self.models.items()}
+        outputs = {}
+        for k, net in self.models.items():
+            trace = {} if semantics is not None else None
+            outputs[k] = net(xyzi, trace=trace).cpu().numpy()
+            if semantics is not None:
+                semantics[k] = trace["energy"].argmin(1).cpu().numpy()
+            del trace
         initial = dict(data, **train.support(self.detector.network, data))
         outputs["paper"] = train.readout(initial, space, "paired-maximum")[1]
         outputs["additive"] = train.readout(initial, space, "additive")[1]
@@ -1230,7 +1236,12 @@ def normal_panel(study, cuts, keys):
             alarms={},
             extra={},
         )
-        outputs = study.readouts(z, z["space"], x)
+        updated = {}
+        if isinstance(study, EnergyStudy):
+            outputs = study.readouts(z, z["space"], x, semantics=updated)
+            frame["updated_errors"] = {}
+        else:
+            outputs = study.readouts(z, z["space"], x)
         if outputs.keys() != cuts.keys():
             raise ValueError("Readout thresholds changed")
         for name, score in outputs.items():
@@ -1242,6 +1253,14 @@ def normal_panel(study, cuts, keys):
             flagged[name] += np.bincount(c[hit], minlength=p.CLASSES)
             errors[name] += np.bincount(c[hit & misclassified], minlength=p.CLASSES)
             frame["alarms"][name] = int(hit.sum())
+            if name in updated:
+                current = valid & (updated[name] != c)
+                frame["updated_errors"][name] = dict(
+                    wrong=int(current.sum()),
+                    false_on_wrong=int((hit & current).sum()),
+                    gained=int((misclassified & ~current).sum()),
+                    lost=int((current & ~misclassified).sum()),
+                )
         frames.append(frame)
         if len(frames) % 8 == 0:
             print(f"Normal sequence {key[0]} {len(frames)}/{len(keys)}", flush=True)
@@ -3610,28 +3629,6 @@ def conditional_study():
     p.write_json(train.ENERGY / "conditional.json", report)
 
 
-def nominal_coverage(data):
-    """Describe the normal tail at each panel's own empirical inlier budget."""
-    labels, scores = data["label"], data["score"].double()
-    cutoff = torch.quantile(scores, 0.99, interpolation="higher")
-    alarm = scores > cutoff
-
-    def counts(keep):
-        return dict(
-            rows=int(keep.sum()),
-            scans=int(data["frame"][keep].unique().numel()),
-            alarms=int(alarm[keep].sum()),
-            wrong=int(data["wrong"][keep].sum()),
-            false_on_wrong=int((data["wrong"] & alarm)[keep].sum()),
-        )
-
-    return dict(
-        cutoff=float(cutoff),
-        all=counts(labels >= 0),
-        classes={int(c): counts(labels == c) for c in labels.unique()},
-    )
-
-
 def coverage_study():
     """Separate normal category dependence from empirical group sizes."""
     import train
@@ -3674,7 +3671,7 @@ def coverage_study():
                 excess=compare(a - b, block),
                 adjusted=compare(a - c, block),
             )
-        report[part] = dict(coverage=nominal_coverage(data), discrepancy=table)
+        report[part] = dict(coverage=train.nominal_coverage(data), discrepancy=table)
         print(part, table, flush=True)
     p.write_json(train.ENERGY / "coverage.json", report)
 

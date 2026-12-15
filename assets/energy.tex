@@ -7,7 +7,7 @@ train/.style={draw=plum,dashed,line width=1pt,-{Stealth[length=2.6mm,width=2.1mm
 \fill[ink] (0,0) rectangle (30,1.56);
 \node[anchor=west,font=\fs{24}\bfseries,text=white] at (.62,.76) {ATGFormer};
 \node[anchor=west,font=\fs{17},text=white] at (6.35,.77) {One learned score per LiDAR return};
-\node[anchor=east,font=\fs{13},text=white] at (29.35,.77) {Experiment 5 \quad / \quad Candidate};
+\node[anchor=east,font=\fs{13},text=white] at (29.35,.77) {Experiment 6 \quad / \quad Candidate};
 
 \card{.60}{2.05}{29.40}{4.03}{blue}{sky}
 \titleline{.99}{2.70}{blue}{One scan}
@@ -71,11 +71,11 @@ w_{ij}=l_{ij}+\frac{1-\sum_k l_{ik}}{9},\qquad x'_i=\sum_j w_{ij}x_j$}
 \draw[train,rounded corners=2pt] (24.80,15.90)--(24.80,16.22)--(15.21,16.22)--(15.21,16.56);
 \card{.60}{16.56}{29.40}{18.98}{plum}{lilac}
 \titleline{.98}{17.19}{plum}{Training only}
-\atleft{.98}{17.96}{Registered pair of real normal scans}
-\atleft{.98}{18.56}{Fixed measured outcome $y_i$}
+\atleft{.98}{17.96}{Known points of the same scan}
+\atleft{.98}{18.56}{Group $s_i$ by true category $c$}
 \draw[go] (9.24,17.82)--(10.18,17.82);
-\atcenter{15.21}{17.48}{\textbf{Proper loss on the deployed score}}
-\atcenter{15.21}{18.22}{$\mathrm{BCE}\big(\sigma(b_{\text{class, range}}+\alpha s_i),\,y_i\big)$}
+\atcenter{15.21}{17.48}{\textbf{Variation across class quantiles}}
+\atcenter{15.21}{18.26}{$\displaystyle\frac{\sum_c p_c\!\int_0^1 (Q_c(u)-\bar Q(u))^2\,du}{\mathrm{Var}(s)}$}
 \draw[go] (20.20,17.82)--(21.14,17.82);
 \atcenter{25.18}{17.48}{\textbf{Joint gradients}}
 \atcenter{25.18}{18.22}{Encoder, keys, context and decoder}
@@ -83,6 +83,6 @@ w_{ij}=l_{ij}+\frac{1-\sum_k l_{ik}}{9},\qquad x'_i=\sum_j w_{ij}x_j$}
 \node[anchor=west,font=\fs{12.6},text=detail] at (.68,19.66)
 {The network still uses discrete view and code selection, key addresses, cell widths, support relations and scan statistics.};
 \node[anchor=west,font=\fs{12.6},text=detail] at (.68,20.26)
-{The second scan, true classes and loss calibration are absent from inference. No historical detector scores are supplied to the network.};
+{The class labels enter the loss only. A single scan suffices at inference. No historical detector scores are supplied to the network.};
 \end{tikzpicture}
 \end{document}

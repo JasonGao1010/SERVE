@@ -2996,18 +2996,6 @@ def link_loss(data, outcome, weights):
     return F.binary_cross_entropy_with_logits(logits, data[outcome], reduction="none")
 
 
-def energy_target():
-    """Choose a real normal observation before any detector comparison."""
-    signals = json.loads((ENERGY / "signal.json").read_text())
-    for outcome in ("change", "motion"):
-        test = signals["selection"][outcome]
-        if test["slope"] > 0 and test["gain"]["mean"] > 0:
-            return outcome, torch.tensor(
-                signals["links"][outcome][1], dtype=torch.float64
-            )
-    raise ValueError("Neither measured outcome has a supported positive link")
-
-
 def energy_groups(model, *, initial=None):
     """Measure which weights receive a gradient or actually change, including the stem."""
     sizes = {}
@@ -3036,14 +3024,19 @@ def energy_gradient():
     """Check a full backward pass from the deployed score alone, with no auxiliary loss."""
     start = time.monotonic()
     model = ATGFormer.load(ENERGY / "initial.pt")
-    key, batch = next(iter(energy_data("train").items()))
+    key, batch = next(iter(known_samples("train").items()))
     x, i = energy_scan(key, batch)
-    actual = model(x)
+    # As in the fit, the initial selection pass precedes the first backward.
     with torch.inference_mode():
         deployed = model(x)
+    trace = {}
+    actual = model(x, trace=trace)
+    torch.testing.assert_close(
+        trace["reference_ids"][i].cpu(), batch["reference_ids"], atol=0, rtol=0
+    )
+    del trace
     torch.testing.assert_close(actual, deployed, atol=0, rtol=0)
-    # Probe the Jacobian of the score without choosing a target or updating weights.
-    loss = actual[i].double().mean()
+    loss, _ = class_transport(actual[i], batch["label"])
     loss.backward()
     groups = energy_groups(model)
     if any(not math.isfinite(v["norm"]) for v in groups.values()) or not all(
@@ -3060,9 +3053,9 @@ def energy_gradient():
         raise ValueError(f"Invalid scalar gradient: {groups}")
     result = dict(
         key=key,
-        outcome="mean_score",
+        outcome="class_transport",
         returns=len(x),
-        pairs=len(i),
+        known=len(i),
         loss=float(loss.detach()),
         groups=groups,
         parameters=sum(v.numel() for v in model.parameters()),
@@ -3070,67 +3063,99 @@ def energy_gradient():
         seconds=time.monotonic() - start,
     )
     print(result, flush=True)
-    p.write_json(ENERGY / "gradient.json", result)
+    p.write_json(ENERGY / "transport-gradient.json", result)
+
+
+def nominal_coverage(data):
+    """Describe the normal tail at each panel's own empirical inlier budget."""
+    labels, scores = data["label"], data["score"].double()
+    cutoff = torch.quantile(scores, 0.99, interpolation="higher")
+    alarm = scores > cutoff
+
+    def counts(keep):
+        return dict(
+            rows=int(keep.sum()),
+            scans=int(data["frame"][keep].unique().numel()),
+            alarms=int(alarm[keep].sum()),
+            wrong=int(data["wrong"][keep].sum()),
+            false_on_wrong=int((data["wrong"] & alarm)[keep].sum()),
+        )
+
+    return dict(
+        cutoff=float(cutoff),
+        all=counts(labels >= 0),
+        classes={int(c): counts(labels == c) for c in labels.unique()},
+    )
 
 
 @torch.inference_mode()
-def energy_metrics(model, samples, outcome, weights, *, verify=False):
-    data = energy_predictions(model, samples, verify=verify)
-    loss = link_loss(data, outcome, weights)
-    if not (loss.isfinite().all() and data["ce"].isfinite().all()):
+def energy_metrics(model, samples, *, verify=False):
+    """Evaluate inlier transport by scan. No category or cutoff enters deployment."""
+    d = energy_predictions(model, samples, verify=verify)
+    x = d["score"]
+    if not (x.isfinite().all() and d["ce"].isfinite().all()):
         raise ValueError("Nonfinite normal predictions")
-    y = data["score"]
+    losses, widths = [], []
+    seen = 0
+    for batch in samples.values():
+        n = len(batch["slot"])
+        s = x[seen : seen + n]
+        losses.append(class_transport(s, batch["label"]))
+        widths.append(float(s.std(correction=0)))
+        seen += n
+    if seen != len(x):
+        raise ValueError("Inconsistent slot count")
+    discrepancy, location = np.asarray(losses).T
     return dict(
-        n=len(y),
-        loss=float(loss.mean()),
-        semantic=float(data["ce"].double().mean()),
-        wrong=int(data["wrong"].sum()),
-        matches=torch.bincount(data["overlap"], minlength=5).tolist(),
-        by_category={
+        loss=float(discrepancy.mean()),
+        location=float(location.mean()),
+        by_scan=discrepancy.tolist(),
+        coverage=nominal_coverage(d),
+        semantic=float(d["ce"].double().mean()),
+        matches=torch.bincount(d["overlap"], minlength=5).tolist(),
+        spread=np.quantile(widths, [0, 0.5, 1]).tolist(),
+        quantiles=torch.quantile(x, x.new_tensor([0, 0.01, 0.5, 0.99, 1])).tolist(),
+        objects={
             k: dict(
                 rows=int(keep.sum()),
-                loss=float(loss[keep].mean()),
-                incorrect=int(data["wrong"][keep].sum()),
-                unchanged=int((data["overlap"][keep] == 4).sum()),
+                mistakes=int(d["wrong"][keep].sum()),
+                preserved=int((d["overlap"][keep] == 4).sum()),
             )
-            for k, keep in (
-                ("things", data["label"] < 8),
-                ("stuff", data["label"] >= 8),
-            )
+            for k, keep in (("things", d["label"] < 8), ("stuff", d["label"] >= 8))
         },
-        quantiles=torch.quantile(y, y.new_tensor([0, 0.01, 0.5, 0.99, 1])).tolist(),
     )
 
 
 def fit_energy(decoder_only):
-    """Predict a fixed normal observation with a single scan and the actual score."""
+    """Train a single energy by reducing its conditional variation among known classes."""
     start = time.monotonic()
-    outcome, w = energy_target()
     name = "decoder" if decoder_only else "energy"
     path = ENERGY / f"{name}.pt"
-    if path.exists():
-        raise FileExistsError(path)
+    record = path.with_suffix(".json")
+    if path.exists() or record.exists():
+        raise FileExistsError(f"Existing run for {path}")
     model = ATGFormer.load(ENERGY / "initial.pt")
     if decoder_only:
         model.requires_grad_(False)
         model.decoder.requires_grad_(True)
     params = [v for v in model.parameters() if v.requires_grad]
     opt = torch.optim.Adam(params, lr=1e-5)
-    train = energy_data("train")
-    valid = energy_data("selection")
+    train = known_samples("train")
+    valid = known_samples("selection")
     keys = list(train)
-    rng = np.random.default_rng(206)
-    norm = sum(len(b["slot"]) for b in train.values()) / len(keys)
+    if len(keys) != 392 or sum(len(b["slot"]) for b in train.values()) != 802816:
+        raise ValueError("Changed training population")
     history = {}
     selected = 0
-    step = 0
     report = dict(
-        target=outcome, history=history, trainable=sum(v.numel() for v in params)
+        target="class_transport",
+        history=history,
+        trainable=sum(v.numel() for v in params),
     )
 
-    def evaluate():
+    def evaluate(step):
         nonlocal selected
-        v = energy_metrics(model, valid, outcome, w, verify=step == 0)
+        v = energy_metrics(model, valid, verify=step == 0)
         history[step] = v
         if step and v["loss"] < history[selected]["loss"]:
             selected = step
@@ -3140,41 +3165,56 @@ def fit_energy(decoder_only):
             seconds=time.monotonic() - start,
             peak_gpu_bytes=torch.cuda.max_memory_allocated(),
         )
-        p.write_json(ENERGY / f"{name}.json", report)
-        print(name, step, v, selected, round(report["seconds"], 1), flush=True)
+        p.write_json(record, report)
+        print(
+            name,
+            step,
+            "loss",
+            v["loss"],
+            "semantic",
+            v["semantic"],
+            "matches",
+            v["matches"],
+            "spread",
+            v["spread"],
+            "selected",
+            selected,
+            round(report["seconds"], 1),
+            flush=True,
+        )
 
-    evaluate()
-    for _ in range(2):
-        for j in rng.permutation(len(keys)):
-            key = keys[j]
-            batch = train[key]
-            x, idx = energy_scan(key, batch)
-            opt.zero_grad(set_to_none=True)
-            score = model(x)[idx].double().cpu()
-            loss = link_loss(dict(batch, score=score), outcome, w).sum() / norm
-            loss.backward()
-            gradient = torch.nn.utils.clip_grad_norm_(
-                params, 1.0, error_if_nonfinite=True
+    evaluate(0)
+    for step, j in enumerate(np.random.default_rng(206).permutation(len(keys)), 1):
+        key = keys[j]
+        batch = train[key]
+        x, idx = energy_scan(key, batch)
+        opt.zero_grad(set_to_none=True)
+        score = model(x)[idx]
+        loss, _ = class_transport(score, batch["label"])
+        loss.backward()
+        gradient = torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
+        if step == 1:
+            report["first_gradient"] = energy_groups(model)
+        opt.step()
+        if step in (1, 2) or step % 16 == 0:
+            print(
+                f"{name} {step} loss {float(loss.detach()):.6g} gradient {float(gradient):.6g} elapsed {time.monotonic() - start:.1f}s peak {torch.cuda.max_memory_allocated() / 1.0e9:.2f} GB",
+                flush=True,
             )
-            opt.step()
-            step += 1
-            if step % 16 == 0:
-                print(
-                    f"{name} {step} gradient {float(gradient):.6g} elapsed {time.monotonic() - start:.1f}s peak {torch.cuda.max_memory_allocated() / 1.0e9:.2f} GB",
-                    flush=True,
-                )
-            if step in (48, 192, 384):
-                evaluate()
-    del opt, model, params
+        if step in (49, 196, 392):
+            evaluate(step)
+    del opt, model, params, score, loss
     initial = torch.load(ENERGY / "initial.pt", map_location="cpu", weights_only=True)
     model = ATGFormer.load(path if selected else ENERGY / "initial.pt")
     report["changes"] = energy_groups(model, initial=initial)
-    if energy_metrics(model, valid, outcome, w) != history[selected]:
+    if energy_metrics(model, valid) != history[selected]:
         raise ValueError("Saved model did not reproduce selection")
-    report["transfer"] = energy_metrics(model, energy_data("transfer"), outcome, w)
+    report["transfer"] = energy_metrics(model, known_samples("transfer"))
     report["seconds"] = time.monotonic() - start
-    p.write_json(ENERGY / f"{name}.json", report)
-    print(name, "selected", selected, "transfer", report["transfer"], flush=True)
+    p.write_json(record, report)
+    print(
+        name, "selected", selected, "transfer", report["transfer"]["loss"], flush=True
+    )
 
 
 @torch.no_grad()

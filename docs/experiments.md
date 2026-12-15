@@ -676,3 +676,42 @@ On the first training scan 206/000001 (123,237 actual returns), the gradient-ena
 The instrumented full-scan replay of the preceding probe at `8cf4bcb` peaked at 19.351 GB. Backward through the two branches requested different encoder outputs at different times. The first graph still held 10.176 GB when the second began recomputing. Collecting each view's five adjoints before recomputing it kept only one live backward graph. There is no change to the deployed operations, precision, points or stochastic settings.
 
 On the same scan with identical checks, the peak fell to 10.785 GB allocated and 11.677 GB reserved. Elapsed time inside the instrumented pass fell from 65.93 to 8.20 s including loading, compilation and inference replay. The slots, all ordered rows, FP32 scores and final CPU and CUDA generator states matched exactly. All 273 gradient tensors were finite and passed elementwise PyTorch default tolerances. Changing accumulation order differed in 211 tensors by at most $2.69\times10^{-7}$ absolute. Repeating the new pass in a fresh process differed in seven sparse convolution gradients by at most $2.39\times10^{-7}$. This does not promise identical training trajectories. Log checkpoint changes and any sensitivity to independent trials. No earlier detector was trained with the larger allocation.
+
+## Dependence of the scalar on known categories
+
+**Keep the question for a direct experiment.** At `7c9e884`, on real observations from `7ea58ff`, even a permutation matched on scan, distance band and semantic correctness gives much less normalized between-class spread than the actual category labels. The first three numeric columns show the full empirical transport discrepancy. The last three show the excess over the matched reference, split into location and centered distribution shapes. Units are fractions of the within-scan score variance, averaged equally across scans. Intervals use four-file blocks.
+
+| Drive | Observed | Shuffled | Matched | Excess | Mean component | Shape component |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 206 | 0.3138 | 0.0231 | 0.0388 | 0.2750 [0.2608, 0.2892] | 0.2592 [0.2447, 0.2728] | 0.0158 [0.0139, 0.0176] |
+| 201 | 0.5040 | 0.0312 | 0.1081 | 0.3959 [0.3406, 0.4513] | 0.3722 [0.3084, 0.4320] | 0.0237 [0.0110, 0.0387] |
+| 34 | 0.3112 | 0.0334 | 0.0931 | 0.2181 [0.1836, 0.2505] | 0.1581 [0.1291, 0.1883] | 0.0600 [0.0443, 0.0754] |
+
+Each entry below gives alarms / known points, followed in parentheses by alarms on wrong semantic predictions. A dash indicates no sampled points. Each panel uses its own pooled higher 99th percentile (3.05507, 3.27879 and 1.46211). These describe the composition of the high ranks, independent of the deployed operating cutoff.
+
+| Known category | Train 206 | Selection 201 | Transfer 34 |
+| --- | ---: | ---: | ---: |
+| Car | 411 / 22,738 (193) | 14 / 1,012 (6) | 8 / 676 (1) |
+| Bicycle | 9 / 9 (0) | 2 / 2 (2) | — |
+| Motorcycle | 65 / 65 (2) | — | — |
+| Truck | 758 / 2,545 (37) | 287 / 977 (162) | 6 / 62 (1) |
+| Other vehicle | 388 / 405 (2) | — | 8 / 9 (6) |
+| Person | 295 / 374 (8) | 204 / 419 (6) | — |
+| Bicyclist | — | — | — |
+| Motorcyclist | 26 / 26 (2) | — | — |
+| Road | 1835 / 137,049 (1076) | 96 / 22,869 (59) | 22 / 13,479 (18) |
+| Parking | — | 8 / 1,021 (8) | — |
+| Sidewalk | 112 / 12,609 (43) | 214 / 23,944 (122) | 1 / 379 (1) |
+| Other ground | 18 / 615 (7) | — | 7 / 705 (7) |
+| Building | 1933 / 345,508 (1124) | 71 / 22,534 (63) | 100 / 3,569 (89) |
+| Fence | 497 / 53,921 (275) | 168 / 3,454 (104) | 40 / 852 (27) |
+| Vegetation | 999 / 180,083 (907) | 26 / 40,236 (20) | 282 / 22,589 (241) |
+| Trunk | 153 / 27,835 (86) | 9 / 1,461 (5) | 20 / 603 (16) |
+| Terrain | 260 / 11,737 (107) | 110 / 4,628 (91) | 140 / 22,055 (74) |
+| Pole | 245 / 4,684 (41) | 15 / 686 (9) | 18 / 419 (7) |
+| Traffic sign | 24 / 2,613 (11) | 12 / 398 (10) | 3 / 139 (2) |
+| All | 8,028 / 802,816 (3,921) | 1,236 / 123,641 (667) | 655 / 65,536 (490) |
+
+On 201, 198 of 204 flagged person returns were classified correctly. On 34 vegetation accounted for the most false alarms on misclassified points and there were no sampled pedestrians. The 206 support for several categories is very small. A general shift between classes recurs across drives. The identity and severity of the most affected groups do not necessarily repeat. Neither exchangeability of individual points nor constant observation quality is plausible, so the permutations are descriptive.
+
+A direct pairwise calculation of squared quantile distances reproduced the barycenter result and its mean component on five 206 scans to within $10^{-13}$. The derivative against a smooth function of each actual score agreed with centered finite differences to within $6\times10^{-11}$. Translation and scale directions were orthogonal to the score gradients. Reversing the order of observations preserved the gradients after undoing the permutation. A single observed class had zero penalty. A constant score was rejected. The diagnostic used one CPU thread for 20.98 s, 1,220,932 KiB peak RSS. The per-class numbers of files, errors and all controls are in `energy/coverage.json`.

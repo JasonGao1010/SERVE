@@ -157,10 +157,11 @@ python train.py initialize-energy
 python study.py inherit-energy
 python study.py energy-signal
 python study.py conditional
+python study.py coverage
 python train.py energy-gradient
 ```
 
-The observation archive for these diagnostics binds the code and initialized weights that produced it. The recorded change links failed. The gradient probe runs without an optimizer. The following original fit commands require a supported normal link, so neither was used for the failed outcomes. The first fit would update the entire network and the second only the decoder.
+The observation archive for these diagnostics binds the code and initialized weights that produced it. Use a fresh output location to remeasure the native energy on a changed program. The historical analyses can still read their original observations. The registered change links failed. The current gradient probe and fits use the [known-class transport objective](program.md#experiment-6-learning-a-class-independent-inlier-score). Each training scan includes all native returns and the sampled real normal targets. The full and decoder-only fits are selected independently on normal STU 201. Skip the downstream comparison only if both select the already evaluated initial state.
 
 ```bash
 python train.py energy
