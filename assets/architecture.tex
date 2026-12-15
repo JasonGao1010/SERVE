@@ -1,25 +1,4 @@
-\documentclass[tikz,border=0pt]{standalone}
-\usepackage{fix-cm,amsmath,amssymb}
-\usepackage[no-math]{fontspec}
-\setmainfont{Times New Roman}
-\usetikzlibrary{arrows.meta}
-\definecolor{ink}{HTML}{162D43}
-\definecolor{detail}{HTML}{425C71}
-\definecolor{rule}{HTML}{ACBFCC}
-\definecolor{sheet}{HTML}{F5F8FA}
-\definecolor{blue}{HTML}{224E87}
-\definecolor{sky}{HTML}{E7EFFA}
-\definecolor{sea}{HTML}{00685F}
-\definecolor{foam}{HTML}{E1F3EE}
-\definecolor{ocher}{HTML}{884917}
-\definecolor{sand}{HTML}{FFF1DA}
-\definecolor{plum}{HTML}{653986}
-\definecolor{lilac}{HTML}{F2EDFA}
-\newcommand{\fs}[1]{\fontsize{#1}{#1}\selectfont}
-\newcommand{\card}[6]{\path[rounded corners=4pt,draw=#5,fill=#6,line width=.65pt] (#1,#2) rectangle (#3,#4);}
-\newcommand{\atleft}[3]{\node[anchor=west] at (#1,#2) {#3};}
-\newcommand{\atcenter}[3]{\node at (#1,#2) {#3};}
-\newcommand{\titleline}[4]{\node[anchor=west,font=\fs{16}\bfseries,text=#3] at (#1,#2) {#4};}
+\input{assets/figure-style.tex}
 \begin{document}
 \begin{tikzpicture}[x=1cm,y=-1cm,every node/.style={inner sep=0pt,text=ink,font=\fs{12.8}},
 edge/.style={draw=detail,line width=.95pt},go/.style={edge,-{Stealth[length=2.5mm,width=2mm]}}]

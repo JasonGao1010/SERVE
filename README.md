@@ -58,14 +58,17 @@ python -c 'import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS /
 
 ## ATGFormer
 
-The active model uses a frozen sensor, learned attention over two scales of occupied scene cells and three queries into real paired normal references. See [the architecture](idea.md) and [the experiment design](program.md). The [old diagrams and discrete pilot](https://github.com/JasonGao1010/SERVE/tree/7f91f5b/assets) describe a superseded proposal.
+The active models share a frozen sensor, learned attention over two scales of occupied scene cells and a memory of paired normal references. The first two experiments test separate directional queries. The third uses one scene distribution to predict multiple observations. See [the architecture](idea.md) and [the experiment design](program.md). The [old diagrams and discrete pilot](https://github.com/JasonGao1010/SERVE/tree/7f91f5b/assets) describe a superseded proposal.
 
-Regenerate [the inference diagram](assets/architecture.png) from its TikZ source with XeLaTeX, Times New Roman and Poppler.
+Regenerate the [directional](assets/architecture.png) and [shared](assets/posterior.png) diagrams from their TikZ sources with XeLaTeX, Times New Roman and Poppler.
 
 ```bash
 mkdir -p assets/runs/render
-xelatex -halt-on-error -output-directory=assets/runs/render assets/architecture.tex
-pdftocairo -singlefile -png -scale-to 2600 assets/runs/render/architecture.pdf assets/architecture
+for name in architecture posterior
+do
+    xelatex -halt-on-error -output-directory=assets/runs/render "assets/$name.tex"
+    pdftocairo -singlefile -png -scale-to 2600 "assets/runs/render/$name.pdf" "assets/$name"
+done
 ```
 
 The conversion reads the reconstructed state once. Deployment requires the resulting ATGFormer checkpoint and `assets/host.pt`. It does not import the paper checkout or require the historical fitting modules, training-only classifiers, normal calibration data or paper predictions. The commands below use the same environment as the reconstruction. Set `CUDAL_ROOT` if the normal transfer data are outside `~/Data/Panoptic-CUDAL`.

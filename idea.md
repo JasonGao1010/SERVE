@@ -134,6 +134,10 @@ The local code provides a further check. The predicted distribution of $k$ uses 
 
 ### How the shared model changes inference
 
+![Two observation laws update the same shortlist for scene and shape verification. The scene expectation also conditions spatial attention.](assets/posterior.png)
+
+The [diagram source](assets/posterior.tex) follows the shared model in [train.py](train.py). All three four-entry sets come from the same return. The query for the scene distribution uses the neighboring face cells and range. Both sensor views still use the full scan.
+
 A measurement can sharpen *which* normal row to test without contributing an extra anomaly score. Let $w_t=a_t(I)g_t(K)$ be the probability of seeing the two measured marginal sets given template $t$. The changed comparisons are
 
 $$C^*=\log\frac{\sum_{t\in J} b_t w_t}{\sum_{t\in J}\pi_t w_t},
