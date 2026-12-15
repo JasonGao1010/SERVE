@@ -146,6 +146,7 @@ do
     python -c "import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / 'atg/$name'))"
 done
 python study.py retention-full
+python study.py retention-transfer
 ```
 
 ## Single energy on native returns
@@ -181,6 +182,7 @@ do
 done
 python study.py energy-full
 python study.py energy-transfer
+python study.py tails
 ```
 
 ## Provenance and scope

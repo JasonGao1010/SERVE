@@ -3995,6 +3995,185 @@ def allocation_study(project):
     p.write_json(train.ENERGY / path, report)
 
 
+def decoder_restorations(trained, initial):
+    """Take joint or individual parameter interventions on the same input tokens."""
+    from copy import deepcopy
+
+    base = initial.state_dict()
+    result = {}
+    for group, fields in (
+        ("first", ("attention.0.",)),
+        ("second", ("attention.1.",)),
+        ("spatial", ("attention.",)),
+        ("value", ("value.", "radial")),
+        ("output", ("norm.", "project.")),
+    ):
+        restored = deepcopy(trained)
+        for k, v in restored.state_dict().items():
+            if k.startswith(fields):
+                v.copy_(base[k])
+        result[group] = restored
+    return result
+
+
+def tail_statistics(values):
+    """Strict exceedance at an empirical false-alarm budget, preserving ties."""
+    if not np.isfinite(values).all():
+        raise ValueError("Nonfinite normal prediction")
+    a, center, b = np.quantile(values, [0.25, 0.5, 0.75])
+    if a >= b:
+        raise ValueError("Degenerate normal IQR")
+    cut = np.partition(values, -1 - len(values) // 10000)[-1 - len(values) // 10000]
+    return dict(
+        p99=float(np.quantile(values, 0.99)),
+        high=float(cut),
+        maximum=float(values.max()),
+        width=float((cut - center) / (b - a)),
+    )
+
+
+def tail_panel(model, initial, points, baseline, record, calibration, panel, cache):
+    import train
+
+    decoders = decoder_restorations(model.decoder, initial.decoder)
+    blocks = np.arange(len(points)) // 4
+    variants = ("initial", "trained", *decoders.keys())
+    by_scan = {k: [] for k in variants}
+    scores = {k: [] for k in variants}
+    d = {k: [] for k in variants}
+    excursions = []
+    for j, (key, sample) in enumerate(points.items()):
+        x, slots, labels, *_ = p.normal_scan(*key)
+        selected = sample["slot"].numpy()
+        idx = np.searchsorted(slots, selected)
+        np.testing.assert_array_equal(slots[idx], selected)
+        np.testing.assert_array_equal(labels[idx], sample["label"].numpy())
+        valid = labels >= 0
+        inputs, violations = [], []
+
+        def observe(layer, args, output):
+            # Compare each value to its own neighborhood, before scan normalization.
+            values, edges = args[1:3]
+            neighbors = values[edges]
+            high = output > neighbors.amax(1) + 1.0e-10
+            low = output < neighbors.amin(1) - 1.0e-10
+            violations.append((high | low).any(1).cpu().numpy()[valid])
+
+        with (
+            model.decoder.register_forward_pre_hook(
+                lambda _, args: inputs.append(args[:4])
+            ),
+            model.decoder.attention[0].register_forward_hook(observe),
+            model.decoder.attention[1].register_forward_hook(observe),
+        ):
+            live = model(x)
+        (args,) = inputs
+        if len(violations) != 2:
+            raise ValueError("Unexpected number of attention layers")
+        excursions.append(np.stack(violations, 1))
+        if key not in cache:
+            cache[key] = initial(x).cpu()
+        raw = {"initial": cache[key], "trained": live}
+        for name, decoder in decoders.items():
+            raw[name] = decoder(*args)
+        for k, y in raw.items():
+            y = y.cpu()
+            loss = train.class_transport(y[idx], sample["label"])[0]
+            d[k].append(float(loss))
+            values = y.numpy()[valid]
+            scores[k].append(values)
+            by_scan[k].append(tail_statistics(values)["width"])
+        inputs.clear()
+        del args, raw, live
+        if (j + 1) % 16 == 0:
+            print(f"Normal tails {panel} {j + 1}/{len(points)}", flush=True)
+
+    for k, v in (("trained", record), ("initial", baseline)):
+        np.testing.assert_array_equal(d[k], v["by_scan"])
+    excursions = np.concatenate(excursions)
+    scores = {k: np.concatenate(v) for k, v in scores.items()}
+    stats = {k: tail_statistics(v) for k, v in scores.items()}
+    target = scores["trained"] > stats["trained"]["high"]
+    if calibration is not None:
+        threshold, count = calibration
+        if np.count_nonzero(scores["trained"] > threshold) != count:
+            raise ValueError("Transfer alarms changed")
+    compare = block_interval(blocks)
+    for k, row in stats.items():
+        top = scores[k] > row["high"]
+        row.update(
+            count=int(top.sum()),
+            retained=int((target & top).sum()),
+            loss=float(np.mean(d[k])),
+            relative=compare(np.subtract(by_scan[k], by_scan["trained"]), blocks),
+        )
+
+    def rates(z):
+        return [*z.mean(0).tolist(), float(z.any(1).mean())]
+
+    return dict(
+        points=len(target),
+        outside=rates(excursions),
+        tail_outside=rates(excursions[target]),
+        stats=stats,
+    )
+
+
+@torch.inference_mode()
+def tail_study():
+    """Use only actual normal files to localize changes in the score tail."""
+    import train
+
+    start = time.monotonic()
+    setup = EnergyStudy(deploy=False)
+    directory = setup.output
+    cuts = json.loads((directory / "calibration.json").read_text())
+    transfer = json.loads((directory / "transfer.json").read_text())
+    result = {}
+    cached_source, cache = None, {}
+    for name in setup.outputs:
+        print(name, flush=True)
+        report = json.loads((directory / f"{name}.json").read_text())
+        history = report["history"]
+        model = train.ATGFormer.load(directory / f"{name}.pt")
+        source = "uniform-initial" if name == "uniform" else "initial"
+        if cached_source != source:
+            cached_source, cache = source, {}
+        initial = train.ATGFormer.load(directory / f"{source}.pt")
+        result[name] = {}
+        for panel in ("selection", "transfer"):
+            external = panel == "transfer"
+            baseline = (
+                json.loads((directory / "initial-transfer.json").read_text())
+                if external
+                else history["0"]
+            )
+            record = (
+                report["transfer"] if external else history[str(report["selected"])]
+            )
+            calibration = (
+                (cuts[name]["threshold"], sum(transfer["readouts"][name]["alarms"]))
+                if external
+                else None
+            )
+            result[name][panel] = tail_panel(
+                model,
+                initial,
+                train.known_samples(panel),
+                baseline,
+                record,
+                calibration,
+                panel,
+                cache,
+            )
+        del initial, model
+    result.update(
+        seconds=time.monotonic() - start,
+        peak_gpu_bytes=torch.cuda.max_memory_allocated(),
+    )
+    p.write_json(directory / "tails.json", result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -4026,11 +4205,13 @@ def main():
             "enrollment",
             "allocation",
             "allocation-projected",
+            "tails",
             "energy-dev",
             "energy-full",
             "energy-transfer",
             "retention-dev",
             "retention-full",
+            "retention-transfer",
             "retention-normal",
             "joint-dev",
             "joint-full",
@@ -4085,6 +4266,8 @@ def main():
             return inherit(
                 train.SHARED if args.action == "inherit" else train.RETENTION
             )
+        if args.action == "tails":
+            return tail_study()
         if args.action == "energy-dev":
             return development(EnergyStudy(deploy=True))
         if args.action == "energy-full":
@@ -4100,6 +4283,8 @@ def main():
             return retention_study()
         if args.action == "retention-dev":
             return development(RetentionStudy())
+        if args.action == "retention-transfer":
+            return generalization(RetentionStudy())
         if args.action == "retention-full":
             import train
 
