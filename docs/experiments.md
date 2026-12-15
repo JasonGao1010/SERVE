@@ -812,3 +812,74 @@ Unchanged STU cutoffs on the 2,828,996 known observations of drive 34 give the f
 | fixed-set | 3.42469 | 1,382 | 0.04885% | 0.43284% | 0.00762% | 0.16500% |
 
 The primary model recovers 268 strict returns and loses 365 relative to SERVE. Allowing the posterior to put weight outside the inherited set costs 238 net strict hits relative to the fixed-set comparison. Holding retention constant recovers 40 net hits while detecting the same objects. On the normal transfer panel the primary model raises 230 more false alerts than SERVE and 8 more than the fixed-set control. This supports proceeding with the registered full evaluation without promoting the new forecast to an anomaly decision. Development took 393 s elapsed including startup and calibration, with 1.92 GB peak allocation.
+
+## Enrollment coverage of actual known returns
+
+[Protocol 45655ff](../program.md#does-the-distribution-of-reference-points-matter) uses the 512 paired joint observations, distinct from the two marginal prototype banks. Replaying the eligible slots and labels with the historical reader reproduced the 4,096 draws and the 512 ordered selections. The original pool contained eight truck points, one other vehicle and no person. Among the final rows there were 227 building, 108 road and 95 vegetation measurements, but no truck, other vehicle or person. The full original row identities, supplement class counts and measured values are in `assets/runs/atg/energy/enrollment.json`.
+
+Compare 68 extra measured references under three policies, keeping all original rows. Evaluate the directions only. Each entry gives the mean fourth distance and percent of queries sharing a category with their nearest joint row. “Missing” means absent from the 512 but available in the 206 training sample. “Absent” means absent even from the training sample. “Host wrong” includes only actual inliers. Random policies average eight draws.
+
+| Inliers | Points / files | Original | Uniform | Greedy | By class |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 201 all | 123,641 / 64 | 0.09147 / 81.25 | 0.08834 / 81.50 | 0.08856 / 81.69 | 0.08041 / 82.06 |
+| 201 missing | 1,398 / 59 | 0.48087 / 0.00 | 0.46701 / 7.85 | 0.33002 / 43.63 | 0.23124 / 52.49 |
+| 201 represented | 121,222 / 64 | 0.08711 / 82.87 | 0.08408 / 83.03 | 0.08589 / 82.82 | 0.07872 / 83.09 |
+| 201 absent | 1,021 / 23 | 0.07613 / 0.00 | 0.07499 / 0.00 | 0.07490 / 0.00 | 0.07507 / 0.00 |
+| 201 host wrong | 14,508 / 64 | 0.14880 / 21.35 | 0.14453 / 21.42 | 0.14018 / 21.54 | 0.13311 / 19.14 |
+| 34 all | 65,536 / 32 | 0.11870 / 71.26 | 0.11368 / 71.65 | 0.11724 / 71.22 | 0.10750 / 71.05 |
+| 34 missing | 776 / 25 | 0.12365 / 0.00 | 0.11949 / 1.88 | 0.10651 / 4.64 | 0.09537 / 6.99 |
+| 34 represented | 64,760 / 32 | 0.11864 / 72.12 | 0.11361 / 72.48 | 0.11737 / 72.02 | 0.10765 / 71.82 |
+| 34 host wrong | 17,164 / 32 | 0.14840 / 23.84 | 0.14445 / 23.72 | 0.14440 / 23.62 | 0.13841 / 22.07 |
+
+Paired differences subtract the named control from the by-class policy. Intervals resample four-file blocks within one route after averaging over draws. They do not account for new draws or between-route uncertainty.
+
+| Inliers | Control | Fourth distance | Same origin (percentage points) |
+| --- | --- | ---: | ---: |
+| 201 all | uniform | −0.00792 [−0.00994, −0.00589] | 0.56 [0.19, 0.90] |
+| 201 all | greedy | −0.00815 [−0.00968, −0.00642] | 0.37 [0.08, 0.62] |
+| 201 missing | uniform | −0.23577 [−0.42585, −0.16526] | 44.64 [31.88, 74.84] |
+| 201 missing | greedy | −0.09878 [−0.16659, −0.07097] | 8.85 [7.12, 11.21] |
+| 201 host wrong | uniform | −0.01142 [−0.01381, −0.00939] | −2.28 [−3.25, −1.50] |
+| 201 host wrong | greedy | −0.00707 [−0.00813, −0.00595] | −2.40 [−3.62, −1.51] |
+| 34 all | uniform | −0.00618 [−0.00738, −0.00509] | −0.60 [−0.75, −0.45] |
+| 34 all | greedy | −0.00974 [−0.01140, −0.00839] | −0.17 [−0.30, −0.04] |
+| 34 missing | uniform | −0.02412 [−0.06742, −0.00489] | 5.11 [0.72, 15.79] |
+| 34 missing | greedy | −0.01114 [−0.03030, −0.00380] | 2.35 [0.15, 7.64] |
+| 34 host wrong | uniform | −0.00604 [−0.00865, −0.00427] | −1.66 [−2.11, −1.30] |
+| 34 host wrong | greedy | −0.00599 [−0.00810, −0.00438] | −1.55 [−2.02, −1.09] |
+
+The missing group in 201 includes 977 truck, 419 person and two bicycle returns. The nearest-origin standard deviation across eight draws is 10.48 points for uniform and 3.73 for by-class sampling. The analogous values on 34 are 2.41 and 0.44. Of the 776 missing observations there, 705 are other ground and 701 of these are misclassified. Rare known directions can lack examples in memory, but sharing a semantic origin is a poor universal criterion. On both routes the by-class policy shortens distances for known errors while reducing their origin agreement. The overall origin agreement also falls on 34. Adding a predicted-category filter would make precisely these cases hard to explain.
+
+| Route | Category | Original rows | Returns | Uniform fourth | By class fourth | Uniform origin % | By class origin % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 201 | Car | 13 | 1,012 | 0.06817 | 0.06443 | 99.53 | 98.64 |
+| 201 | Bicycle | 0 | 2 | 0.70593 | 0.44406 | 0.00 | 0.00 |
+| 201 | Truck | 0 | 977 | 0.35325 | 0.23459 | 11.23 | 34.75 |
+| 201 | Person | 0 | 419 | 0.73111 | 0.22239 | 0.00 | 94.09 |
+| 201 | Road | 108 | 22,869 | 0.04857 | 0.04814 | 97.68 | 97.10 |
+| 201 | Parking | 0 | 1,021 | 0.07499 | 0.07507 | 0.00 | 0.00 |
+| 201 | Sidewalk | 10 | 23,944 | 0.10310 | 0.08496 | 40.52 | 42.86 |
+| 201 | Building | 227 | 22,534 | 0.09736 | 0.09786 | 95.85 | 95.43 |
+| 201 | Fence | 31 | 3,454 | 0.20811 | 0.20312 | 73.99 | 73.18 |
+| 201 | Vegetation | 95 | 40,236 | 0.05314 | 0.05444 | 95.35 | 94.41 |
+| 201 | Trunk | 17 | 1,461 | 0.10564 | 0.10115 | 50.57 | 53.33 |
+| 201 | Terrain | 6 | 4,628 | 0.21602 | 0.19041 | 79.40 | 80.50 |
+| 201 | Pole | 4 | 686 | 0.31520 | 0.20826 | 75.95 | 72.87 |
+| 201 | Traffic sign | 1 | 398 | 0.30990 | 0.18309 | 39.23 | 59.80 |
+| 34 | Car | 13 | 676 | 0.07905 | 0.07533 | 98.21 | 97.58 |
+| 34 | Truck | 0 | 62 | 0.49213 | 0.23970 | 23.39 | 80.04 |
+| 34 | Other vehicle | 0 | 9 | 0.55114 | 0.41239 | 0.00 | 26.39 |
+| 34 | Road | 108 | 13,479 | 0.05887 | 0.05877 | 96.21 | 96.06 |
+| 34 | Sidewalk | 10 | 379 | 0.11814 | 0.10835 | 35.46 | 39.54 |
+| 34 | Other ground | 0 | 705 | 0.08121 | 0.07863 | 0.02 | 0.32 |
+| 34 | Building | 227 | 3,569 | 0.11626 | 0.11277 | 77.66 | 75.92 |
+| 34 | Fence | 31 | 852 | 0.17078 | 0.16447 | 83.19 | 82.69 |
+| 34 | Vegetation | 95 | 22,589 | 0.09502 | 0.09458 | 79.48 | 77.65 |
+| 34 | Trunk | 17 | 603 | 0.16138 | 0.15770 | 54.39 | 60.20 |
+| 34 | Terrain | 6 | 22,055 | 0.15850 | 0.14470 | 50.27 | 50.24 |
+| 34 | Pole | 4 | 419 | 0.29349 | 0.21689 | 67.66 | 67.75 |
+| 34 | Traffic sign | 1 | 139 | 0.30775 | 0.21944 | 29.77 | 49.55 |
+
+On missing categories the mean nearest appearance distance changes by −0.38406 (201) and −0.02761 (34) relative to uniform. For geometry the changes are only −0.00054 and −0.00014. The joint excess over the mean of the separate minima changes by −0.02413 [−0.05333, −0.00986] and −0.00229 [−0.01021, 0.00037]. The small numerical scale of geometry in this particular comparison does not measure its contribution after whitening or in the fine-structure predictor.
+
+**Keep the coverage result.** Both parts of the missing-category test improve against both equal-budget controls. This is evidence for investigating the allocation of template capacity inside the model. It does not show that a larger detector bank improves detection, nor that matching a class name is necessary for support. The CPU experiment took 52.81 s with one worker and 2,482,520 KiB peak RSS. Direct checks verified the greedy indices, merged order, distances and origin on a subset of real measurements.
