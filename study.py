@@ -3381,6 +3381,8 @@ def observed_normals(model, part):
             torch.testing.assert_close(
                 data[k], torch.cat([b[k] for b in samples.values()]), atol=0, rtol=0
             )
+    elif model is None:
+        raise FileNotFoundError(path)
     else:
         data = train.energy_predictions(model, samples, verify=True, semantics=True)
         train.disk_save(dict(producer=producer, data=data), path)
@@ -3526,6 +3528,85 @@ def energy_signal():
     p.write_json(train.ENERGY / "signal.json", result)
 
 
+def conditional_change(data, fitted):
+    """Score the locations of the measured mass conditional on its group total."""
+    from scipy.optimize import minimize
+    import train
+
+    n = len(data["block"])
+    group = np.column_stack(
+        (
+            data["frame"].numpy(),
+            data["label"].numpy(),
+            np.searchsorted(train.BANDS, data["range"].numpy(), side="right"),
+        )
+    )
+    _, idx, size = np.unique(group, axis=0, return_inverse=True, return_counts=True)
+    keep = size[idx] > 1
+    idx, size = np.unique(idx[keep], return_inverse=True, return_counts=True)[1:]
+    block = data["block"].numpy()[keep]
+    compare = block_interval(block)
+    logits = np.partition(data["logits"].double().numpy()[keep], -2, axis=1)
+    h = -np.log1p(logits[:, -1] - logits[:, -2])
+    features = np.column_stack((h, data["score"].numpy()[keep]))
+    features -= np.column_stack(
+        [np.bincount(idx, weights=x) / size for x in features.T]
+    )[idx]
+    report = dict(total=n, compared=len(idx), groups=len(size))
+
+    for name in ("change", "motion"):
+        y = data[name].numpy()[keep]
+        total = np.bincount(idx, weights=y)
+        scores = {}
+        for model, cols in (("confidence", [0]), ("energy", [1]), ("both", [0, 1])):
+            x = features[:, cols]
+
+            def loss(w, *, report=False):
+                s = x @ w
+                m = np.full(len(size), -np.inf)
+                np.maximum.at(m, idx, s)
+                e = np.exp(s - m[idx])
+                denom = np.bincount(idx, weights=e)
+                diff = y * (s - (m + np.log(denom / size))[idx])
+                if report:
+                    return diff
+                grad = x.T @ (e * (total / denom)[idx] - y)
+                return -diff.mean() + 0.5e-5 * (w @ w), grad / len(y) + 1e-5 * w
+
+            key = name + "-" + model
+            if key not in fitted:
+                fit = minimize(
+                    loss,
+                    np.zeros(len(cols)),
+                    jac=True,
+                    method="BFGS",
+                    options=dict(gtol=1e-9),
+                )
+                if abs(fit.jac).max() > 1e-8:
+                    raise ValueError(fit.message)
+                fitted[key] = fit.x.tolist()
+            scores[model] = loss(np.asarray(fitted[key]), report=True)
+        scores["joint_gain"] = scores["both"] - scores["confidence"]
+        scores["derivative"] = features[:, 1] * y
+        report[name] = {k: compare(v, block) for k, v in scores.items()}
+    return report
+
+
+def conditional_study():
+    """Use only previously measured native normal inputs at their producing version."""
+    import train
+
+    fitted = {}
+    report = {}
+    for part in ("train", "selection", "transfer"):
+        observed, data = observed_normals(None, part)
+        data["logits"] = observed["logits"][train.repeat_observations(part)["index"]]
+        report[part] = conditional_change(data, fitted)
+        print(part, report[part], flush=True)
+    report["fits"] = fitted
+    p.write_json(train.ENERGY / "conditional.json", report)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -3552,6 +3633,7 @@ def main():
             "inherit-retention",
             "inherit-energy",
             "energy-signal",
+            "conditional",
             "energy-dev",
             "energy-full",
             "energy-transfer",
@@ -3565,6 +3647,9 @@ def main():
     )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+    if args.action == "conditional":
+        with threadpool_limits(limits=1):
+            return conditional_study()
     if args.action == "directions":
         with threadpool_limits(limits=1):
             return directional_study()
