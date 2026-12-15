@@ -3389,6 +3389,17 @@ def energy_signal():
                 base=float(base.mean()),
                 full=float(full.mean()),
                 gain=compare(base - full, block),
+                by_group={
+                    name: dict(
+                        rows=int(group.sum()),
+                        **compare((base - full)[group], block[group]),
+                    )
+                    for name, group in (
+                        ("things", d["label"].numpy() < 8),
+                        ("stuff", d["label"].numpy() >= 8),
+                        ("wrong", d["wrong"].numpy()),
+                    )
+                },
             )
         result[part] = table
         print(part, table, time.monotonic() - start, flush=True)

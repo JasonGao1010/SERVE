@@ -2931,6 +2931,18 @@ def energy_metrics(model, samples, outcome, weights, *, verify=False):
         semantic=float(data["ce"].double().mean()),
         wrong=int(data["wrong"].sum()),
         matches=torch.bincount(data["overlap"], minlength=5).tolist(),
+        by_category={
+            k: dict(
+                rows=int(keep.sum()),
+                loss=float(loss[keep].mean()),
+                incorrect=int(data["wrong"][keep].sum()),
+                unchanged=int((data["overlap"][keep] == 4).sum()),
+            )
+            for k, keep in (
+                ("things", data["label"] < 8),
+                ("stuff", data["label"] >= 8),
+            )
+        },
         quantiles=torch.quantile(y, y.new_tensor([0, 0.01, 0.5, 0.99, 1])).tolist(),
     )
 
