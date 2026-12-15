@@ -570,3 +570,14 @@ On 125/000003 a direct dense FP64 search took 1.72 s across the four banks, comp
 **Failed first raw comparison at 844cb57.** The 171st development file, 151/000258, had three differing scores at slots 64,473, 66,504 and 67,536. The difference was one FP32 unit at 0.001527736 ($1.164\times10^{-10}$ absolute). The diagnostic had printed an integer unit because it compared bits. The appearance coordinate differed by $3.39\times10^{-16}$ at each of these points, while the other two values were zero. Isolating the two measured inputs and the range interpolation showed that the paired radius was sufficient to explain the score discrepancy. No update ran.
 
 At e3f4068 the original FP64 partial sums, matrix products, roots, coordinate accumulation and linear interpolation order were restored without using a reference prediction in the forward or backward pass. The matrix adjoints agreed elementwise with native autograd on 100 real rows at each width. All five absolute input measurements, three spatial coordinates and scores were identical on the 118,368 returns of the failing file.
+
+### Raw point inheritance
+
+**Keep the two converted states.** The complete graph at e3f4068 loaded each state separately and processed all 192 development scans twice. The states differ only in the decoder value projection. Each reproduced the slots, semantic decisions, ordered reference addresses, FP32 scene measurements, FP32 exported scores and every prelabel alarm of its counterpart. The maximum absolute difference over the three FP64 spatial channels was zero. The only nonzero difference among five continuous absolute observations was $1.78\times10^{-15}$ in geometry distance. This roundoff did not propagate to the spatial channels. Unlike the earlier frozen studies, every development point traversed the live encoder.
+
+| Converted state | Actual returns | Ordered row entries | Changed scores | Alarms before label and range filtering | Changed alarms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Paper | 22,825,494 | 91,301,976 | 0 | 268,038 | 0 |
+| Fixed addition | 22,825,494 | 91,301,976 | 0 | 269,676 | 0 |
+
+The comparisons took 404.1 seconds inside the study with peak device allocation 1,764,300,288 bytes and process peak RSS 3,146,976 KiB. `assets/runs/atg/energy/parity.json` stores the counts. There are 13,233,888 trainable parameters, of which 12,911,422 belong to the point encoder, 147,296 to reference keys and transforms, 130,096 to the scene forecast and 45,074 to the energy decoder. The two files occupy about 54.3 MB each. Construction still reads the converted initial asset and the adapted host, and the residual density calibration is fixed. This establishes a strong starting state on the exposed development sample. It does not show that the normal objective improves anomaly detection or that every inherited operation is necessary.

@@ -256,6 +256,8 @@ $$
 
 The conversion writes the historical ranks into embedding weights. Content can attend outside the inherited support from the first update. Two learned affine projections of the scan quartiles give offsets and widths, followed by one learned scalar projection. At initialization the same decoder can realize either the paper or the fixed additive control by changing a single tensor. Neither mode is a runtime switch. We must verify both on raw data.
 
+[Both initial states passed the live comparison](docs/experiments.md#raw-point-inheritance). In each case all 22,825,494 return scores and all ordered row IDs agreed with the corresponding anchor. The 13,233,888-parameter candidate includes the original adapted encoder as trainable weights. This does not yet establish a benefit from updating it.
+
 ### Which parts remain transitional?
 
 An inherited kernel and a learned computation are different claims. The current graph still constructs the eight measurements, uses a discrete choice of semantic view, nearest reference addresses, local codes and cell widths. The relation features include fixed 1 m and 0.25 m radii and a predicted class comparison. The graph also carries a fixed residual precision, prior frequencies, scan quartile locations and a nine-return neighbor list. The gradients through selected values cannot differentiate a switch of address or rank. Even a successful update does not remove these choices. The next simplification should remove dependence on special-purpose measurements and support relations, controlling for the information, capacity and initialization lost in doing so.
