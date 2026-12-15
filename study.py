@@ -2096,6 +2096,182 @@ def surface_study():
     p.write_json(folder / "surface.json", results)
 
 
+def registered_observations(part):
+    import train
+
+    d = {k: value.numpy() for k, value in train.repeat_observations(part).items()}
+    src = normal_identities(part)
+    for k, value in src.items():
+        if k in d:
+            check_output("registered " + k, d[k], value[d["index"]])
+        else:
+            d[k] = value[d["index"]]
+    return d
+
+
+def transition_model(d, size, codes, *, second):
+    """Change which observed row defines T, keeping every training pair fixed."""
+    from templates import estimate, shrink
+
+    xy = dict(d, j_ids=d["reference_ids"])
+    if second:
+        xy["reference_ids"] = d["next_reference_ids"]
+    table, alpha = estimate(xy, size, codes, transition=True)
+    cell = (d["band"][:, None] * size + xy["reference_ids"]) * codes + d["next_local"][
+        :, None
+    ]
+    n = np.bincount(cell.ravel(), minlength=4 * size * codes).reshape(4, size, codes)
+    table["next"], alpha["next"] = shrink(n / 4)
+    table["pi"] = empirical_scene(xy, size)["modes"]
+    for value in table.values():
+        np.testing.assert_allclose(value.sum(-1), 1, atol=1e-12, rtol=0)
+        if value.min() <= 0:
+            raise ValueError("Nonpositive repeat probability")
+    return table, alpha
+
+
+def transition_losses(d, table):
+    """Score future identities before reading any attribute of the future scan."""
+    from templates import normalize
+    from revisits import donors
+
+    idx, other = donors(d)
+    shuffled = d["next_reference_ids"].copy()
+    shuffled[idx] = shuffled[other]
+    result = {}
+    for start in range(0, len(shuffled), 512):
+        s = slice(start, start + 512)
+        base = table["pi"][d["modes"][s]]
+        refs = d["reference_ids"][s]
+        a, g, j = [
+            table[name].T[ids].sum(1)
+            for name, ids in (("a", d["a_ids"][s]), ("g", d["g_ids"][s]), ("j", refs))
+        ]
+        mixture = sum(normalize(base * v) for v in (a, g, j)) / 3
+        weights = dict(
+            scene=base,
+            A=base * a,
+            G=base * g,
+            AG=base * a * g,
+            J=base * j,
+            JA=base * j * a,
+            JG=base * j * g,
+            JAG=base * j * a * g,
+            mix=mixture,
+        )
+        seen = table["local"].transpose(0, 2, 1)[d["band"][s], d["local"][s]]
+        future = table["next"].transpose(0, 2, 1)[d["band"][s], d["next_local"][s]]
+        for name, x in weights.items():
+            p0 = normalize(x)
+            ids = np.take_along_axis(p0, d["next_reference_ids"][s], 1)
+            wrong = np.take_along_axis(p0, shuffled[s], 1)
+            score = np.column_stack(
+                (
+                    -np.log(ids).mean(1),
+                    -np.log(ids.sum(1)),
+                    -np.log((p0 * seen).sum(1)),
+                    -np.log((p0 * future).sum(1)),
+                    -np.log(wrong).mean(1),
+                    np.take_along_axis(p0, refs, 1).sum(1),
+                )
+            )
+            result.setdefault(name, []).append(score)
+    return {k: np.concatenate(v) for k, v in result.items()}, idx
+
+
+def transition_report(d, models):
+    group = d["block"]
+    interval = block_interval(group)
+    losses = {}
+    for kind, table in models.items():
+        fit, matched = transition_losses(d, table)
+        losses.update({kind + "-" + k: v for k, v in fit.items()})
+    if not all(np.isfinite(x).all() for x in losses.values()):
+        raise ArithmeticError("Invalid transition likelihoods")
+    fields = ("identity", "set", "local", "next", "donor", "mass")
+    overlap = {}
+    for key in ("a_ids", "g_ids", "reference_ids"):
+        present = (d[key][:, :, None] == d["next_" + key][:, None, :]).any(2)
+        overlap[key] = dict(
+            first=float((d[key][:, 0] == d["next_" + key][:, 0]).mean()),
+            covered=float(present.mean()),
+            histogram=np.bincount(present.sum(1), minlength=5).tolist(),
+        )
+    pairs = (
+        ("repeat-JAG", "repeat-J"),
+        ("repeat-JAG", "repeat-JG"),
+        ("repeat-JAG", "repeat-JA"),
+        ("repeat-JAG", "repeat-AG"),
+        ("repeat-JAG", "repeat-mix"),
+        ("repeat-JAG", "same-JAG"),
+        ("repeat-J", "same-J"),
+        ("repeat-mix", "same-mix"),
+        ("repeat-J", "repeat-scene"),
+        ("repeat-AG", "repeat-G"),
+        ("repeat-AG", "repeat-A"),
+    )
+    changes = {
+        f"{a} over {b}": {
+            key: interval(losses[a][:, j] - losses[b][:, j], group)
+            for j, key in enumerate(fields[:4])
+        }
+        for a, b in pairs
+    }
+    donor = {
+        k: interval((v[matched, 4] - v[matched, 0]), group[matched])
+        for k, v in losses.items()
+    }
+    panels = {}
+    for name, ii in (
+        ("all", d["label"] >= 0),
+        ("thing", d["label"] < 8),
+        ("wrong", d["semantic"] != d["label"]),
+    ):
+        panels[name] = dict(
+            rows=int(ii.sum()),
+            means={
+                k: {
+                    field: float(v[ii, j].mean())
+                    for j, field in enumerate(fields)
+                    if field != "donor"
+                }
+                for k, v in losses.items()
+            },
+        )
+    return dict(
+        overlap=overlap,
+        matched=len(matched),
+        donor=donor,
+        groups=panels,
+        contrasts=changes,
+        same_shape=float((d["local"] == d["next_local"]).mean()),
+    )
+
+
+def transition_study():
+    import train
+
+    start = time.monotonic()
+    initial = torch.load(train.INITIAL, map_location="cpu", weights_only=True)
+    codes = int(initial["sensor"]["fine_support.count"])
+    d = registered_observations("train")
+    models, alpha = {}, {}
+    for name in ("same", "repeat"):
+        models[name], alpha[name] = transition_model(
+            d, train.NREF, codes, second=name == "repeat"
+        )
+    result = dict(train=len(d["label"]), concentration=alpha)
+    for key in ("selection", "transfer"):
+        report = transition_report(registered_observations(key), models)
+        result[key] = report
+        print(key, report["overlap"], flush=True)
+        summary = report["groups"]["all"]["means"]
+        for k in ("same-JAG", "repeat-scene", "repeat-J", "repeat-JAG", "repeat-mix"):
+            print(k, summary[k], flush=True)
+    result["seconds"] = time.monotonic() - start
+    p.write_json(train.REPEATS / "transitions.json", result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2113,6 +2289,7 @@ def main():
             "shared",
             "inherit",
             "neural",
+            "transitions",
             "revisits",
             "surface",
             "joint-dev",
@@ -2121,6 +2298,9 @@ def main():
     )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+    if args.action == "transitions":
+        with threadpool_limits(limits=1):
+            return transition_study()
     if args.action == "surface":
         with threadpool_limits(limits=1):
             return surface_study()

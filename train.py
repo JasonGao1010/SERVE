@@ -1268,6 +1268,149 @@ def normal_data(part, *, relations=False, joint=False):
     return {k: torch.cat([b[k] for b in batches]).cuda() for k in fields}
 
 
+REPEATS = INITIAL.parent / "repeats"
+REPEATED_FIELDS = ("feature", "local", "a_ids", "g_ids", "reference_ids", "semantic")
+
+
+def repeat_version(part):
+    """Include both observations, published poses, matching rules and encoding path."""
+    import revisits
+
+    keys = normal_partitions()[part]
+    seq = keys[0][0]
+    frames = {f for _, f in keys}
+    if seq != 206:
+        targets = {f + (5 if seq == 34 else 1) for f in frames}
+        if targets & {
+            f for s, f in (*normal_partitions()["calibration"], *OPERATING) if s == seq
+        }:
+            raise ValueError("Repeated observations cross calibration")
+        frames |= targets
+    records = [
+        (f, p.STU_RECORDS[seq, f])
+        if seq != 34
+        else (
+            f,
+            tuple(
+                hashlib.sha256(p.read_bytes(seq, f, flag)).hexdigest()
+                for flag in (False, True)
+            ),
+        )
+        for f in sorted(frames)
+    ]
+    return dict(
+        data=normal_version(),
+        registered=p.digest(revisits.__file__),
+        encode=hashlib.sha256(inspect.getsource(encode_repeat).encode()).hexdigest(),
+        poses=hashlib.sha256(revisits.poses(seq).tobytes()).hexdigest(),
+        fields=REPEATED_FIELDS,
+        sequence=seq,
+        records=records,
+    )
+
+
+def repeat_observations(part):
+    obs = torch.load(
+        REPEATS / f"{part}.pt", weights_only=True, map_location="cpu", mmap=True
+    )
+    if obs["version"] != repeat_version(part):
+        raise ValueError(f"Repeated measurements changed for {part}")
+    return obs["data"]
+
+
+@torch.inference_mode()
+def encode_repeat(sensor, sequence, target, slots, labels, *, check):
+    """Use normal fitting layout on the true second scan, without emitting scores."""
+    x, actual, cls, *_ = p.normal_scan(sequence, target)
+    rows = np.searchsorted(actual, slots)
+    np.testing.assert_array_equal(actual[rows], slots)
+    np.testing.assert_array_equal(cls[rows], labels)
+    if len(rows) != len(np.unique(rows)):
+        raise ValueError("Registration reused a target")
+    z = sensor.observe(x, rows, graph=neighbor_index(x[:, :3], rows))
+    if check:
+        full = sensor.observe(x)
+        for k in REPEATED_FIELDS:
+            torch.testing.assert_close(z[k], full[k][rows], rtol=0, atol=0)
+    return {k: z[k].cpu() for k in REPEATED_FIELDS}
+
+
+def collect_repeats():
+    """Record measured targets on the normal pairs of the orientation study."""
+    import revisits
+
+    REPEATS.mkdir(exist_ok=True)
+    p.disk_check(450_000_000)
+    weights, _, _ = load_model(INITIAL)
+    sensor = Sensor(p.FrozenHost(), weights).cuda().eval()
+    baseline = json.loads((INITIAL.parent / "revisits.json").read_text())
+    start = time.monotonic()
+    for part in ("train", "selection", "transfer"):
+        path = REPEATS / f"{part}.pt"
+        if path.exists():
+            repeat_observations(part)
+            continue
+        meta = repeat_version(part)
+        seq = meta["sequence"]
+        measurements = [obs["data"] for _, obs in normal_observations(part)]
+        ids = {
+            k: torch.cat([m[k] for m in measurements]).numpy()
+            for k in ("frame", "slot", "label")
+        }
+        del measurements
+        d, summary = revisits.collect(
+            normal_partitions()[part], ids, training=part == "train"
+        )
+        if any(v != baseline[part][k] for k, v in summary.items()):
+            raise ValueError(f"Changed surface pairs in {part}")
+        keep = (
+            "frame",
+            "slot",
+            "index",
+            "next_slot",
+            "before",
+            "after",
+            "block",
+            "source",
+            "target",
+            "azimuth",
+            "raw",
+            "metre",
+        )
+        data = {k: torch.from_numpy(d[k]) for k in keep}
+        data["next_frame"] = data["frame"] + summary["lag"]
+        values = []
+        for i, row in enumerate(summary["files"]):
+            begin, end = np.searchsorted(d["frame"], [row["source"], row["source"] + 1])
+            if end - begin != row["counts"][-1]:
+                raise ValueError("Changed pair count")
+            sl = slice(begin, end)
+            values.append(
+                encode_repeat(
+                    sensor,
+                    seq,
+                    row["target"],
+                    d["next_slot"][sl],
+                    d["label"][sl],
+                    check=i == 0,
+                )
+            )
+            if (i + 1) % 32 == 0:
+                print(
+                    f"{part} {i + 1}/{len(summary['files'])} repeated observations, {time.monotonic() - start:.1f}s total",
+                    flush=True,
+                )
+        for name in REPEATED_FIELDS:
+            data["next_" + name] = torch.cat([v[name] for v in values])
+        if not all(v.isfinite().all() for v in data.values()):
+            raise ValueError("Invalid target measurement")
+        disk_save(dict(version=meta, data=data), path)
+        print(
+            f"{len(data['index']):,} pairs saved. Peak GPU {torch.cuda.max_memory_allocated() / 1e9:.2f} GB",
+            flush=True,
+        )
+
+
 LOSSES = (
     "feature_error",
     "shape_loss",
@@ -2001,6 +2144,7 @@ def main():
             "collect",
             "fit",
             "regions",
+            "repeats",
             "initialize-shared",
             "joint",
             "score",
@@ -2017,6 +2161,8 @@ def main():
         return initialize()
     if args.action == "collect":
         return collect_normal()
+    if args.action == "repeats":
+        return collect_repeats()
     if args.action == "initialize-shared":
         return initialize_shared()
     if args.action == "joint":

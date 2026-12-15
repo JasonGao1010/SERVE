@@ -33,13 +33,16 @@ def shrink(count):
     return normalize(count + concentration * prior), concentration
 
 
-def estimate(observations, size, codes):
+def estimate(observations, size, codes, *, transition=False):
     """Accumulate the three emission laws. Every center has unit weight."""
     refs = observations["reference_ids"]
     band = observations["band"]
     local = observations["local"]
     table, concentration = {}, {}
-    for name in ("a", "g"):
+    variables = ["a", "g"]
+    if transition:
+        variables.append("j")
+    for name in variables:
         count = np.zeros((size, size), dtype=np.int64)
         ids = observations[f"{name}_ids"]
         for start in range(0, len(ids), 65536):

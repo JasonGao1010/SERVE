@@ -1,7 +1,7 @@
 """Registered surface measurements for a normal-only diagnostic.
 
 The matching rules adapt the STU correspondences at a463903. Only the
-earlier scan may provide network inputs. Every target uses raw later returns.
+earlier scan may provide inference inputs. Targets are later observations.
 """
 
 from dataclasses import dataclass
@@ -129,6 +129,7 @@ def measured(source, target, rows, *, patches=False):
     d = dict(
         before=before[use],
         after=after[use],
+        next_slot=target.slots[b[use]],
         source=source.tree.data[a[use]],
         target=target.tree.data[b[use]],
         raw=source.raw[a[use]].astype(np.int64),
