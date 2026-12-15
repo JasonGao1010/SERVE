@@ -8,6 +8,51 @@ A return on a metal surface may resemble a car door in isolation. The surroundin
 
 We derive one operation that yields posterior attention, absolute support, conditional prediction and the cost of changing a hypothesis. A bounded update lets context redistribute mass among normal modes. A second bound limits how far a learned residual can rescue an unsupported observation. We show why single-class withdrawal can reward a closed-set classifier, why good normal prediction need not improve average precision (AP), and which comparisons distinguish genuine support from these shortcuts. The design is a research proposal. Its performance and novelty remain open.
 
+## Design at a glance
+
+**Decision.** The primary specification is (2), (6), (8)–(10), (13)–(16) and (19)–(21), with the initialization and transition in Section 9. The [current code](train.py#L1575) is the source of the inherited model. The equations describe its proposed successor. This paper fixes the mathematical choices for that successor. Numerical hyperparameters and performance claims require separate measurements.
+
+```mermaid
+flowchart TD
+    X["One native XYZI scan"] --> I["Point identities and angular slots"]
+    I --> H["Outer rays only<br/>3D cells and BEV context"]
+    I --> Y["Inner ray pairs<br/>appearance A and geometry G"]
+    X --> U["Full scan<br/>two semantic views and point detail"]
+    H --> Q["Class queries over visible cells<br/>bounded prior refinement, Eq. 14"]
+    T["Stored class and mode bank"] --> Q
+    T --> E["Paired measurement likelihood<br/>tanh correlation, Eqs. 8-10"]
+    Y --> E
+    Q --> J["Verify modes within each class<br/>log support and posterior, Eq. 6"]
+    E --> J
+    X --> B["Geometry-only edge membership"]
+    B --> R["Signed neighbor messages, Eq. 13"]
+    J --> R
+    J --> V["Shared point and class decoder, Eq. 16"]
+    R --> V
+    U --> V
+    V --> M["One cost per class and original point"]
+    M --> O["Minimum over all known classes<br/>one OOD score per return"]
+    classDef physical fill:#e0f3ed,stroke:#19745c,color:#153b35
+    classDef semantic fill:#fff0d9,stroke:#9d6021,color:#573410
+    classDef readout fill:#e9efff,stroke:#385f9d,color:#17335e
+    class H,Y,Q,E,J,T physical
+    class U,B,R semantic
+    class V,M,O readout
+```
+
+*Figure 1. Inference with the full bank.* The center has two roles. Its permitted position defines the query, while its observed responses evaluate each predictive distribution. No arrow carries unrestricted semantic features into the blind forecast. The class minimum is taken only after verification. The defining ATG computation is the measured log-mixture in (4)–(9). The ordinary cross-attention in (14) supplies context and cannot replace that computation. All classes have a semantic route even when a physical mode is unavailable.
+
+| Design question | Primary decision | Derivation or alternative |
+|---|---|---|
+| What is unknown? | True category outside the known set, evaluated by pooled AP | Section 1 and Appendix A |
+| Which measurements are complementary? | Separate physical responses, shared permitted conditions, late semantic features | Sections 2–3 and Appendix B |
+| What changes at inference? | Mode probabilities and regional query state, never stored normal rows | Section 4 and Appendix C |
+| What replaces the dot product? | Masked normalized quadratic evidence with paired residuals | Section 5 and Appendix D |
+| Where may observations interact? | Class-local modes, target-excluded context and signed regional messages | Sections 6–7 and Appendix E |
+| How does a known set reject? | Minimum independent class cost. Tail probability and a null key are controls | Section 7 and Appendix F |
+| What learns to rank? | Same-subset proxy AP plus fixed-unit observation and semantic supervision | Section 8 and Appendix G |
+| What survives conversion? | Exact parent path at entry, measured initialization and a finite transition to the new graph | Section 9 and Appendix H |
+
 ## 1. Estimand and scope
 
 Let $\mathcal X=(x_i)_{i=1}^N$ be one scan in native order, with $x_i=(\mathbf p_i,I_i)$, position in sensor coordinates and recorded remission. Let $Y_i$ denote the actual category of a return, $\mathcal C$ the known semantic set and
@@ -30,7 +75,7 @@ $$
 \tag{1}
 $$
 
-For distinct neighboring ranks $k,k+1$ containing a negative followed by a positive, with $m$ positives above both, swapping them improves AP by $(m+1)/[|P|k(k+1)]$. Only that positive changes precision. This explains why correcting an early inversion can outweigh many late corrections. A common strictly increasing transform preserves the ranking. A scan-specific transform can reverse cross-scan pairs.
+For neighboring ranks occupied by two singleton score groups at $k,k+1$ containing a negative followed by a positive, with $m$ positives above both, swapping them improves AP by $(m+1)/[|P|k(k+1)]$. Only that positive changes precision. This explains why correcting an early inversion can outweigh many late corrections. A common strictly increasing transform preserves the ranking. A scan-specific transform can reverse cross-scan pairs.
 
 For continuous scores let $R(t)$ and $F(t)$ be the positive and negative survival functions. At prevalence $\rho$, precision is $R/(R+\kappa F)$ with $\kappa=(1-\rho)/\rho$. Holding recall fixed, its derivative in $F$ is $-\kappa R/(R+\kappa F)^2$. Improving mean normal fit can leave the relevant tail unchanged. For example, if all positives score 20, reducing most negatives from 1 to 0.9 while moving one in ten thousand from 10 to 100 improves the mean negative score and lowers AP.
 
@@ -241,23 +286,23 @@ This section specifies a minimal candidate. Equations (7), (11) and (12) are dia
 
 ### 7.1 A repeated block with a fixed reference
 
-For every point and class, let $\pi^0_{icm}$ be positive normalized mode weights estimated from normal observations conditional on allowed acquisition conditions. The learned template identities and their coefficients are fixed during a scan. Each refinement layer reads a class embedding, its mode keys, the point's allowed condition embedding and the visible region tokens. Use scaled dot-product cross-attention over the local occupied 3D cells and their BEV summaries, with separate positional projections and visibility masks. Index queries by $(i,c)$ using a shared class projection plus the local condition embedding. Reuse projected cell keys and values. An empty context supplies a zero message. Only a scene-conditioned **mode offset** is carried between layers in the predictive path.
+For every point and class, let $\pi^0_{icm}$ be positive normalized mode weights estimated from normal observations conditional on allowed acquisition conditions. The learned template identities and their coefficients are fixed during a scan. Each refinement layer reads a class embedding, its mode keys, the point's allowed condition embedding and the visible region tokens. Use scaled dot-product cross-attention over the local occupied 3D cells and their BEV summaries, with separate positional projections and visibility masks. Index queries by $(i,c)$ using a shared class projection plus the local condition embedding. Reuse projected cell keys and values. An empty context sets both the attended vector and the entire offset to zero so the prior stays unchanged. The hidden query is carried between layers. Each layer recomputes a scene-conditioned mode offset relative to the original prior.
 
-For concreteness, let $U_i$ contain the visible projected region tokens and $t_{cm}$ the stored modes. For each class set $q^0_{ic}=W_C e_c+W_DD_i$ and $h^0_{ic}=q^0_{ic}$. One possible tied refinement is
+For concreteness, let $U_i$ contain the visible projected region tokens and $t_{cm}$ the stored modes. For each class set $q^0_{ic}=W_C e_c+W_DD_i$ and $h^0_{ic}=q^0_{ic}$. The primary refinement shares its projections and FFN across layers, with layer-specific hidden gates and a shared output gate. The update is
 
 $$
 \begin{aligned}
 a^l_{ic}&=\operatorname{Attn}(h^l_{ic},K(U_i),V(U_i)),\\
 h^{l+1}_{ic}&=q^0_{ic}+\tanh(\gamma_l)\odot
 \operatorname{FFN}([h^l_{ic},a^l_{ic},q^0_{ic}]),\\
-\delta^{l+1}_{icm}&=B\tanh(\eta_l)
+\delta^{l+1}_{icm}&=B\tanh(\eta)
 \tanh\left(\langle W_h h^{l+1}_{ic}, W_t t_{cm}\rangle/\sqrt d\right),\\
 \pi^{l+1}_{ic}&=\operatorname{softmax}_m(\log\pi^0_{ic}+\delta^{l+1}_{ic}).
 \end{aligned}
 \tag{14}
 $$
 
-Use one zero-initialized outer gate per new path and a nonzero candidate behind it. For (14) initialize $\eta$ at zero and allow the hidden refinement to operate. A zero outer gate delays gradients into its contents. Zeroing the candidate simultaneously can leave the path dead. States at later layers replace the offset estimate against $\pi^0$. Repeatedly adding the same measurement would turn $p(x\mid m)$ into $p(x\mid m)^L$ and spuriously sharpen decisions. Conditional predictions use the final $\pi^L$ before either withheld response is read. Dynamic posteriors from (3)–(6) may then enter unrestricted verification.
+Use one zero-initialized outer gate per new path and a nonzero candidate behind it. For (14) initialize the shared $\eta$ at zero and the hidden gates $\gamma_l$ at nonzero values. Only the final offset enters the loss. Earlier layers receive gradients through the hidden states once the output gate opens. A zero outer gate delays gradients into its contents. Zeroing the candidate simultaneously can leave the path dead. States at later layers replace the offset estimate against $\pi^0$. Repeatedly adding the same measurement would turn $p(x\mid m)$ into $p(x\mid m)^L$ and spuriously sharpen decisions. Conditional predictions use the final $\pi^L$ before either withheld response is read. Dynamic posteriors from (3)–(6) may then enter unrestricted verification.
 
 **Proposition 3 (bounded prior influence).** If $|\delta_m|\leq B$, then $\exp(-2B)\leq\pi^L_m/\pi^0_m\leq\exp(2B)$ by bounding the numerator and its normalizer. Summing against any nonnegative fixed likelihood and taking logs gives
 
@@ -270,7 +315,13 @@ This bound is independent of depth. A class with one mode gets no benefit from p
 
 ### 7.2 From physical likelihood to class masks
 
-First compute $S_{ic}=F_{\pi^L_{ic}}(e^A_{ic}+e^G_{ic}+k_{ic})$. A common class offset in neighbor messages would disappear in the within-class softmax. To preserve class-level conflict, apply (13) **after** local mode marginalization. For the unrestricted branch let $e_{jc}=S_{jc}-\operatorname{LSE}_k(\log p_k+S_{jk})$ for a fixed positive reference class prior $p$. Form $n_{ic}=\sum_{j\ne i}\omega_{ij}m_{ijc}$ once from the immutable local scores. The nonnegative weights sum to one over present neighbors and use geometry only. This avoids repeated feedback from the center. Treat $n$ as contextual information. Test (12) separately with target-excluded features if a predictive interpretation is claimed.
+First compute $S_{ic}=F_{\pi^L_{ic}}(e^A_{ic}+e^G_{ic}+k_{ic})$. A common class offset in neighbor messages would disappear in the within-class softmax. To preserve class-level conflict, apply (13) **after** local mode marginalization. For the unrestricted branch keep the fixed reference mixture of the represented physical classes $\mathcal B$,
+
+$$
+e_{jc}=S_{jc}-\log\sum_{k\in\mathcal B}p_k\exp S_{jk},\qquad \sum_{k\in\mathcal B}p_k=1.
+$$
+
+Set the message to zero for an unavailable class measurement. The reference weights and bank are fixed across output-mask interventions. The denominator sees physical classes later masked from the output. This is a **withdrawal of eligible decisions**, not a blind class holdout. Appendix G distinguishes the separate transfer test, in which the entire reference law must be refitted without the audit classes. Form $n_{ic}=\sum_{j\ne i}\omega_{ij}m_{ijc}$ once from the immutable local scores. Use normalized geometry-only attention over distinct nonself candidates, zero when empty. Uniform weights are the zero-logit control. The learned geometry selectivity is in $b_{ij}$. Do not normalize away an entire neighborhood of tiny memberships. This avoids repeated feedback from the center. Treat $n$ as contextual information. Test (12) separately with target-excluded features if a predictive interpretation is claimed.
 
 The following concrete energy keeps a direct semantic and point path. Let $d^S_{ic}$ be the distance of the inherited continuous semantic feature to the nearest enrolled class reference in inherited standardized coordinates. Use finite normal-only scale factors fixed across subsets. Let $J_i$ count visible response pairs. Define
 
@@ -287,7 +338,7 @@ $$
 
 Here $w_{ic}$ is the joint mode posterior. A projected posterior mean or other fixed-size moment can replace the explicit vector inside the shared pointwise FFN. $d^S$ uses full-scan information and is excluded from blind prediction. Fix its unit, for example by the positive pooled interquartile span on disjoint normal references, before comparing models. A degenerate span invalidates that scaling. The per-pair normalization and semantic term make (16) a discriminative energy. Its sigmoid is a display mask, not a calibrated probability. Export the real score directly to avoid ties from sigmoid saturation. In exact arithmetic $-\log\max_c M_{ci}=\operatorname{softplus}(s_i)$, which has the same ordering.
 
-When $J_i=0$, use zero physical evidence and preserve the semantic point path. A class with no valid enrollment has no estimated physical support law. Record this coverage failure explicitly. Use a documented inherited class-specific semantic comparison as fallback if available, flag it separately, and withhold claims of all-class physical coverage until the class is represented. A coarse known-only label cannot manufacture a fine reference. The [historical bank audit](docs/experiments.md#enrollment-coverage-of-actual-known-returns) found no truck, other-vehicle or person rows in the 512 joint keys. Exposure and enrollment must be checked before attributing gains to attention.
+When $J_i=0$, use zero physical evidence and preserve the semantic point path. Set its posterior summary to the prior mean and its physical message to zero. Flag availability separately from the numeric score. A class with no valid enrollment has no estimated physical support law. Record this coverage failure explicitly. For a missing class use the semantic fallback in Section 9.1 and withhold claims of all-class physical coverage. A coarse known-only label cannot manufacture a fine reference. The [historical bank audit](docs/experiments.md#enrollment-coverage-of-actual-known-returns) found no truck, other-vehicle or person rows in the 512 joint keys. Exposure and enrollment must be checked before attributing gains to attention.
 
 For fixed inputs and semantic distance, (15) bounds the total change from the context-free, uncorrected cost by $2B/\max(1,J_i)+B_V$. The minimum over classes is 1-Lipschitz in the maximum norm, so the same bound holds for the score. If two points' initial separation exceeds the sum of their bounds, these paths cannot reverse them. This protects some strong rankings and **also prevents some desired repairs**. The bound does not survive arbitrary updates of the underlying encoder or measurement model. It is a design tradeoff, not a guarantee of higher AP.
 
@@ -332,7 +383,7 @@ s_i(\mathcal K)-s_j(\mathcal K)
 \tag{18}
 $$
 
-A proxy win can come entirely from the gap $g_i$. In contrast, if a hard known negative $j$ remains above $i$ even in the reduced set, lowering its winning cost also lowers its full-set score whenever the winner survives. This is a concrete path from proxy training to fewer real false positives. Report both score and gap distributions by semantic correctness. Do not explicitly rank withheld normal $i$ high with its correct template present.
+A proxy win can come entirely from the gap $g_i$. For a hard known negative $j$ whose full-set winner survives, lowering that winning cost with other costs fixed lowers both scores. This is a concrete path from proxy training to fewer real false positives. Report both score and gap distributions by semantic correctness. Do not explicitly rank withheld normal $i$ high with its correct template present.
 
 A useful matched diagnostic uses full-set negatives drawn from disjoint scans and omitted-class positives. Define $s_j^-=s_j(\mathcal C)$ and $s_i^+=s_i(\mathcal K)$. It directly probes high normal scores including known-only labels, but is easier than the same-bank task by $g_j$. Treat it as a diagnostic, since unequal bank size is a confound. The primary surrogate uses the **same bank** for both sides.
 
@@ -340,7 +391,7 @@ A useful matched diagnostic uses full-set negatives drawn from disjoint scans an
 
 ### 8.3 Episodic objective
 
-Fit only on real normal observations. Draw a proper subset $\mathcal K$ of represented categories and query scans independent of the enrollment identities. Pool across scans for the same bank. The proxy label $z_i^\mathcal K=\mathbf1\{y_i\notin\mathcal K\}$ is defined only for reliable fine labels. Keep both correctly and incorrectly classified known negatives. Exclude tasks with no positive or no negative from the ranking risk and report their frequency. Vary which classes supply templates at matched subset sizes. A subset is an intervention on available evidence, never a relabeling of the full-set data.
+Fit only on real normal observations. Draw a proper subset $\mathcal K$ of represented categories and query scans independent of the enrollment identities. Pool across scans for the same bank. The proxy label $z_i^{\mathcal K}=\mathbf1\{y_i\notin\mathcal K\}$ is defined only for reliable fine labels. Keep both correctly and incorrectly classified known negatives. Exclude tasks with no positive or no negative from the ranking risk and report their frequency. Vary which classes supply templates at matched subset sizes. A subset is an intervention on available evidence, never a relabeling of the full-set data.
 
 For proxy positive $i$ and $h_{ji}=\sigma((s_j-s_i)/\tau)$, define
 
@@ -364,9 +415,9 @@ $$
 \tag{20}
 $$
 
-Gradient descent lowers a competitive normal score through its winning class and posterior-supported modes. Gross inversions can saturate. A matched alternative uses $\operatorname{softplus}((s_j-s_i)/\tau)$ weighted by the detached AP change of swapping the pair. This retains gradients on severe errors. Compare it separately. Exact pair blocks use quadratic time and bounded memory. A minibatch risk does not reproduce the pooled tail. Report the weighted population and number of independent scans in each tail. Do not silently replace all negatives by top scores.
+The partial derivative pushes a competitive normal score down through its winning class and posterior-supported modes. Simultaneous parameter sharing can change the actual update direction. Gross inversions can saturate. A matched alternative uses $\operatorname{softplus}((s_j-s_i)/\tau)$ weighted by the detached AP change of swapping the pair. This retains gradients on severe errors. Compare it separately. Exact pair blocks use quadratic time and bounded memory. A minibatch risk does not reproduce the pooled tail. Report the weighted population and number of independent scans in each tail. Do not silently replace all negatives by top scores.
 
-### 8.4 One objective, three identifiable tasks
+### 8.4 One objective with three supervision signals
 
 For a named normal class use its own modes to forecast the true paired observations. A blind directional loss may use (4) in either direction with the corresponding conditional density from (6). Use one normalized joint target as the primary physical loss and report the directions as diagnostics. The proposed risk is
 
@@ -378,7 +429,7 @@ $$
 \tag{21}
 $$
 
-The physical term uses only $J_i>0$ with valid class enrollment. Semantic cross-entropy supervises the inherited semantic path on mapped labels. The two terms have separate valid masks and denominators. All known points remain negatives for full-set reporting. Class-less inliers can provide unconditional measurement diagnostics without inventing class targets. The separately fitted relation predictor is fixed for (21). The weights, widths, number of modes, masks, layers, noise floors and subset schedule are experimental choices to specify before measurement.
+The physical term uses only $J_i>0$ with valid class enrollment. Semantic cross-entropy supervises the inherited semantic path on mapped labels. The two terms have separate valid masks and denominators. All known points remain negatives for full-set reporting. Class-less inliers can provide unconditional measurement diagnostics without inventing class targets. The separately fitted relation predictor is fixed for (21). Section 9 fixes the formation of modes, masks, episode roles and optimizer stages. Widths, depth, scale floors, subset sizes, learning rates, loss weights and iteration budgets are prospective numerical settings.
 
 For one class $\partial S_{ic}/\partial e_{icm}=w_{icm}$ and the derivative with respect to the mode-prior logits is $w_{icm}-\pi_{icm}$. Thus a measured observation teaches which hypotheses explain more than their prior share. At a unique minimum, $\partial s_i/\partial d_{ic}=\mathbf1\{c=c_1\}$. Ranking a known point down can otherwise reinforce a wrong winner. The true-class observation target and separate semantic target retain an independent gradient. Balanced exposure cannot substitute for actual coverage. Modes with negligible posterior mass may remain inactive.
 
@@ -386,7 +437,7 @@ The status of each term matters. Normal likelihood identifies a predictive model
 
 ## 9. Initialization, falsification and measurement
 
-### 9.1 Strong initialization is a separate claim
+### 9.1 Strong initialization and transfer
 
 The [active implementation](train.py#L1575) already maps native returns to a scalar. Its [reference keys](train.py#L1381) include distinct appearance, geometry and joint banks, learned projections and local codes. The parent also depends on the host, two views, ordered neighbor identities, calibration, spatial processing and tie behavior. Retain the semantic weights and both views. Use recoverable measured normal rows and their labels for enrollment. Initialize new mode parameters from held-apart real normal measurements associated with those rows, with independent scales and zero correlation. A historical row without a verified observation identity cannot serve as a labeled physical pair.
 
@@ -394,7 +445,74 @@ A Gaussian log mixture cannot generally reproduce an ordered fourth-neighbor rad
 
 For a future conversion, first express the complete accepted parent inside the candidate's own point graph. Compare native slot order, both views, four ordered reference identities, intermediate evidence, exported float32 scores, ties and alarm identities with the parent before updates. At conversion, an exact common scalar $s_i^0$ can be lifted to class costs $d^{\mathrm{init}}_{ic}=s_i^0+(a_{ic}-\min_k a_{ik})$ for finite inherited semantic costs $a$. The full-set minimum recovers $s_i^0$ in real arithmetic. Subtract before adding, check the export, and recognize that this algebra gives no physical verification capability. Test that capability separately.
 
-A temporary continuation $d_{ic}(t)=(1-t)d^{\mathrm{init}}_{ic}+t d_{ic}$, $0\leq t\leq1$, illustrates the transfer problem. At zero the new costs receive no ranking gradient. At one only (16) remains. Any use of such a continuation needs a prospective training design, normal observation gradients and separate checks of both endpoints. Never use the old scores as target labels. Retaining a frozen detector plus a residual would leave the intended replacement unfinished. Exact parent equivalence of the final architecture has not been demonstrated.
+**Status of the recipe.** Strong initialization, real normal references, zero initial correlation, controlled interaction, the three losses and verification through the candidate graph are design commitments. Specific medoid seeds, missing-class fallback, continuation schedule and tie-breaking for normal-only selection below are proposed implementation details. They have not been tested. These details make one possible training run unambiguous without changing the deployed equations or the existing experimental protocol.
+
+**Enrollment.** Start from the accepted reference and corresponding weights, never the most recent file by time. Trace the two views, appearance and geometry banks, whitening, reference order, local codes, spatial priors, decoder and score normalization separately. Copy only tensors with matching meaning. Use the original local coordinate and angular conventions. The following specification uses fresh normal measurements when a legacy identity cannot be recovered.
+
+The [fold definition](prepare.py#L389) splits STU 206 before frame 224. The table sums the full per-frame mapped inventories, before subsampling and query exclusions, from the 449 local preparation records matching the current extraction version. Columns are folds, not train and test scores. The two totals match [inventory verification](prepare.py#L691).
+
+| Fine category or group | Fold 0 | Fold 1 | Consequence for physical templates |
+|---|---:|---:|---|
+| Motorcycle (2) | 3,988 | 0 | Only fold 0 can enroll it |
+| Other vehicle (4) | 0 | 24,875 | Only fold 1 can enroll it |
+| Bicyclist (6) | 0 | 0 | Semantic route only |
+| Motorcyclist (7) | 1,705 | 0 | Only fold 0 can enroll it |
+| Parking (9) | 0 | 0 | Semantic route only |
+| All mapped returns, 19 groups | 26,614,956 | 26,426,474 | Recount after all identity and visibility filters |
+
+A missing observation in a fold differs from a supported category omitted by bank sampling. Honor the [existing crossing-instance exclusions](prepare.py#L484) and query masks. The calibrated 201 route and external observations cannot fill holes in 206. Preserve source frame, slot and native instance provenance for every enrolled row. Opposite folds share one drive and do not establish independent environmental transfer.
+
+1. **Enrollment and query roles.** For each orientation, construct a fixed bank from one fold and query on the other. Keep fold-specific parameters and data disjoint for cross-fitted diagnostics. A new final fit may use both folds only with disjoint support and prediction identities for every measured retrieval. Export a single bank built from eligible 206 enrollment observations, with feature coordinates refreshed under the final encoder. This change in available support requires its own full-bank check.
+2. **Class and mode seeds.** For each represented class choose up to the declared $M_c$ observed medoids in standardized inherited appearance and geometry coordinates. Begin with the row nearest the class centroid. Add the row farthest from its nearest chosen row, breaking ties by frame and native slot. Stop on zero remaining distance. Assign each enrollment row to its nearest medoid. A mode stores paired responses of the same assigned observations, never two independently sorted lists. Initialize $e_c$ and $t_{cm}$ from the corresponding pooled class and mode features. Fit any width-changing projection on enrollment features only. See Appendix H for the exact moment estimator.
+3. **Semantic scale.** Use the two pre-classifier appearance views in the inherited coordinate metric. Take the minimum paired RMS distance to a common class reference and divide by a fixed positive pooled interquartile span estimated on disjoint normal comparisons. Keep anchors in the same coordinate system when fine-tuning. In the absence of a valid class reference use the inherited semantic cost $-\log\operatorname{softmax}(-\mathrm{energy}_i)_c$, scaled by its own positive pooled normal interquartile span. The sign follows [the host call](train.py#L1666). This fallback can mistake confidence for support. Report its winning frequency and error rates separately. It has no fabricated physical likelihood. If either scale is degenerate the specified comparison is undefined and requires a revised scale before evaluation.
+4. **Missing modes.** When no reliable physical mode exists, set $S_{ic}=0$, zero its posterior summary and signed messages, and supply an availability bit to the decoder. Retain the semantic cost for every class in the known universe. Missing physical coverage cannot create a proxy positive. Use only represented categories with eligible queries for physical withdrawal experiments. At full inference include the semantic-only classes as well. This difference in competitors must be measured.
+
+**Transition.** Use a finite continuation of class costs during conversion. Let $a_{ic}$ in the lift be the inherited semantic negative log probability. Use the same shared point graph for both endpoints and retain the unmodified parent checkpoint separately for evaluation.
+
+$$
+d_{ic}(t)=(1-t)d^{\mathrm{init}}_{ic}+t d_{ic},\qquad
+t_j=\min(1,j/J_{\mathrm{move}}),\qquad
+s_i(t,\mathcal K)=\min_{c\in\mathcal K}d_{ic}(t).
+\tag{22}
+$$
+
+The minimum is applied **after** interpolation. Different classes may win at the endpoints. Use explicit endpoints to avoid evaluating retired or undefined terms. At $t=0$ the lift preserves the full-set scalar only. A swapped posterior or broken physical decoder can be hidden behind that identity. Independently run the $t=1$ graph before updates and verify the mechanisms in Section 9.2. No claim of function equality at $t=1$ follows. No old score serves as a training label.
+
+```mermaid
+flowchart TD
+    A["Accepted checkpoint and two native views"] --> B["Candidate at t = 0<br/>ordered identities, scores, ties and alarms"]
+    E["Normal 206 enrollment only"] --> F["Paired mode moments and semantic anchors"]
+    Q["Disjoint normal 206 queries"] --> R["Fit physical relations on determined edges"]
+    F --> W["Initialize physical and semantic paths"]
+    B --> W
+    R --> W
+    W --> V["Check candidate alone before optimization<br/>evidence, masking and class coverage"]
+    V --> P["Warm-up<br/>normal measurements and semantic targets"]
+    P --> T["Finite class-cost transition<br/>subset ranking plus both normal losses"]
+    T --> D["Endpoint t = 1<br/>remove conversion-only dependencies"]
+    D --> S["Full-set normal checks and proxy selection on 201"]
+    S --> X["Fixed checkpoint<br/>pooled point AP on eligible scans"]
+    classDef fit fill:#e0f3ed,stroke:#19745c,color:#153b35
+    classDef test fill:#e9efff,stroke:#385f9d,color:#17335e
+    class E,F,Q,R,W,P,T fit
+    class B,V,D,S,X test
+```
+
+*Figure 2. Parameter transfer and data boundaries.* The endpoint check before optimization and the endpoint after training share the same graph. The evaluation node has no feedback edge.
+
+**Training algorithm.** Use the following phase order. The learning schedule is a proposal, not a report of an executed run.
+
+| Phase | Active parameters and supervision | Test before interpretation |
+|---|---|---|
+| Conversion | No updates. Evaluate both endpoints on the same native returns. | Exact parent replay at zero, independent ability checks at one |
+| Geometry and warm-up | Fit edge probabilities on determined normal pairs with binary log loss. Freeze this predictor. Keep inherited weights fixed while fitting the measured likelihood, prior and correlation. Semantic loss is diagnostic while its path is frozen. | Check that the withheld target cannot affect its forecast, that matched modes have coverage and that each intended gate can open |
+| Transition | Freeze the inherited conversion path. Increase $t$ by (22) and train the new graph by (21). Gradients from the ranking term to new class costs scale with $t$. Keep the common inherited encoder fixed here. | Compare full and reduced sets separately at each declared checkpoint |
+| Endpoint | Fix $t=1$, delete conversion-only retrieval, local-code rules and legacy score normalization once no active path requires them. Jointly update the deployed encoder, templates, attention and decoder under (21), with the relation estimator fixed. Refresh enrolled semantic anchors in the same coordinates at declared update boundaries. | Re-export and replay with the endpoint graph alone. Verify both views, original slots, gradients and absence of parent-score inputs |
+| Selection and reporting | Among prespecified endpoint checkpoints use the lowest same-subset ranking loss on the declared normal 201 tasks, ties to the earliest checkpoint. Report physical loss, semantic errors, coverage and full-set normal tails separately. | Report every planned real-unknown comparison including regressions. Never select by anomaly AP |
+
+For an update, sample a subset and query scans first. Compute all point costs once, mask only the final reduction, pool the episode across scans, and backpropagate (21) with its three valid denominators. Use the same subset for all points in the comparison. If sampled rows have unequal inclusion probabilities, use the weighted form in Appendix G. At endpoint refreshes, reference extraction uses the matching **enrollment** inputs with stopped gradients. Between refreshes treat anchors as fixed parameters of that optimization segment. The final artifact carries its own bank. Recompute any cached quantities affected by parameter changes. A frozen parent feature cache cannot stand in for a changing encoder.
+
+Keep selection and any subsequent normal calibration roles separate by identity where both are used. Existing 201 exposure still limits independence. A failed identity check invalidates the transfer claim. A passing replay, a lower normal loss and a better proxy AP each establish different facts. None alone establishes higher real AP.
 
 ### 9.2 Which observation would change the design?
 
@@ -419,3 +537,265 @@ The central hypothesis fails for this design if the shared physical hypotheses p
 ## 10. Conclusion
 
 The minimal proposal uses one stored class–mode bank, point-indexed queries, a bounded regional update and a shared verification operation. Local modes explain paired measurements. Class identity links different parts. A point-level minimum turns independent class costs into a set rejection score. The critical empirical question is whether the learned support of the strongest surviving explanation separates genuine unknowns from high-scoring known returns when **every** known class is available. Equation (17) explains why a successful withdrawal exercise alone cannot answer it.
+
+---
+
+# Mathematical development and design alternatives
+
+Sections 1–9 specify one model. The appendices derive the intermediate constructions that motivate it, including those superseded by a simpler computation. No auxiliary score below is silently added to (16).
+
+## Appendix A. From the semantic set to the ranking objective
+
+**Membership and support.** Let $\mathcal S_c$ be an acceptance region in observation space. De Morgan's law gives
+$\{x\notin\bigcup_c\mathcal S_c\}=\bigcap_c\{x\notin\mathcal S_c\}$. Consequently $\max_c u_c(x)$ is a continuous implementation of an existential acceptance test at any common threshold on the supports $u_c$. This logical statement alone supplies neither the supports nor an AP-optimal scale. A Gaussian has positive density everywhere. Its operational acceptance region needs a threshold or a continuous cost. An unseen category may overlap all observable properties of a known one.
+
+Write $p=\sum_c p_c p(x\mid c)$ with positive class masses $p_c$. On a region dominated by class $c$, $-\log p(x)\simeq-\log p(x\mid c)-\log p_c$. A rare class pays for its frequency. Even after removing $p_c$, two one-dimensional Gaussian modes of scales 1 and 10 differ by $\log 10$ in negative log density at their own centers. This motivates testing conditional calibration. Removing frequency or scale does not generally optimize precision.
+
+**Why the classifier is incomplete.** Bayes' rule gives
+
+$$
+\log p(x\mid c)=\log P(c\mid x,\mathrm{ID})-\log p_c+\log p(x\mid\mathrm{ID}).
+$$
+
+The last term is shared across classes. Multiplying all class likelihoods by the same positive factor at a particular point leaves its posterior unchanged. For independent binary masks, conditional binary cross-entropy has derivative $(m-\eta)/(m(1-m))$ with $\eta=P(Y=c\mid X=x,\mathrm{ID})$. Its interior optimum is $m=\eta$ with the endpoint limits for deterministic labels. Mutually exclusive exhaustive normal labels therefore still produce masks summing to one at population optimum. Classification alone leaves the common offset and out-of-support behavior undetermined.
+
+**Population AP.** Bayes' rule and integration with respect to positive scores yield, for continuous distributions,
+
+$$
+\operatorname{AP}=\int_0^1\frac{r}{r+\kappa F(t_r)}dr
+=\mathbb E_{S\sim P_+}\frac{R(S)}{R(S)+\kappa F(S)},\quad R(t_r)=r.
+$$
+
+Use a generalized inverse when thresholds are nonunique. Under a common dominating measure let $\ell(q,p)=\log(q/p)$ on their positive support. For $X=(H,A,G)$ the chain rule gives
+
+$$
+\ell(q_X,p_X)=\ell(q_H,p_H)+\ell(q_{A|H},p_{A|H})+\ell(q_{G|A,H},p_{G|A,H}).
+$$
+
+An improbable scene and an incompatible object are different events. Use context to refine within-class modes. Do not automatically treat a rare location as evidence of unknown identity. Where $q>0$ and $p=0$, the ideal ratio is infinite. Normal-only training cannot locate all such points.
+
+For perspective, the [exposed development population](docs/experiments.md#does-better-prediction-rescue-strict-alarms) contains 8,450 unknowns and 18,896,229 known returns. At recall 0.1 and precision at least 0.95 with exactly 845 detected positives, the false-positive count cannot exceed $\lfloor845(1-0.95)/0.95\rfloor=44$. That is $2.33\times10^{-6}$ of the negatives, rounded. This arithmetic illustrates why high ranks matter. It supplies no training prior or selection threshold.
+
+## Appendix B. From raw sensing to complementary views
+
+Under a simplified single-surface model a ray direction is $u=(\cos\phi\cos\theta,\cos\phi\sin\theta,\sin\phi)$, $r=\inf\{s>0:su\in\mathcal S\}$ when a return exists, and $I=\mathcal R(M,r,n^\top u,\xi)$ depends on surface material, range, incidence and sensor response. The angular neighborhood uses directions, whereas XYZ neighbors depend on depth. Nearby rays can cross a large depth discontinuity. BEV identifies horizontal cells even when heights differ. A voxel preserves height until a downsampling or within-cell collision. Retaining original point features and using BEV only for context follows from these different ambiguities.
+
+For a positive gain $k$, contrast in (2) becomes $(I_j-I_i)/(|I_j|+|I_i|+10^{-8}/k)$. Invariance is approximate away from zero. Under constant range rescaling the slope is invariant when the denominator floor is inactive. Neither transformation recovers a material label. A sensor with constant remission can remove the entire radiometric advantage. The full semantic branch retains raw input access for exactly this reason.
+
+Let $D'$ collect allowed conditions including visible context. The chain rule yields
+
+$$
+\begin{aligned}
+I(Z;A,G\mid D')-\max\{I(Z;A\mid D'),I(Z;G\mid D')\}
+=\min\{I(Z;G\mid A,D'),I(Z;A\mid G,D')\}.
+\end{aligned}
+$$
+
+This defines improvement over the stronger single observation in information units. It does not uniquely decompose redundant, unique and synergistic information. In the crossed-pair example of Section 2, both individual informations vanish, while the pair recovers the binary entropy of $Z$. In a normal-only sample the corresponding available quantity is instead
+
+$$
+I(A;G\mid D')=\mathbb E\log\frac{p(G\mid A,D')}{p(G\mid D')}
+=I(G;A\mid D').
+$$
+
+The measured difference between two fitted log scores also contains model error. Taking expectation under the true normal law gives $I(A;G\mid D')+\mathbb E D_{\mathrm{KL}}(p_0\Vert f_0)-\mathbb E D_{\mathrm{KL}}(p_1\Vert f_1)$, where $p_0,p_1$ are the true baseline and conditional laws and $f_0,f_1$ their predictors. The identity follows by adding and subtracting the true log scores. Directional gains can differ even though the true mutual information is symmetric.
+
+For nested raw neighborhoods, $I(Z;X_{r_2})=I(Z;X_{r_1})+I(Z;X_{r_2}\setminus X_{r_1}\mid X_{r_1})$ for $r_2>r_1$, where the difference denotes additional indexed observations. This gives no guarantee after finite-width pooling. A mean over 20 object and 2,000 background returns assigns the object less than one percent of the total mass. A global class query with equal logits has precisely the same bias. Hence the use of point-indexed queries with local context.
+
+**Alternatives considered.** Pure remission has a clean measurement boundary but weak category supervision. Two projections of one full host stream may be useful readers but cannot recreate discarded input information. A semantic BEV branch and XYZ voxel branch differ in spatial bias yet overlap in raw information. Pure outer-context prediction confuses unusual placement with novel identity. The selected construction separates observable appearance in (2) from unrestricted semantic appearance in (16). It keeps the pretrained point encoder and uses voxel and BEV tokens for visible context. It does not require four large encoders.
+
+A semantic bottleneck $\max I(A;Y)-\beta I(A;X)$ illustrates why within-class physical variation can vanish. Ordinary cross-entropy does not implement that objective. Even the final linear classifier $Wa+b$ loses all directions $v$ for which $Wv=0$. That motivates keeping pre-classifier features. For $G=f(A,D')$, $I(Z;G\mid A,D')=0$ follows directly by conditioning. Freezing or detaching $A$ cannot change this fact.
+
+## Appendix C. Static knowledge, dynamics and the direction of prediction
+
+**Continuous alternative.** Suppose $z\sim\mathcal N(\mu,\Sigma)$ and $x\mid z\sim\mathcal N(z,R)$ with fixed positive definite matrices. Setting the derivative of the negative log posterior to zero gives
+
+$$
+(R^{-1}+\Sigma^{-1})z=R^{-1}x+\Sigma^{-1}\mu,\qquad
+z^*=\mu+\Sigma(\Sigma+R)^{-1}(x-\mu).
+$$
+
+Multiply by the precision sum to check the solution. The diagonal gain is $\sigma_j^2/(\sigma_j^2+r_j^2)$. A noisy observation moves the state less. The marginal is $\mathcal N(\mu,\Sigma+R)$ by convolution. The post-update residual alone omits movement from the prior and the normalizer. When the cost is $\|x-z\|^2+\lambda\|z-\mu\|^2$, substituting $z^*=(x+\lambda\mu)/(1+\lambda)$ proves the common contraction in Section 4. Do not let measurement noise be an unrestricted function of the residual it excuses.
+
+For a general latent state with posterior approximation $q$,
+
+$$
+-\log p(x)=\mathbb E_q[-\log p(x\mid z)]+D_{\mathrm{KL}}(q\Vert p(z))-D_{\mathrm{KL}}(q\Vert p(z\mid x)).
+$$
+
+Expand the final KL using Bayes' rule. Omitting it leaves an upper bound on cost. For two exact posteriors $p_A(z),p_G(z)$ under a common prior $p_0$ with conditional independence, substitution gives
+$\log[p(A,G)/(p(A)p(G))]=\log\int p_A(z)p_G(z)/p_0(z)\,dz$ on common support. If $p_G=p_0$ this is zero even for a concentrated $p_A$. A direct divergence between the two posteriors can instead penalize missing information. Discrete modes in (3)–(7) make this computation exact for the chosen mixture without an additional variational network.
+
+**Where the two dynamic queries went.** The outer query selects $\pi^L$. The two dynamic states are $w(e_A)$ and $w(e_G)$ under that same prior. The conditional values are $e_G+k$ and $e_A+k$ respectively, because within-mode dependence survives conditioning on the mode. Thus both directional predictions share one bank. For a standardized ray the Gaussian conditional for $g$ given $a$ has mean $\mu_G+\sigma_G r u$ and variance $\sigma_G^2(1-r^2)$ by completing the square in (9). It uses no actual $g$ before target evaluation. Reversing roles gives the other direction.
+
+```mermaid
+flowchart TD
+    D["Acquisition conditions and visible outer context"] --> Q["Within-class mode prior"]
+    T["Same stored mode identities"] --> Q
+    T --> A["Evaluate observed A"]
+    T --> G["Evaluate observed G"]
+    Q --> WA["Posterior given A"]
+    Q --> WG["Posterior given G"]
+    A --> WA
+    G --> WG
+    WA --> PG["Predict distribution of G given A"]
+    WG --> PA["Predict distribution of A given G"]
+    PG --> SG["Score actual G"]
+    G --> SG
+    PA --> SA["Score actual A"]
+    A --> SA
+    SG --> J["Joint support via chain rule"]
+    SA --> J
+    classDef a fill:#def2ec,stroke:#1d755e,color:#123933
+    classDef g fill:#e6efff,stroke:#34558e,color:#123453
+    class A,WA,PG a
+    class G,WG,PA g
+```
+
+*Figure 3. Two factorizations of one joint score.* Each direction adds the corresponding visible log marginal to its conditional log score. Either path gives (6). Summing the two paths would count the observation twice. For three or more independent sources the analogous ratio is $\sum_m\prod_l p(m\mid X_l)/\pi_m^{L-1}$ by repeated substitution. With overlapping sources, use $\sum_l\log p(X_l\mid X_{<l},m)$ or separate them from the likelihood. Repeatedly reusing the same measurement is equivalent to tempering its likelihood by the number of reads.
+
+**Gate derivatives.** For $y=x+\tanh(\alpha)F_\theta(x)$, the gate derivative of a loss is $(1-\tanh^2\alpha)\langle\nabla_y\mathcal L,F_\theta(x)\rangle$. The branch gradient is $\tanh(\alpha)J_F^\top\nabla_y\mathcal L$. Only the gate can move on the first step at zero, and only with a nonzero aligned candidate. A nonnegative reliability $\sigma(g(D))$ may scale a message. A signed residual and a probability of reliability have different meanings. Equation (9) instead parameterizes a signed correlation, and (14) limits prior movement. These uses do not require a separate gate on all nine ordered A/T/G edges. Full nine-way attention and early A–G updates would open target leakage paths in the blind predictors.
+
+
+## Appendix D. Evidence projections and efficient evaluation
+
+An inner product depends on both norms and angle. Cosine discards both norms. With $k=(1,0)$ the points $(1,0),(1,5),(10,0)$ have dot products $1,1,10$ and distances $0,5,9$. For fixed isotropic variance,
+
+$$
+-\frac{\|q-k_m\|^2}{2\sigma^2}
+=\frac{q^\top k_m}{\sigma^2}-\frac{\|k_m\^2}{2\sigma^2}-\frac{\|q\^2}{2\sigma^2}.
+$$
+
+Equal key norms imply identical relative attention to a suitably scaled dot product. The lost common term still affects absolute support. For a matrix of row keys $K$, any $v\in\ker K$ leaves all dot products invariant under $q\mapsto q+v$. This is a conditional counterexample. A full-rank key matrix need not have such a vector.
+
+For a Gaussian precision $J\succ0$, expand the quadratic to obtain $x^\top J\mu-x^\top Jx/2-\mu^\top J\mu/2+\log|J|/2-d\log(2\pi)/2$. Its diagonal specialization gives (10). If $J$ has cross block $B$, the centered interaction is $-\Delta a^\top B\Delta g$ because the two off-diagonal terms coincide. The two diagonal blocks also change. Keeping only the cross product omits those corrections. In standardized coordinates the Schur complement of $I$ in the joint covariance is $I-R^\top R$, positive definite exactly when $\|R\|_2<1$. Substituting $R=U\operatorname{diag}(r)V^\top$ and completing each orthonormal basis separates correlated pairs and independent remaining coordinates. This proves the low-rank alternative in Section 5.
+
+Differentiating the one-dimensional Gaussian loss gives $\partial_\mu\ell=(\mu-x)/\sigma^2$ and $\partial_{\log\sigma^2}\ell=(1-u^2)/2$ for **negative** log likelihood. With fixed assignments the stationary variance is the mean squared deviation, subject to its floor. For learned representations, a bijection $z=f(x)$ would require $\log p_X(x)=\log p_Z(f(x))+\log|\det J_f(x)|$. A compressive semantic backbone has no such generic change-of-variables identity.
+
+A heavy-tail comparison uses a Student density with scale matrix $\Sigma$, $D^2=(x-\mu)^\top\Sigma^{-1}(x-\mu)$ and $\nu>0$,
+
+$$
+\log p_t(x)=\log\frac{\Gamma((\nu+d)/2)}{\Gamma(\nu/2)}
+-\tfrac d2\log(\nu\pi)-\tfrac12\log|\Sigma|
+-\tfrac{\nu+d}2\log(1+D^2/\nu).
+$$
+
+At fixed dimension, one center, common scale and fixed $\nu$, both Gaussian and Student scores order by $D^2$. A gain requires a change in competition, conditions, representation or fitted parameters. Multiple evidence heads are permissible projections. Adding their log scores presumes a valid joint factorization. In the selected model different geometric scales inform the context query, and the same observed pair enters the likelihood once.
+
+## Appendix E. Spatial derivations and query choices
+
+The ideal implication $\exists c\,\forall i\in R$ implies $\forall i\in R\,\exists c$, but the reverse fails. For local masks the corresponding min–max gap is $\min_i\max_c M_{ci}-\max_c\min_i M_{ci}\geq0$, since each column minimum is bounded by each row maximum. For the cost form (11), subtract the fixed row minima inside the sum. Nonnegative terms vanish together exactly when a class is minimizing at every positive-weight point. With a latent configuration $u$ and local mode $m$, a generative version conditional on the observed geometry is
+
+$$
+p(x_R)=\sum_{c,u}p(c,u)\prod_{i\in R}
+\left[\sum_m p(m\mid c,u,i)p(x_i\mid c,u,m,i)\right].
+$$
+
+Moving the outer sum inside the product lets each point choose a different identity. For only one point the triple $(c,u,m)$ can be flattened into one index. Sharing across points is the reason for the hierarchy. Nearby returns are correlated. The primary decoder uses (13) as a feature instead of interpreting this product as an exact scene likelihood.
+
+For fixed costs let $F(R)=\min_c\sum_{j\in R}d_{jc}$. Removing center $i$ gives $F(R)-F(R\setminus\{i\})-\min_c d_{ic}\geq0$ by superadditivity of the minimum over summed costs. With other costs fixed, replace $F$ by $-\tau\log\sum_c p_c\exp(-\sum_{j\in R}d_{jc}/\tau)$. The corresponding excess is
+
+$$
+-\tau\log\sum_c w_{-i,c}
+\exp[-(d_{ic}-\min_k d_{ik})/\tau]\geq0,
+\qquad
+w_{-i,c}\propto p_c\exp(-\sum_{j\ne i}d_{jc}/\tau).
+$$
+
+Each exponential is at most one. Even an uninformative neighborhood can give a positive excess. Subtracting the same quantity with $w_{-i}=p$ gives (12) in cost units at $\tau=1$. With three costs $(0,5)$ and one $(6,0)$, the latter point contributes 6 and the others zero under the hard formula. This can describe a legitimate boundary. Multiple conflicting points can also mask each other's deletion effect.
+
+For membership, let $b$ be the conditional probability of sharing a structure **before** observing the tested response. Marginalizing the two cases gives (13). Its evidence derivative is $b\exp(e)/(1-b+b\exp(e))$, the updated membership under that model. A low probability of sharing attenuates strong negative evidence. If a softmax uses weights $b_j\exp(a_j)/\sum_k b_k\exp(a_k)$, shrinking all memberships by the same small constant changes nothing. An optional empty key of mass $\exp(a_\varnothing)$ in the denominator restores the option of reading nothing. The selected signed-message rule already maps every disconnected edge to zero.
+
+**Query economy.** An all-scene query for a class averages multiple instances. Use $W_Ce_c+W_DD_i$ to index that class near a point, position the keys by relative voxel or BEV coordinates, and share keys over repeated neighborhoods. The basis for an explicit low-rank region–mode alternative is $W_Tt+W_Rh+W_o[(W_tt)\odot(W_rh)]$. Bilinearity permits reuse of two projected factors. The primary design uses the inner product in (14) to avoid materializing every combination. With $10^5$ points, 256 modes and 128 channels, a single dense float32 state costs 13,107,200,000 bytes. This is a shape calculation, not a measured peak.
+
+## Appendix F. Reference hypotheses, tails and semantic support
+
+With prior odds $\lambda$ for a reference law $q$, let $e_m=\log p(x\mid m)-\log q(x)$ and $B=\exp F_\pi(e)$. The unnormalized masses are $\lambda$ and $\pi_m\exp(e_m)$. Normalization yields
+
+$$
+a_\varnothing=\frac{\lambda}{\lambda+B},\qquad
+a_m=\frac B{\lambda+B}w_m(e),\qquad
+o=\frac B{\lambda+B}\sum_m w_m(e)V_m
+$$
+
+for a zero null value. A logit $b=\log q+\log\lambda$ thus gives rejection score $b-\log p_{\mathrm{ID}}$. If $q=p_{\mathrm{ID}}$ then $B=1$ everywhere on normal support. If $q=p_Ap_G$ then $\log B$ reduces to (7)'s two compatibility terms. Neither choice supplies the missing unknown law. The mask decision in (16) avoids inventing a learned unknown prototype.
+
+**A conditional reference construction.** Under a continuous true conditional normal score distribution, $U=P(R(X')\geq R(X)\mid D,X)$ for a conditionally independent normal draw is uniform given $D$ by the probability integral transform. Then $P(-\log U>t\mid D)=e^{-t}$ for $t\geq0$. With atoms the inclusive tail is super-uniform. Use $(1+\#\{R_j\geq R_i\})/(n+1)$ only for exchangeable held-apart calibration and test scores, with the scoring rule fixed. Pointwise exchangeability is questionable within correlated drives. Estimated condition bins give no exact guarantee at each value of $D$.
+
+For $0<\beta<1$, $q_\beta=(1-\beta)U^{-\beta}p$ integrates to one under continuous uniform tails since $\int_0^1u^{-\beta}du=1/(1-\beta)$. Its log ratio is $\log(1-\beta)-\beta\log U$. It reorders no points relative to $-\log U$ at fixed $\beta$ and assigns no mass beyond the support of $p$. With discrete scores the stated constant need not normalize it. A mixture $q=\sum_k\omega_k q_k$ gives $\log(q/p)=\operatorname{LSE}_k(\log\omega_k+\log(q_k/p))$ for normalized components. The mixture weights encode assumptions about unknown mechanisms.
+
+**Compact support.** Minimizing $Q(A)$ subject to $P_c(A)\geq1-\alpha$ accepts the largest $p(x\mid c)/q(x)$ first by the exchange argument of Section 1.2. Uniform reference measure recovers minimum volume in fixed coordinates. A mixture of other known categories gives a discriminative control. All known densities may be tiny at a point with a high one-versus-rest ratio. For $K$ independently erroneous acceptors of equal false-acceptance probability $\epsilon$, a union accepts an unknown with probability $1-(1-\epsilon)^K$. Independence is illustrative. An overly broad normal class can hide many unknowns. Evaluate which class rescues each unknown.
+
+## Appendix G. Training alternatives and what they measure
+
+### G.1 From correspondence to ranking
+
+For matched pairs sampled from $p(A,G\mid c,D)$ and independent replacements sampled from $p(A\mid c,D)p(G\mid c,D)$ with balanced draws, optimal binary log odds equal the log ratio of these laws by Bayes' rule. With unequal sampling odds subtract the sampling log odds. Replacements are controls for relationships. Some are plausible normal combinations. Treating them as semantic unknowns would change the target. Matching by category, range, identity separation and observation quality matters.
+
+A true-class support loss uses $-\log\sum_{m\in c}p(m\mid x)$ for globally normalized modes. A class contrast loss with larger-is-better logits $F$ is $\log[1+\sum_{k\ne y}\exp((F_k-F_y)/\tau)]$, exactly softmax cross-entropy at temperature $\tau$. Both constrain relative identity. The selected semantic term uses the actual inherited host probabilities and the physical term fixes a distinct, measurable target. For squared prediction error, $\mathbb E\|Y-f(X)\|^2$ decomposes into conditional variance plus $\mathbb E\|\mathbb E[Y\mid X]-f(X)\|^2$. Two equally likely outcomes $\pm4$ give mean zero. Their errors are 16 while a never-observed zero incurs no error. This motivates distributing likelihood over modes.
+
+### G.2 Which classes are actually hidden?
+
+| Experiment | Removed information | Valid interpretation |
+|---|---|---|
+| Output withdrawal, (17)–(21) | Selected costs only at the final minimum | Direct proxy ranking, exact score-gap decomposition |
+| Bank intervention | Remove affected physical references, mode priors and dependent background statistics before scoring both signs | Tests reliance on available knowledge. Recompute all costs. Equation (17) need not hold |
+| Category transfer | Disjoint support, rejection-training and audit classes. Exclude audit classes from task-specific fits, calibration, enrollment and rejection episodes | Tests transfer conditional on documented encoder and scene exposure |
+| Full deployment | None. All known semantic classes participate | Real pooled OOD AP under the fixed evaluator |
+
+For strict transfer, train on $C_S$ versus $C_Q$ and evaluate a fresh $C_V$ against $C_S$, rotating roles with **fresh parameters**. If a host saw $C_V$, report that exposure. If a context encoder still sees audit points in mixed scans, remove them before spatial aggregation or restrict the claim. A true unseen-category claim requires an unexposed encoder and appropriate independent data. This control is distinct from the strong inherited main model. For bank deletion keep class-local weights normalized within each surviving class and refit the reference on support only. A pooled class-blind background is an additional control.
+
+### G.3 Sampling, tails and alternative reductions
+
+For inclusion probabilities $p_i>0$ let $a_i=1/p_i$. Replace $R_i^\tau$ by $(a_i+\sum_{j\in P,j\ne i}a_jh_{ji})/\sum_{j\in P}a_j$, $F_i^\tau$ by $\sum_{j\in N_0}a_jh_{ji}/\sum_{j\in N_0}a_j$, and average precision terms with weights $a_i/\sum_{j\in P}a_j$. These are ratio estimates. They need not be unbiased for a nonlinear metric in finite samples. With dependent sampling conditional on selecting $i$, use appropriate joint inclusion information or all eligible returns. Never infer the extreme tail from an unobserved stratum.
+
+For the swap-weighted logistic alternative, take a negative at rank $k$ above a positive at $l$, with distinct scores throughout. Let $m$ count earlier positives and $P_r$ count positives through rank $r$. Swapping the two changes AP by
+
+$$
+\frac1{|P|}\left[\frac{m+1}k-\frac{P_l}l+
+\sum_{k<r<l,\ z_r=1}\frac1r\right].
+$$
+
+The moved positive replaces its old precision and the intervening positives each gain one preceding positive. The derivative of $\operatorname{softplus}((s_j^--s_i^+)/\tau)$ with respect to $s_j^-$ is $\sigma((s_j^--s_i^+)/\tau)/\tau$, retaining a gradient for severe inversions. For tied blocks compute the grouped metric directly. Equation (19) remains the primary objective.
+
+A tail alternative takes per-negative mean pair loss $L_j$ and minimizes $\eta+\mathbb E[(L_j-\eta)_+]/\alpha$ jointly over $\eta$. Its derivative away from ties is $1-P(L_j>\eta)/\alpha$, selecting the upper $\alpha$ tail at stationarity. Use fractional mass at ties. Penalizing raw normal scores alone permits a common downward shift. A positive tail result without a corresponding unknown ranking result cannot establish utility.
+
+The smooth alternative to the class minimum is $-\tau\log[|\mathcal K|^{-1}\sum_c\exp(-d_{ic}/\tau)]$. It lies between the minimum and that minimum plus $\tau\log|\mathcal K|$, and its gradient is softmax over negative costs. At finite temperature adding a poor competitor can raise the cost. This breaks set monotonicity and (17), so the primary model keeps the hard minimum and resolves exact optimization ties by a fixed class order. Evaluation keeps all score ties.
+
+
+## Appendix H. Initialization details and implementation boundaries
+
+### H.1 Measured mode parameters
+
+For one class in an enrollment fold, assign original rows to medoid $m$ as in Section 9.1. Let $a_i$ here denote the inclusion weight, $v_{ij}$ the valid-pair bit and $y_{ij}$ either response in (2). Use the same assigned identities for A and G. Define $N_m=\sum_{i\in m}a_i$ and $W_{mj}=\sum_{i\in m}a_iv_{ij}$. For $W_{mj}>0$ initialize
+
+$$
+\mu_{mj}=\frac{\sum_{i\in m}a_iv_{ij}y_{ij}}{W_{mj}},\qquad
+\sigma_{mj}^2=\max\left(s_{\min,j}^2,
+\frac{\sum_{i\in m}a_iv_{ij}(y_{ij}-\mu_{mj})^2}{W_{mj}}\right).
+$$
+
+Use class-pooled moments for an unobserved mode coordinate. If the class also lacks that coordinate, use the **same** reference marginal for all modes of that class, with zero correlation there, and disclose the unsupported coordinate. If no enrollment class supports a coordinate, drop it globally from scoring and from $J_i$. Reject an empty mode. Initialize $\pi^0_m=N_m/\sum_jN_j$ within class. A centered condition projection $\pi^0(D)=\operatorname{softmax}(\log\pi^0+W_D' D)$ with $W_D'=0$ at entry can learn range and visibility effects. Keep the class weight outside this normalization.
+
+Parameterize $\sigma^2=s_{\min}^2+\operatorname{softplus}(b)$ with $b$ set by inverse softplus on the initial excess above the floor, using a declared positive numerical minimum for zero excess. Set all correlation logits to zero. Use nonconstant class and mode features for new query projections. A concrete seed is the enrollment principal subspace with deterministic sign convention, preserving raw paired identities. Additional residual projections can be trainable from the beginning. Initializing a new small map does not replace the pretrained parent or the measured bank. Test its gate derivative using actual assigned normal observations before fitting.
+
+### H.2 Parameter and data flow
+
+| Quantity | Initialization | Source of gradient or update | Deployment |
+|---|---|---|---|
+| Two-view semantic encoder | Accepted parent weights, original voxel and complementary view | Semantic loss and unrestricted class cost after transition | Required |
+| Class anchors and mode identities | Real enrollment rows, disjoint from prediction identities | Enrollment refresh for anchors, learned mode parameters after initialization | Stored in checkpoint |
+| Means, scales and correlation | Paired moments, positive scale floor, zero correlation | Joint observation log score and deployed class cost | Required |
+| Prior, query and visible 3D/BEV features | Positive mode mass, measured class features, zero outer offset gate | Mode posterior minus prior, then ranking through class cost | Required |
+| Physical membership | Determined normal relationships | Separate edge loss, no rejection gradient | Fixed estimator |
+| Point decoder | Semantic path plus physical score, zero residual gate | Same-subset ranking via active class minima | Required |
+| Ordered distances, codes and inherited scalar | Exact conversion graph | Frozen during continuation | Absent at endpoint unless independently required by the retained encoder |
+| Calibration labels, episode labels and support scans | Normal-only, disjoint as specified | Fitting or diagnostics only | Absent |
+
+For a determined edge let $b=\sigma(g_\psi)$ and $y$ denote its relation label. Fit $-y\log b-(1-y)\log(1-b)$ with derivative $b-y$ in the logit. Use verified instance agreement for identifiable things. Different known classes are negative for **shared semantic region**, even when touching. Same-class stuff labels alone do not certify a physical connection. Where connectivity or instance identity is unresolved, omit the edge from hard supervision. This target is a proxy for physical membership. Report boundary and same-class instance errors separately. The existing [region estimator](train.py#L623) also reads semantic features and inherits prior masks. It cannot be described as geometry-only without replacing those inputs and validating the new estimator.
+
+### H.3 What the scores can and cannot prove
+
+At entry the full class minimum must reproduce the parent even if the inherited semantic class is wrong. The point identity is the native slot after the existing export mapping. Test the original two views, reference order including ties, point scores after export, precision–recall groups and strict alarms. Separately check that changing raw geometry, paired reflection, available class and neighborhood can alter the appropriate **endpoint** terms before any update. If only the conversion path works, initialization is incomplete. At $t=1$ rerun with conversion-only assets absent. A nonzero transition coefficient at inference or a dependency on a historical score would leave transfer incomplete.
+
+Historical [normal high-score analysis](docs/experiments.md#dependence-of-the-scalar-on-known-categories) and [detection controls](docs/experiments.md#does-better-prediction-rescue-strict-alarms) motivate explicit tail and ranking tests. On normal 201, 198 correctly classified person returns appeared among 204 high-scoring person returns. In the exposed development comparison, context scored 49.6953 AP versus 49.4693 for shared, while the latter had better AUROC and FPR95. These results concern prior models. They establish neither the new likelihood nor the proposed training schedule. The decisive comparison remains the exported full-set ranking against the inherited parent on the same eligible points.
