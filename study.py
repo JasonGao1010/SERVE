@@ -2702,6 +2702,233 @@ def retention_study():
     p.write_json(train.RETENTION / "contrasts.json", results)
 
 
+def change_inputs(edge, nearby, cells, distance):
+    """First scan only. Do not feed the response, class or later pose to the predictor."""
+    x = edge.astype(np.float64)
+    valid = nearby[:, :, None]
+    count = valid.sum(1)
+    weight = valid / count.clip(min=1)[:, None]
+    avg = (x * weight).sum(1)
+    std = np.sqrt((np.square(x - avg[:, None]) * weight).sum(1))
+    # Physical edge 6 repeats range and feature 13 repeats center confidence.
+    physical = [0, 1, 2, 3, 4, 5, 7]
+    evidence = [8, 9, 10, 11, 12, 14, 15]
+    return {
+        "R": np.log1p(distance.astype(float)[:, None]),
+        "P": np.column_stack((count, avg[:, physical], std[:, physical])),
+        "N": cells.astype(float),
+        "E": np.column_stack((avg[:, 8:], std[:, evidence])),
+    }
+
+
+def observed_changes(part):
+    """Pair visible edges and cells with three distinct later measurements."""
+    import train
+
+    pairs = train.repeat_observations(part)
+    idx = pairs["index"].numpy()
+    if np.any(np.diff(idx) <= 0):
+        raise ValueError("Unordered matched centers")
+    offset = 0
+    parts = []
+    for _, obs in train.normal_observations(part):
+        d = obs["data"]
+        stop = offset + len(d["slot"])
+        a, b = np.searchsorted(idx, [offset, stop])
+        if a < b:
+            loc = idx[a:b] - offset
+            x = {
+                k: d[k].numpy()[loc]
+                for k in (
+                    "frame",
+                    "slot",
+                    "edges",
+                    "nearby",
+                    "range",
+                    "context",
+                    "feature",
+                    "label",
+                    "semantic",
+                )
+            }
+            for key in ("frame", "slot"):
+                check_output("change " + key, x[key], pairs[key][a:b].numpy())
+            risk = change_inputs(x["edges"], x["nearby"], x["context"], x["range"])
+            diff = np.square(
+                x["feature"].astype(float) - pairs["next_feature"][a:b].numpy()
+            )
+            err = np.column_stack((diff[:, :48].sum(1), diff[:, 48:].sum(1)))
+            parts.append(
+                dict(
+                    risk,
+                    error=err,
+                    thing=x["label"] < 8,
+                    wrong=x["label"] != x["semantic"],
+                )
+            )
+        offset = stop
+    data = {k: np.concatenate([s[k] for s in parts]) for k in parts[0]}
+    tensor = (pairs["before"] - pairs["after"]).square().sum(1).numpy()
+    error = np.column_stack((data.pop("error"), tensor))
+    if not np.isfinite(error).all() or len(error) != len(idx):
+        raise ValueError("Invalid repeated observation")
+    return data, error, pairs["block"].numpy()
+
+
+CHANGE_INPUTS = ("R", "RP", "RN", "RE", "RPN", "RPE", "RNE", "RPNE")
+
+
+def scale_score(log_v, target):
+    """The conditional mean of the nonnegative change minimizes this score."""
+    ratio = target * np.exp(-log_v)
+    return log_v + ratio, 1 - ratio
+
+
+def fit_change(x, y):
+    """Joint optimization of four separable convex log-link regressions."""
+    from scipy.optimize import minimize
+
+    n, d = x.shape
+    mean, scale = x.mean(0), x.std(0).clip(min=1e-8)
+    z = np.column_stack((np.ones(n), (x - mean) / scale))
+    target = np.column_stack((y, y[:, :2].mean(1)))
+
+    def loss(t):
+        beta = t.reshape(d + 1, 4)
+        cost, grad = scale_score(z @ beta, target)
+        v = cost.sum() / n + 0.0005 * np.square(beta[1:]).sum()
+        g = (z.T @ grad) / n
+        g[1:] += 0.001 * beta[1:]
+        return v, g.ravel()
+
+    fit = minimize(
+        loss,
+        np.zeros(4 * (d + 1)),
+        jac=True,
+        method="L-BFGS-B",
+        options=dict(maxiter=2000, ftol=1e-13, gtol=1e-8, maxls=40),
+    )
+    value, grad = loss(fit.x)
+    norm = float(np.abs(grad).max())
+    if not fit.success or not np.isfinite(value) or norm > 1e-5:
+        raise ArithmeticError(f"Change fit failed at {norm}: {fit.message}")
+    return dict(
+        center=mean.tolist(),
+        scale=scale.tolist(),
+        beta=fit.x.reshape(d + 1, 4).tolist(),
+        value=float(value),
+        gradient=norm,
+        iterations=fit.nit,
+    )
+
+
+def predict_change(x, fit):
+    z = (x - fit["center"]) / fit["scale"]
+    b = np.array(fit["beta"])
+    return z @ b[1:] + b[0]
+
+
+def change_summary(y, eta, units, groups):
+    v = np.exp(eta)
+    score = scale_score(eta, y)[0]
+    order = np.argsort(v, kind="stable")
+    k = len(v) // 10
+    row = dict(
+        score=float(score.mean()),
+        observed=float(y.mean()),
+        predicted=float(v.mean()),
+        magnitude=float(y.mean() * units),
+        calibration=float((y / v).mean()),
+    )
+    for name, s in {"low": order[:k], "high": order[-k:], **groups}.items():
+        row[name] = dict(
+            n=len(y[s]),
+            score=float(score[s].mean()),
+            observed=float(y[s].mean()),
+            predicted=float(v[s].mean()),
+        )
+    return row, score
+
+
+def change_report(d, change, block, units, fits):
+    y = change / units
+    estimates = {"constant": np.zeros((len(y), 4))}
+    for key, fit in fits.items():
+        x = np.column_stack([d[c] for c in key])
+        estimates[key] = predict_change(x, fit)
+    groups = {k: d[k] for k in ("thing", "wrong")}
+    compare = block_interval(block)
+    pairs = (
+        ("R", "constant"),
+        ("RP", "R"),
+        ("RN", "R"),
+        ("RE", "R"),
+        ("RPN", "RP"),
+        ("RPN", "RN"),
+        ("RPN", "constant"),
+        ("RPNE", "RPN"),
+        ("RPNE", "RPE"),
+        ("RPNE", "RNE"),
+        ("RPNE", "constant"),
+    )
+    report = {}
+    score = {k: [] for k in estimates}
+    for j, task in enumerate(("appearance", "geometry", "physical")):
+        rows = {}
+        for key, prediction in estimates.items():
+            rows[key], loss = change_summary(
+                y[:, j], prediction[:, j], units[j], groups
+            )
+            score[key].append(loss)
+        contrasts = {
+            f"{a} vs {b}": compare(score[a][j] - score[b][j], block) for a, b in pairs
+        }
+        report[task] = dict(models=rows, contrasts=contrasts)
+    separate = {}
+    for key, eta in estimates.items():
+        joint = scale_score(eta[:, 3], y[:, :2].mean(1))[0]
+        delta = (score[key][0] + score[key][1]) / 2 - joint
+        separate[key] = dict(
+            shared=float(joint.mean()), difference=compare(delta, block)
+        )
+    return dict(
+        rows=len(y),
+        groups={k: int(v.sum()) for k, v in groups.items()},
+        tasks=report,
+        separate=separate,
+    )
+
+
+def change_study():
+    import train
+
+    start = time.monotonic()
+    d, change, _ = observed_changes("train")
+    units = change.mean(0)
+    fits = {}
+    for key in CHANGE_INPUTS:
+        fit = fit_change(np.column_stack([d[c] for c in key]), change / units)
+        fits[key] = fit
+        print(
+            f"{key}, {fit['iterations']} iterations, gradient {fit['gradient']:.2e}, {time.monotonic() - start:.1f}s",
+            flush=True,
+        )
+    result = dict(train=len(change), units=units.tolist(), fits=fits)
+    del d, change
+    for part in ("selection", "transfer"):
+        report = change_report(*observed_changes(part), units, fits)
+        for name, task in report["tasks"].items():
+            print(
+                part,
+                name,
+                {k: v["score"] for k, v in task["models"].items()},
+                flush=True,
+            )
+        result[part] = report
+    result["seconds"] = time.monotonic() - start
+    p.write_json(train.REPEATS / "changes.json", result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2720,6 +2947,7 @@ def main():
             "inherit",
             "neural",
             "transitions",
+            "changes",
             "revisits",
             "surface",
             "inherit-retention",
@@ -2733,6 +2961,9 @@ def main():
     )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+    if args.action == "changes":
+        with threadpool_limits(limits=1):
+            return change_study()
     if args.action == "transitions":
         with threadpool_limits(limits=1):
             return transition_study()
