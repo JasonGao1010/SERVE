@@ -715,3 +715,100 @@ Each entry below gives alarms / known points, followed in parentheses by alarms 
 On 201, 198 of 204 flagged person returns were classified correctly. On 34 vegetation accounted for the most false alarms on misclassified points and there were no sampled pedestrians. The 206 support for several categories is very small. A general shift between classes recurs across drives. The identity and severity of the most affected groups do not necessarily repeat. Neither exchangeability of individual points nor constant observation quality is plausible, so the permutations are descriptive.
 
 A direct pairwise calculation of squared quantile distances reproduced the barycenter result and its mean component on five 206 scans to within $10^{-13}$. The derivative against a smooth function of each actual score agreed with centered finite differences to within $6\times10^{-11}$. Translation and scale directions were orthogonal to the score gradients. Reversing the order of observations preserved the gradients after undoing the permutation. A single observed class had zero penalty. A constant score was rejected. The diagnostic used one CPU thread for 20.98 s, 1,220,932 KiB peak RSS. The per-class numbers of files, errors and all controls are in `energy/coverage.json`.
+
+## Experiment 4 on normal observations and Dev
+
+### Can the center predict later reference identities?
+
+At `08df7f0` the initialized retention model reproduced the 17,953 calibration slots, every ordered identity, the intermediate measurements, the scores and the 268,038 threshold alarms on the 192 development scans. That comparison used the 22,825,494 real returns in the cached observations with the live path checked on 125/000003. Before the full run all four exported comparisons reproduced the 125,458 real scores and 102,321 eligible scores of that same scan. The 104,561-parameter fit used the frozen point encoder and separate permutations of 802,816 training points and 190,911 registered observations.
+
+Normal STU 201 selection used 123,641 mapped centers, 967,021 determined neighbor relations and 53,574 measured pairs. The last column is the release parameter, outside the six terms of the objective.
+
+| Updates | Total | Feature | Shape | Region | Scene | Retention | Conditional | Release |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 10.37936 | 0.21106 | 1.78991 | 0.02310 | 4.17442 | 0.49985 | 3.68101 | 0.00000 |
+| 1024 | 9.19538 | 0.16841 | 1.71140 | 0.01059 | 4.19832 | 0.27108 | 2.83558 | 0.57608 |
+| 4096 | 9.07910 | 0.16733 | 1.67736 | 0.00994 | 4.20061 | 0.23837 | 2.78550 | 0.93046 |
+| 8192 | 9.02420 | 0.16483 | 1.66972 | 0.00993 | 4.18292 | 0.23668 | 2.76012 | 1.27440 |
+
+The normal criterion selected 8,192. Fitting took 76.28 s with 2.62 GB peak allocation. At the fitted weights, conditional likelihood reached both queries, shape reached both queries and the scene, and the region target reached the scene and region projection. Changing the withheld local code did not affect reference surprise, retention, region context or predicted features. Center and scene input interventions separately left the other explicit predictor unchanged. The encoder can carry indirect context.
+
+| Normal observations | STU 201 | CUDAL 34 |
+| --- | ---: | ---: |
+| Matched points | 53,574 | 19,594 |
+| Zero probabilities on true later IDs with the original set | 107,116 / 214,296 | 36,596 / 78,376 |
+| Zero probabilities with the fitted center or product | 0 | 0 |
+| Actual fraction retained | 0.50015 | 0.53307 |
+| Retention estimate | 0.53729 | 0.55246 |
+| Mean posterior mass on that set under the product | 0.60699 | 0.62528 |
+| Retention Brier, linear | 0.23490 | 0.23900 |
+| Retention Brier, fitted | 0.23668 | 0.24085 |
+| ID log loss, scene | 4.18292 | 4.29617 |
+| ID log loss, center with constant retention | 3.45539 | 3.43122 |
+| ID log loss, fitted center | 3.42564 | 3.41503 |
+| ID log loss, product | 3.88572 | 3.93258 |
+| Shape log loss, original set | 1.83322 | 2.89468 |
+| Shape log loss, constant retention | 1.67923 | 2.52385 |
+| Shape log loss, fitted | 1.66972 | 2.51948 |
+
+Differences subtract the second loss from the first. Negative values favor the first forecast. The 95% intervals resample four consecutive file pairs as one block. Shape uses all normal centers. ID and set comparisons use the registered pairs.
+
+| Comparison | STU 201 | CUDAL 34 |
+| --- | ---: | ---: |
+| retention brier vs constant brier | −0.01438 [−0.01657, −0.01225] | −0.00805 [−0.01151, −0.00459] |
+| retention brier vs linear brier | 0.00177 [0.00079, 0.00270] | 0.00185 [0.00095, 0.00281] |
+| center identity vs constant identity | −0.02975 [−0.03445, −0.02521] | −0.01620 [−0.02355, −0.00896] |
+| center identity vs scene identity | −0.75728 [−0.81839, −0.69283] | −0.88115 [−0.94246, −0.82019] |
+| product identity vs center identity | 0.46008 [0.40773, 0.52056] | 0.51755 [0.46251, 0.57844] |
+| product identity vs scene identity | −0.29719 [−0.35012, −0.23452] | −0.36359 [−0.45369, −0.28090] |
+| product set vs center set | −0.00495 [−0.03578, 0.02614] | −0.01104 [−0.02901, 0.00794] |
+| product set vs scene set | −0.80492 [−0.84903, −0.75465] | −0.88675 [−0.94444, −0.82991] |
+| shape vs constant | −0.00951 [−0.01163, −0.00720] | −0.00437 [−0.00612, −0.00246] |
+| shape vs fixed-set | −0.16350 [−0.17922, −0.14837] | −0.37519 [−0.39472, −0.35686] |
+
+**Keep the conditional forecast evidence. Discard the product claim.** A center query can predict an individual later row better than the scene and the constant-retention model. The prior-adjusted product is considerably less accurate than the center, even when performance on the observed set looks similar. A smaller linear model predicts the retained fraction better. Much of the gain in local code prediction already occurs at constant retention. An ability to cover more plausible normal alternatives does not establish that suppressing evidence against the current set is safe.
+
+### Does better prediction rescue strict alarms?
+
+The following exposed development comparisons use the same 18,896,229 inliers and 8,450 unknowns on 14 drives. Detection uses the separately calibrated E, C and L distributions. The last column uses a cutoff from STU 201 on 2,304,711 normal returns.
+
+| Model | AP | AUROC | FPR95 | 0.01% hits / objects | 0.1% | 1% | Normal cutoff TP / FP |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| paper | 45.6691 | 98.8034 | 5.3612 | 3,556 / 105 | 5,380 / 149 | 7,462 / 220 | 6,982 / 97,695 |
+| additive | 48.2351 | 98.8069 | 5.3561 | 3,783 / 117 | 5,404 / 158 | 7,463 / 221 | 6,993 / 99,112 |
+| context | 49.6953 | 98.8005 | 5.3307 | 3,760 / 114 | 5,502 / 158 | 7,443 / 217 | 6,963 / 94,825 |
+| shared | 49.4693 | 98.8638 | 5.0225 | 3,679 / 111 | 5,515 / 157 | 7,507 / 212 | 6,990 / 94,555 |
+| retention-hard | 48.4078 | 98.8196 | 5.2753 | 3,433 / 109 | 5,449 / 157 | 7,452 / 216 | 6,947 / 96,347 |
+| retention-max | 46.8138 | 98.8220 | 5.2382 | 3,531 / 102 | 5,426 / 152 | 7,466 / 216 | 6,965 / 93,845 |
+| retention | 48.4650 | 98.8581 | 4.9921 | 3,459 / 103 | 5,480 / 153 | 7,478 / 213 | 6,943 / 94,860 |
+| constant | 48.6666 | 98.8572 | 5.0009 | 3,499 / 103 | 5,489 / 153 | 7,477 / 213 | 6,944 / 94,917 |
+| fixed-set | 48.8285 | 98.8585 | 4.9740 | 3,697 / 106 | 5,558 / 154 | 7,486 / 213 | 6,961 / 95,405 |
+
+| Contrast | AP change | Strict point recall change | Strict object recall change | Points gained / lost | Objects gained / lost |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| retention vs paper | 2.80 [0.55, 7.80] | −1.15 [−6.78, 3.13] | −0.73 [−6.25, 2.91] | 268 / 365 | 6 / 8 |
+| retention vs additive | 0.23 [−1.93, 4.82] | −3.83 [−7.92, −0.18] | −5.13 [−10.72, −2.41] | 152 / 476 | 1 / 15 |
+| retention vs context | −1.23 [−3.20, 1.49] | −3.56 [−9.56, 0.14] | −4.03 [−9.96, −0.71] | 144 / 445 | 2 / 13 |
+| retention vs shared | −1.00 [−3.62, 0.21] | −2.60 [−9.79, 0.64] | −2.93 [−9.90, 0.82] | 125 / 345 | 2 / 10 |
+| retention vs constant | −0.20 [−0.44, 0.06] | −0.47 [−1.80, 0.53] | 0.00 [−1.71, 1.07] | 4 / 44 | 0 / 0 |
+| retention vs fixed-set | −0.36 [−1.50, 1.53] | −2.82 [−7.95, 0.18] | −1.10 [−5.29, 1.38] | 88 / 326 | 3 / 6 |
+| retention vs retention-hard | 0.06 [−0.38, 0.34] | 0.31 [−0.40, 0.93] | −2.20 [−4.05, 0.31] | 117 / 91 | 0 / 6 |
+| constant vs fixed-set | −0.16 [−1.15, 1.55] | −2.34 [−6.68, 0.34] | −1.10 [−5.35, 1.57] | 94 / 292 | 3 / 6 |
+| retention-max vs paper | 1.14 [−0.55, 4.55] | −0.30 [−1.66, 2.39] | −1.10 [−3.58, 1.17] | 105 / 130 | 1 / 4 |
+| retention-hard vs retention-max | 1.59 [0.33, 3.89] | −1.16 [−7.49, 2.57] | 2.56 [−3.85, 5.14] | 195 / 293 | 8 / 1 |
+
+Unchanged STU cutoffs on the 2,828,996 known observations of drive 34 give the following errors. The macro rate gives equal weight to each present class.
+
+| Model | STU threshold | Alarms | All known | Macro | Host correct | Host wrong |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| paper | 3.38604 | 1,160 | 0.04100% | 0.46190% | 0.00340% | 0.14693% |
+| additive | 3.39970 | 1,363 | 0.04818% | 0.48104% | 0.00762% | 0.16244% |
+| context | 3.41131 | 1,393 | 0.04924% | 0.31690% | 0.00695% | 0.16838% |
+| shared | 3.43167 | 1,294 | 0.04574% | 0.30669% | 0.00551% | 0.15907% |
+| retention-hard | 3.42623 | 1,448 | 0.05118% | 0.56208% | 0.00589% | 0.17877% |
+| retention-max | 3.40461 | 1,226 | 0.04334% | 0.44761% | 0.00311% | 0.15664% |
+| retention | 3.42007 | 1,390 | 0.04913% | 0.55967% | 0.00570% | 0.17148% |
+| constant | 3.42044 | 1,393 | 0.04924% | 0.56062% | 0.00580% | 0.17162% |
+| fixed-set | 3.42469 | 1,382 | 0.04885% | 0.43284% | 0.00762% | 0.16500% |
+
+The primary model recovers 268 strict returns and loses 365 relative to SERVE. Allowing the posterior to put weight outside the inherited set costs 238 net strict hits relative to the fixed-set comparison. Holding retention constant recovers 40 net hits while detecting the same objects. On the normal transfer panel the primary model raises 230 more false alerts than SERVE and 8 more than the fixed-set control. This supports proceeding with the registered full evaluation without promoting the new forecast to an anomaly decision. Development took 393 s elapsed including startup and calibration, with 1.92 GB peak allocation.
