@@ -1,5 +1,11 @@
 # ATGFormer
 
+## Destination and current transition
+
+A single scan of native returns should enter a trainable point Transformer and leave as one scalar per return. Appearance and geometry describe observations at different levels of the same representation. A template is a learned reference for possible normal observations. It must be possible for a template to explain appearance yet fail to explain spatial structure. These roles need no separate alarm decisions. The goal is a joint model whose output is learned through its own deployed graph. A better frozen readout is useful evidence, but is insufficient for this goal.
+
+The [current conversion](#learning-one-scalar-from-points) moves the final decision into the network. It is an intermediate experiment. A model with inherited distance features, hard support relations or a lookup of the original local codes still contains design choices that must be tested for replacement. Do not count a fixed detector plus a residual, three subdetectors under a learned vote, more parameters alone, or an auxiliary loss on an unchanged final score as completion.
+
 ## Which ability must transfer?
 
 A convincing car prediction and a familiar local shape can still occur on an unknown object. Conversely, an unusual view of an ordinary car, even one misclassified as a truck, is a negative. The target is true membership in the known categories. STU raw label 2 marks an unknown, 0 is ignored and every other valid nonzero code is an inlier. Some inliers lack a fine semantic category. Neither host confidence, context plausibility nor agreement between two branch labels defines membership.
@@ -229,3 +235,27 @@ d=\gamma+v_{\rm out},\quad C=C_J-\log d,\quad
 L=\log b_L(k)-\log\left(\ell_J+\frac{v_{\rm out}}{d}(\ell_{\bar J}-\ell_J)\right).$$
 
 At zero updates the correction to each inherited term is exactly zero under the original FP32 reductions. In a calculation on 2,048 real training returns, the two-set formula matched a direct dense prior quotient within $1.34\times10^{-15}$ in FP64 at both limiting masses and at intermediate values. This identity does not establish that multiplying the two fitted forecasts is appropriate. The combined forecast must be compared with the center and scene separately.
+
+## Learning one scalar from points
+
+### What can be initialized exactly?
+
+Retain the semantic encoder weights and the two native views, then allow both backward passes to update one shared encoder. The point features, learned shape residual, semantic probabilities, neighboring cell observations and continuous support measurements enter one value projection. The measurements include absolute distances to learnable keys in three spaces, feature prediction error, the scene probability of the measured set, and its support for a local observation. The scalar inputs have learned offsets and widths. A dense maxout projection maps the entire token to three value channels. The channels need no assigned meaning after conversion. No old alarm, teacher score or sum of branch decisions is an input.
+
+Both spatial layers use all nine edge addresses. In each channel let $u_i$ denote the token, $x_j$ the neighbor value and $b_{ij}$ a sum of [rank embeddings](docs/related.md#spatial-order-as-an-initialization-for-attention). Compute
+
+$$
+l_{ij}=\frac{Q(u_i)^\top K(u_j)}{\sqrt{16}}+b_{ij},\qquad
+w_{ij}=l_{ij}+\frac{1-\sum_k l_{ik}}{9},\qquad
+x'_i=\sum_j w_{ij}x_j.
+$$
+
+The conversion writes the historical ranks into embedding weights. Content can attend outside the inherited support from the first update. Two learned affine projections of the scan quartiles give offsets and widths, followed by one learned scalar projection. At initialization the same decoder can realize either the paper or the fixed additive control by changing a single tensor. Neither mode is a runtime switch. We must verify both on raw data.
+
+### Which parts remain transitional?
+
+An inherited kernel and a learned computation are different claims. The current graph still constructs the eight measurements, uses a discrete choice of semantic view, nearest reference addresses, local codes and cell widths. The relation features include fixed 1 m and 0.25 m radii and a predicted class comparison. The graph also carries a fixed residual precision, prior frequencies, scan quartile locations and a nine-return neighbor list. The gradients through selected values cannot differentiate a switch of address or rank. Even a successful update does not remove these choices. The next simplification should remove dependence on special-purpose measurements and support relations, controlling for the information, capacity and initialization lost in doing so.
+
+### Can real observations train the score?
+
+An unlabeled energy level is not identified by class cross-entropy alone. Its common offset cancels in a softmax over known categories. Test whether a higher score can predict the loss of a normal explanation at a registered later observation of the same physical area. Use the fraction of four later rows outside the first set. Measure the change of a physical directional moment independently of all embeddings. Range and actual category can affect both outcomes and must be controlled during this analysis. These observations do not make a changing normal return an unknown. They also exclude unmatched returns and moving objects. A model may get better at predicting change and worse at detecting unknowns. Keep the tests separate.

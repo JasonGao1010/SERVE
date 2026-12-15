@@ -148,6 +148,16 @@ done
 python study.py retention-full
 ```
 
+## Single energy on native returns
+
+The previous frozen controls use `FrozenATG`. The trainable model uses `ATGFormer` in [train.py](train.py). Both initial states require the recovered assets, including `assets/host.pt` and `assets/runs/atg/initial.pt`. The comparisons require the original native scores, development traces, 32-file operating thresholds, and normal repeat samples.
+
+```bash
+python train.py initialize-energy
+python study.py inherit-energy
+python study.py energy-signal
+```
+
 ## Provenance and scope
 
 The Git repositories exclude the original initializer, intermediate and final checkpoints. The retained semantic parameters were extracted from the original detector. The other active parameters were reconstructed from historical training code, records and normal scans. Original and reconstructed checkpoint byte identities differ. The detector path includes a constructor dependency on the initializer, even though its state is replaced by the final checkpoint.

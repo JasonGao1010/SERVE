@@ -1,8 +1,7 @@
 """ATGFormer for single-scan LiDAR anomaly segmentation.
 
-Frozen sensor and normal measurements retain SERVE precision and tie rules.
-The trainable network predicts the center, reference identities and local shape
-from surrounding cells. A second prediction reveals just the opposite stream.
+ATGFormer learns a single energy on native returns. FrozenATG and the
+fixed-measurement experiments provide the matched scientific controls.
 """
 
 import argparse
@@ -19,6 +18,7 @@ import torch
 from scipy.spatial.distance import cdist
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 import prepare as p
 from spatial import (
@@ -685,7 +685,11 @@ class Scene(nn.Module):
 
     def __init__(self, channels):
         super().__init__()
-        self.region = RegionAttention()
+        if channels:
+            self.region = RegionAttention()
+            self.register_buffer(
+                "quantiles", torch.zeros(channels, 4, dtype=torch.float64)
+            )
         self.stem = nn.Linear(41, 64)
         self.scene = nn.Linear(64, NREF)
         self.ridge = nn.Parameter(torch.zeros(40, 112))
@@ -694,7 +698,6 @@ class Scene(nn.Module):
         self.register_buffer("prior", torch.zeros(4, NREF))
         self.register_buffer("local_prior", torch.zeros(4, 76))
         self.register_buffer("local_table", torch.zeros(4, NREF, 76))
-        self.register_buffer("quantiles", torch.zeros(channels, 4, dtype=torch.float64))
         # The shared scene projection gives each face token a meaningful basis.
         # Distinct positions retain the signed direction and the cell width.
         self.position = nn.Parameter(torch.eye(12, 64))
@@ -1223,7 +1226,7 @@ def load_model(path):
     return model["sensor"], network.cuda().eval(), model["readout"]
 
 
-class ATGFormer:
+class FrozenATG:
     """Deployable detector. The host and sensor are frozen in this experiment."""
 
     def __init__(self, path):
@@ -1252,6 +1255,400 @@ class ATGFormer:
             trace.update(data)
             trace.update(slots=slots, space=space, interaction=interaction, score=score)
         return result
+
+
+ENERGY = INITIAL.parent / "energy"
+
+
+def retain_memory(function, *inputs):
+    """Checkpoint complete views and large sets of queries only during learning."""
+    if torch.is_grad_enabled():
+        return checkpoint(
+            function, *inputs, use_reentrant=False, preserve_rng_state=True
+        )
+    return function(*inputs)
+
+
+def cell_tokens(xyz, probability, width):
+    """Propagate gradients from occupied neighboring cells to all contributing returns.
+
+    Geometry fixes only the sparse incidence. Reduce sorted native rows in FP64,
+    one vote per occupied cell, then expose both the means and all six face tokens.
+    """
+    cell = np.floor(xyz / width).astype(np.int64)
+    cell -= cell.min(0) - 1
+    shape = tuple(cell.max(0) + 2)
+    keys, back, counts = np.unique(
+        np.ravel_multi_index(cell.T, shape), return_inverse=True, return_counts=True
+    )
+    stride = np.array([shape[1] * shape[2], shape[2], 1])
+    target = keys[:, None] + np.column_stack((-stride, stride)).ravel()
+    row = np.searchsorted(keys, target).clip(max=len(keys) - 1)
+    device = probability.device
+    order = torch.as_tensor(back.argsort(kind="stable"), device=device)
+    sizes = torch.as_tensor(counts, device=device)
+    means = torch.segment_reduce(probability[order].double(), "mean", lengths=sizes)
+    used = torch.as_tensor(keys[row] == target, device=device)
+    tokens = means[torch.as_tensor(row, device=device)] * used.unsqueeze(-1)
+    n = used.sum(1, keepdim=True)
+    design = torch.cat((tokens.sum(1) / n.clamp_min(1), n.double() / 6), 1)
+    tokens = torch.cat((tokens.float(), used.unsqueeze(-1)), 2)
+    return design.float(), tokens, torch.as_tensor(back, device=device)
+
+
+@torch.no_grad()
+def nearest_rows(x, keys, k):
+    """Only the addresses are discrete. Values are recomputed in the live graph."""
+    distance = torch.cdist(x, keys, compute_mode="donot_use_mm_for_euclid_dist")
+    if k == 1:
+        return distance.argmin(1, keepdim=True)
+    return torch.argsort(distance, dim=1, stable=True)[:, :k].contiguous()
+
+
+class ReferenceKeys(nn.Module):
+    """Continuous keys for a normal measurement, its projections and local code."""
+
+    def __init__(self, source):
+        super().__init__()
+        for name, key in (
+            ("appearance", "appearance_memory.bank"),
+            ("geometry", "geometry_memory.bank"),
+            ("joint", "joint_memory.bank"),
+            ("a_metric", "appearance_memory.metric"),
+            ("g_metric", "geometry_memory.metric"),
+            ("projection", "joint_memory.transform"),
+        ):
+            self.register_parameter(name, nn.Parameter(source[key].clone()))
+        self.register_buffer("mean", source["joint_memory.center"])
+        self.register_buffer("scale", source["joint_memory.scale"])
+        count = int(source["fine_support.count"])
+        self.codes = nn.Parameter(source["fine_support.centers"][:count].clone())
+
+    def forward(self, a, b, g, joint, local):
+        # Euclidean support in whitened coordinates. The two appearance
+        # measurements must approach the same prototype, so their mean and
+        # half-difference give the RMS radius without conflating the views.
+        a, b, g = (F.normalize(v.double(), dim=1) for v in (a, b, g))
+        mid = ((a + b) * 0.5) @ self.a_metric
+        diff = ((a - b) * 0.5) @ self.a_metric
+        query = g @ self.g_metric
+        x = ((joint.double() - self.mean) / self.scale) @ self.projection
+        ia = nearest_rows(mid, self.appearance, 4)[:, -1]
+        ig = nearest_rows(query, self.geometry, 1)[:, 0]
+        ids = nearest_rows(x, self.joint, 4)
+        code = nearest_rows(local, self.codes, 1)[:, 0]
+        return (
+            torch.cat((mid - self.appearance[ia], diff), 1).norm(dim=1),
+            (query - self.geometry[ig]).norm(dim=1),
+            (x - self.joint[ids[:, 0]]).norm(dim=1),
+            ids,
+            code,
+        )
+
+
+class PointContext(Scene):
+    """A single cross-attention query predicts a normal center and its shape."""
+
+    def __init__(self, source, codes):
+        super().__init__(0)
+        with torch.no_grad():
+            for name, v in self.state_dict().items():
+                v.copy_(source[name])
+        # Keys and values are independently learnable after the exact conversion.
+        self.rows = nn.Parameter(self.rows)
+        self.emission = nn.Parameter(torch.zeros(112, codes))
+
+    def law(self):
+        base = self.local_table[:, :, : self.emission.shape[1]]
+        before = base.log()
+        ratio = (before + self.rows @ self.emission).log_softmax(
+            -1
+        ) - before.log_softmax(-1)
+        return base * ratio.exp()
+
+    def forward(self, data, expected, law):
+        band, _, _, prior, logits = self.scene_distribution(data)
+        ids = data["reference_ids"]
+        shape = law[band[:, None], ids, data["local"][:, None]]
+        center = logits.softmax(1) @ self.rows
+        z = self.explain(data, expected, band, prior, logits, center, shape=shape)
+        return torch.stack([z[k] for k in MEASUREMENTS[:3]], 1)
+
+
+class RankAttention(nn.Module):
+    """Affine attention on the native nine-return graph.
+
+    Content logits are augmented by learned embeddings of relative rank. For
+    each positional basis the address is (support size, rank in support).
+    All edges participate. Projecting weights onto sum=1 preserves a constant
+    value and permits signed contrasts and exactly sparse initial attention.
+    """
+
+    def __init__(self, width):
+        super().__init__()
+        self.query = nn.Linear(width, 3 * 16, bias=False)
+        self.key = nn.Linear(width, 3 * 16, bias=False)
+        self.position = nn.Parameter(torch.zeros(3, 4, 10, 9, dtype=torch.float64))
+
+    @torch.no_grad()
+    def initialize(self, addresses):
+        self.query.weight.zero_()
+        self.key.weight.zero_()
+        for h, (group, high) in enumerate(addresses):
+            # The prior is written once into a table of trainable positional
+            # embeddings. There is no median or dilation in the forward pass.
+            self.key.weight[16 * h : 16 * (h + 1), 40 * h : 40 * h + 16] = torch.eye(16)
+            for n in range(1, 10):
+                for r in (0, 1):
+                    k = n - 1 if high else (n - 1 + r) // 2
+                    self.position[h, group, n, k] += 0.5
+
+    def aggregate(self, values, included, q, k):
+        order = values.argsort(dim=1, stable=True)
+        # Determine each edge's rank, independently in every head and basis.
+        mask = included[:, :, None, :].expand(-1, -1, 3, -1)
+        ranked = mask.gather(1, order[:, :, :, None].expand_as(mask))
+        rank = ranked.long().cumsum(1)
+        size = rank[:, -1:]
+        address = size * 9 + (rank - 1).clamp_min(0)
+        index = torch.arange(12, device=address.device).view(1, 1, 3, 4)
+        bias = (self.position.flatten()[90 * index + address] * ranked).sum(-1)
+        logits = (q[:, None] * k).sum(-1) / 4
+        weight = bias + logits.gather(1, order).double()
+        weight = weight + (1 - weight.sum(1, keepdim=True)) / weight.shape[1]
+        return (weight * values.gather(1, order)).sum(1)
+
+    def forward(self, tokens, x, ids, basis):
+        q, k = [op(tokens).view(-1, 3, 16) for op in (self.query, self.key)]
+        return torch.cat(
+            [
+                retain_memory(self.aggregate, x[index], m, query, k[index])
+                for index, m, query in zip(
+                    ids.split(CHUNK), basis.split(CHUNK), q.split(CHUNK)
+                )
+            ]
+        )
+
+
+class EnergyDecoder(nn.Module):
+    """Dense maxout values and two multihead updates over the same point tokens."""
+
+    def __init__(self, source, scene, *, additive):
+        super().__init__()
+        fp = torch.float64
+        q = source["score_quantiles"]
+        limits = torch.cat(
+            (q[:3], source["fine_quantiles"][None], q[3:], scene["quantiles"][:3])
+        )
+        self.offset = nn.Parameter(torch.cat((limits[:2, 1], limits[2:, 3])))
+        self.width = nn.Parameter(limits[:, 2] - limits[:, 0])
+        self.register_buffer("knots", source["range_centers"])
+        self.radial = nn.Parameter(torch.ones(len(self.knots), 3, dtype=fp))
+        # Encoder, local shape, semantics, context and continuous discrepancies.
+        width = 112 + 24 + 19 + 40 + 18
+        self.value = nn.Linear(width, 9, dtype=fp)
+        self.attention = nn.ModuleList([RankAttention(width) for _ in range(2)])
+        self.norm = nn.Linear(9, 6, dtype=fp)
+        self.project = nn.Linear(3, 1, dtype=fp)
+        self.initialize(source, additive)
+
+    @torch.no_grad()
+    def initialize(self, source, additive):
+        self.radial[:, 0].copy_(source["range_scales"])
+        self.value.weight.zero_()
+        self.value.bias.zero_()
+        w = self.value.weight.view(3, 3, -1)
+        w[0, :, :2] = 1
+        w[1, 0, 4] = 1
+        w[1, 1:, 5] = 1
+        w[2, :, 6] = 1
+        w[2, :, 7:10] = 1 if additive else torch.eye(3)
+        self.attention[0].initialize(((1, False), (0, False), (2, False)))
+        self.attention[1].initialize(((3, True), (0, False), (0, False)))
+        self.norm.weight.zero_()
+        self.norm.bias.zero_()
+        self.norm.weight[0, 3] = 1
+        self.norm.weight[3, 6] = 1
+        self.norm.weight[3, 0] = -1
+        self.norm.bias[4:] = 1
+        self.project.weight.fill_(1)
+        self.project.bias.zero_()
+
+    def tokenize(self, raw, contextual, observed):
+        # Preserve the native precision of each observation at conversion.
+        width = self.width.clamp_min(1e-12)
+        left = (raw - self.offset[:5]) / width[:5]
+        right = (contextual - self.offset[5:].float()) / width[5:].float()
+        v = torch.cat((left, right.double()), 1)
+        return torch.cat((v[:, :2], v.clamp(0, 1), v.asinh(), observed.double()), 1)
+
+    def forward(self, tokens, ids, basis, distance, trace=None):
+        x = self.value(tokens).reshape(-1, 3, 3).amax(-1)
+        d = distance.clamp(self.knots[0], self.knots[-1])
+        hi = torch.searchsorted(self.knots, d).clamp(1, len(self.knots) - 1)
+        lo = hi - 1
+        fraction = (d - self.knots[lo]) / (self.knots[hi] - self.knots[lo])
+        scale = torch.lerp(self.radial[lo], self.radial[hi], fraction[:, None])
+        x = x / scale.clamp_min(1e-12)
+        content = F.layer_norm(tokens.float(), (tokens.shape[1],))
+        for layer in self.attention:
+            x = layer(content, x, ids, basis)
+        stats = torch.quantile(x, x.new_tensor([0.25, 0.50, 0.75]), dim=0)
+        shift, scale = self.norm(stats.flatten()).chunk(2)
+        x = (x - shift) / scale.clamp_min(1e-12)
+        if trace is not None:
+            trace["latent"] = x
+        return self.project(x).squeeze(1).float()
+
+
+class ATGFormer(nn.Module):
+    """A simultaneous fit from native XYZI to a scalar energy per return.
+
+    The inherited encoder is kept in evaluation mode for deterministic
+    serialization, stochastic depth and normalization. Its parameters receive
+    gradients. Retrieval and local code addresses, spatial cell membership,
+    semantic routing, view selection and ranks are piecewise constant.
+    """
+
+    def __init__(self, *, additive):
+        super().__init__()
+        seed = torch.load(INITIAL, map_location="cpu", weights_only=True)
+        w, scene = seed["sensor"], seed["network"]
+        self.encoder = Sensor(p.FrozenHost(), w).requires_grad_(True)
+        for k in (
+            "geometry_weight",
+            "fine_centers",
+            "fine_local_weight",
+            "view_affine",
+        ):
+            setattr(self.encoder, k, nn.Parameter(getattr(self.encoder, k)))
+        self.references = ReferenceKeys(w)
+        self.context = PointContext(scene, int(w["fine_support.count"]))
+        self.decoder = EnergyDecoder(w, scene, additive=additive)
+        self.cuda().eval()
+
+    @classmethod
+    @torch.inference_mode(False)
+    def load(cls, path):
+        model = cls(additive=False)
+        model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+        return model
+
+    def encode(self, points):
+        sample = p.to_device(p.voxelize(points), "cuda")
+        enc = self.encoder
+        a, e, context, g1, s = retain_memory(enc.view, sample, slice(None))
+        b, f, other, g2, t = retain_memory(
+            enc.view, p.complementary_view(sample), slice(None)
+        )
+        use = p.semantic_ambiguity(f) < p.semantic_ambiguity(e)
+        energy = torch.where(use[:, None], f, e)
+        g = 0.5 * (F.normalize(g1, dim=1) + F.normalize(g2, dim=1))
+        orbit = 0.5 * (context[:, :468] + other[:, :468])
+        g = g + (enc.orbit(orbit) + g @ enc.geometry_weight)
+        local = 0.5 * (
+            F.normalize(enc.local(s), dim=1).double()
+            + F.normalize(enc.local(t), dim=1).double()
+        )
+        features = torch.cat((F.normalize(a, dim=1), F.normalize(g, dim=1)), 1)
+        support = []
+        for x, y, z, h, c in zip(*(v.split(CHUNK) for v in (a, b, g, features, local))):
+            diff = enc.scene_a(h[:, :48] * math.sqrt(48)) - enc.scene_g(
+                h[:, 48:] * math.sqrt(64)
+            )
+            support.append(self.references(x, y, z, torch.cat((h, diff), 1), c))
+        radius, gd, jd, ids, codes = [torch.cat(part) for part in zip(*support)]
+        raw = torch.stack(
+            (
+                p.semantic_ambiguity(energy),
+                radius * enc.view_affine[0] + enc.view_affine[1],
+                gd,
+                retain_memory(enc.scale_error, context, g),
+                jd,
+            ),
+            1,
+        )
+        data = dict(
+            feature=features,
+            reference_ids=ids,
+            local=codes,
+            range=sample["xyzi"][:, :3].norm(dim=1),
+        )
+        return energy, local, raw, data
+
+    def forward(self, points, *, trace=None):
+        """One unpadded scan. Point identities and all neighbors precede supervision."""
+        energy, local, raw, data = self.encode(points)
+        probability = torch.softmax(-energy, dim=1)
+        semantic = energy.argmin(1)
+        space = Neighborhood(points[:, :3], semantic.detach().cpu().numpy())
+        cells = [cell_tokens(points[:, :3], probability, w) for w in (0.75, 2.25)]
+        data["context"] = torch.cat([mean[back] for mean, _, back in cells], 1)
+        expected = data["context"] @ self.context.ridge + self.context.bias
+        law = self.context.law()
+        results = []
+        for start in range(0, len(points), CHUNK):
+            i = slice(start, start + CHUNK)
+            batch = {k: v[i] for k, v in data.items()}
+            batch["tokens"] = torch.cat(
+                [tokens[back[i]] for _, tokens, back in cells], 1
+            )
+            results.append(retain_memory(self.context, batch, expected[i], law))
+        contextual = torch.cat(results)
+        if trace is not None:
+            trace.update(
+                data, energy=energy, code=local, raw=raw, contextual=contextual
+            )
+        shape = local - self.references.codes[data["local"]]
+        observed = torch.cat(
+            (data["feature"], shape.float(), probability, data["context"]), 1
+        )
+        tokens = self.decoder.tokenize(raw, contextual, observed)
+        graph = [
+            torch.as_tensor(v, device=energy.device)
+            for v in (
+                space.ids,
+                np.stack(
+                    (
+                        space.ids == space.ids[:, :1],
+                        space.local,
+                        space.same,
+                        space.metric <= 0.25,
+                    ),
+                    2,
+                ),
+                space.distance,
+            )
+        ]
+        return self.decoder(tokens, *graph, trace)
+
+    @torch.inference_mode()
+    def predict(self, xyzi, *, trace=None):
+        slots = p.decode(xyzi)
+        result = np.zeros(len(xyzi), np.float32)
+        if len(slots):
+            result[slots] = self(xyzi[slots], trace=trace).cpu().numpy()
+        if trace is not None:
+            trace["slots"] = slots
+        return result
+
+
+def initialize_energy():
+    ENERGY.mkdir(exist_ok=True)
+    for additive, name in ((False, "reference"), (True, "initial")):
+        path = ENERGY / f"{name}.pt"
+        if path.exists():
+            raise FileExistsError(path)
+        model = ATGFormer(additive=additive)
+        disk_save(model.state_dict(), path)
+        print(
+            name,
+            {
+                k: sum(p.numel() for p in module.parameters() if p.requires_grad)
+                for k, module in model.named_children()
+            },
+        )
+        del model
 
 
 OBSERVATIONS = INITIAL.parent / "normal"
@@ -2311,6 +2708,136 @@ def aligned_repeats(part, data):
 
 
 @torch.no_grad()
+def energy_data(part):
+    """Fix normal targets before training. Only measured identities and labels enter."""
+    pairs = repeat_observations(part)
+    names = ("frame", "slot", "label", "reference_ids", "range")
+    batches = [obs["data"] for _, obs in normal_observations(part)]
+    current = {k: torch.cat([b[k] for b in batches])[pairs["index"]] for k in names}
+    for key in ("frame", "slot"):
+        torch.testing.assert_close(current[key], pairs[key], atol=0, rtol=0)
+    retained = (
+        current["reference_ids"][:, :, None] == pairs["next_reference_ids"][:, None]
+    ).any(1)
+    current["change"] = 1 - retained.double().mean(1)
+    # Trace-one direction moments are positive semidefinite. Their squared
+    # Frobenius distance divided by two is in [0,1].
+    current["motion"] = (pairs["after"] - pairs["before"]).square().sum(1) * 0.5
+    if not torch.all((current["motion"] >= 0) & (current["motion"] <= 1)):
+        raise ValueError("Impossible surface discrepancy")
+    current["block"] = pairs["block"]
+    current["label"] = current["label"].long()
+    if current["label"].min() < 0:
+        raise ValueError("Unmapped query")
+    seq = normal_partitions()[part][0][0]
+    frames, counts = current["frame"].unique_consecutive(return_counts=True)
+    samples = {}
+    i = 0
+    for frame, n in zip(frames.tolist(), counts.tolist()):
+        samples[seq, frame] = {k: v[i : i + n] for k, v in current.items()}
+        i += n
+    if len(samples) != len(frames):
+        raise ValueError("Repeated nonconsecutive frame")
+    return samples
+
+
+def energy_scan(key, batch):
+    """The encoder sees the full scan, including unlabeled and out-of-range returns."""
+    points, slots, labels, *_ = p.normal_scan(*key)
+    selected = batch["slot"].numpy()
+    idx = np.searchsorted(slots, selected)
+    np.testing.assert_array_equal(slots[idx], selected)
+    np.testing.assert_array_equal(labels[idx], batch["label"].numpy())
+    return points, torch.as_tensor(idx, device="cuda")
+
+
+def energy_design(labels, distance):
+    """Control for class and range in the normal loss only."""
+    r = torch.log1p(distance.double())
+    return torch.cat(
+        (
+            torch.ones_like(r[:, None]),
+            r[:, None],
+            F.one_hot(labels, p.CLASSES).double(),
+        ),
+        1,
+    )
+
+
+def energy_link(data, outcome, *, score):
+    """Fit one normal-only logit link. No fitted coefficient enters deployment."""
+    from scipy.optimize import minimize
+    from scipy.special import expit
+
+    x = energy_design(data["label"], data["range"])
+    if score:
+        x = torch.cat((x, data["score"][:, None]), 1)
+    x, y = x.numpy(), data[outcome].numpy()
+
+    def objective(w):
+        z = x @ w
+        diff = np.logaddexp(0, z) - y * z
+        penalty = w.copy()
+        penalty[0] = 0.0
+        return (
+            diff.mean() + 0.5e-5 * (penalty @ penalty),
+            x.T @ (expit(z) - y) / len(y) + 1.0e-5 * penalty,
+        )
+
+    fit = minimize(
+        objective,
+        np.zeros(x.shape[1]),
+        jac=True,
+        method="L-BFGS-B",
+        options=dict(maxiter=500, gtol=1e-9, ftol=1e-14),
+    )
+    if not fit.success or abs(fit.jac).max() > 1e-6:
+        raise RuntimeError(f"Normal link failed: {fit.message}, gradient {fit.jac}")
+    return torch.from_numpy(fit.x)
+
+
+@torch.inference_mode()
+def energy_predictions(model, samples, *, verify=False):
+    parts = []
+    for key, batch in samples.items():
+        points, idx = energy_scan(key, batch)
+        state = {}
+        score = model(points, trace=state)[idx]
+        if verify:
+            torch.testing.assert_close(
+                state["reference_ids"][idx].cpu(),
+                batch["reference_ids"],
+                atol=0,
+                rtol=0,
+            )
+            torch.testing.assert_close(
+                state["range"][idx].cpu(), batch["range"], atol=0, rtol=0
+            )
+        classes = state["energy"][idx].argmin(1).cpu()
+        ce = F.cross_entropy(
+            -state["energy"][idx], batch["label"].cuda(), reduction="none"
+        )
+        parts.append(
+            dict(
+                batch,
+                score=score.double().cpu(),
+                wrong=classes != batch["label"],
+                ce=ce.cpu(),
+            )
+        )
+        del state
+    return {k: torch.cat([chunk[k] for chunk in parts]) for k in parts[0]}
+
+
+def link_loss(data, outcome, weights):
+    design = energy_design(data["label"], data["range"])
+    logits = design @ weights[: design.shape[1]]
+    if len(weights) > design.shape[1]:
+        logits = logits + weights[-1] * data["score"]
+    return F.binary_cross_entropy_with_logits(logits, data[outcome], reduction="none")
+
+
+@torch.no_grad()
 def initialize_retention():
     """Set units on matched training rows without changing any decision."""
     weights, parent, _ = load_model(INITIAL)
@@ -2707,6 +3234,7 @@ def main():
             "repeats",
             "initialize-shared",
             "initialize-retention",
+            "initialize-energy",
             "retention",
             "joint",
             "score",
@@ -2725,6 +3253,8 @@ def main():
         return collect_normal()
     if args.action == "repeats":
         return collect_repeats()
+    if args.action == "initialize-energy":
+        return initialize_energy()
     if args.action == "initialize-retention":
         return initialize_retention()
     if args.action == "retention":
@@ -2739,7 +3269,7 @@ def main():
         return fit()
     if args.checkpoint is None or args.directory is None:
         parser.error("Scoring requires --checkpoint and --directory")
-    model = ATGFormer(args.checkpoint)
+    model = FrozenATG(args.checkpoint)
     if args.include_parent:
         return score_with_controls(model, args.directory, args.checkpoint)
     p.score_validation(model.predict, args.directory, args.checkpoint)

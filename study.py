@@ -712,7 +712,7 @@ def verify():
     """Compare native outputs in order, with full branch checks on Dev-192."""
     import train
 
-    model = train.ATGFormer(train.INITIAL)
+    model = train.FrozenATG(train.INITIAL)
     directory = train.INITIAL.parent
     OBSERVED.mkdir(exist_ok=True)
     scores = np.load(SERVE / "scores.npy", mmap_mode="r")
@@ -839,7 +839,7 @@ def submission():
             groups[path.parent.parent.name].append((path, row["sha256"]))
     if len(groups) != 51 or sum(map(len, groups.values())) != 14608:
         raise ValueError("Wrong inventory")
-    model = train.ATGFormer(train.INITIAL)
+    model = train.FrozenATG(train.INITIAL)
     result = dict(scans=0, slots=0, returns=0, different=0, members=[])
     start = time.monotonic()
     with ZipFile(archive) as z:
@@ -926,7 +926,7 @@ class ForecastStudy:
         import train
 
         self.output = train.PAIRED
-        self.detector = train.ATGFormer(train.INITIAL)
+        self.detector = train.FrozenATG(train.INITIAL)
         self.initial = self.detector.network
         self.fitted, self.other = [
             load_sensor_match(self.detector, self.output / f"{name}.pt")
@@ -1006,7 +1006,7 @@ class SharedStudy:
         import train
 
         self.output = train.SHARED
-        self.detector = train.ATGFormer(train.INITIAL)
+        self.detector = train.FrozenATG(train.INITIAL)
         self.old = load_sensor_match(self.detector, train.REGIONS / "attention.pt")
         self.shared, self.independent = [
             load_sensor_match(self.detector, self.output / f"{k}.pt")
@@ -1076,7 +1076,7 @@ class RetentionStudy:
         import train
 
         self.output = train.RETENTION
-        self.detector = train.ATGFormer(train.INITIAL)
+        self.detector = train.FrozenATG(train.INITIAL)
         self.context = load_sensor_match(self.detector, train.PAIRED / "aligned.pt")
         self.shared = load_sensor_match(self.detector, train.SHARED / "shared.pt")
         self.net = load_sensor_match(self.detector, self.output / "retention.pt")
@@ -1542,7 +1542,7 @@ def check_extra_controls(directory, study):
     if study is ForecastStudy:
         _, net, _ = train.load_model(directory / "aligned.pt")
     else:
-        model = train.ATGFormer(directory / "shared.pt")
+        model = train.FrozenATG(directory / "shared.pt")
     version = dev_version()
     sections = dict(native_sections())
     for idx, key in enumerate(DEV):
@@ -2062,7 +2062,7 @@ def inherit(directory):
 
     start = time.monotonic()
     path = directory / "initial.pt"
-    model = train.ATGFormer(path)
+    model = train.FrozenATG(path)
     weights, parent, _ = train.load_model(train.INITIAL)
     for k, v in weights.items():
         torch.testing.assert_close(model.sensor.weights[k], v, rtol=0, atol=0)
@@ -3221,6 +3221,141 @@ def directional_study():
     p.write_json(train.REPEATS / "directions.json", result)
 
 
+@torch.inference_mode()
+def energy_parity():
+    """Both initial states run from raw XYZI. Historical traces are outputs only."""
+    import train
+
+    start = time.monotonic()
+    directory = train.ENERGY
+    nets = [
+        train.ATGFormer.load(directory / f"{k}.pt") for k in ("reference", "initial")
+    ]
+    a, b = [net.state_dict() for net in nets]
+    if [k for k in a if not torch.equal(a[k], b[k])] != ["decoder.value.weight"]:
+        raise ValueError("Unexpected difference between the initial states")
+    files = dict(native_sections())
+    thresholds = json.loads((train.PAIRED / "calibration.json").read_text())
+    expected = [
+        np.load(path / "scores.npy", mmap_mode="r") for path in (SERVE, ADDITIVE)
+    ]
+    names = ("paper", "additive")
+    alarms = dict.fromkeys(names, 0)
+    maximum = {}
+    count = 0
+    for n, key in enumerate(DEV, 1):
+        x = np.frombuffer(p.read_bytes(*key), "<f4").reshape(-1, 4)
+        with np.load(SERVE / "dev" / f"{key[0]}-{key[1]}.npz") as old:
+            for name, model, scores in zip(names, nets, expected):
+                trace = {}
+                values = model.predict(x, trace=trace)
+                check_output("point identities", trace["slots"], old["slots"])
+                check_output(
+                    "ordered rows",
+                    trace["reference_ids"].cpu().numpy(),
+                    old["reference_ids"],
+                )
+                check_output(
+                    "classes", trace["energy"].argmin(1).cpu().numpy(), old["semantic"]
+                )
+                for j, k in enumerate(train.MEASUREMENTS[:3]):
+                    check_output(k, trace["contextual"][:, j].cpu().numpy(), old[k])
+                for tensor, keys in (
+                    (
+                        "raw",
+                        (
+                            "ambiguity",
+                            "appearance_radius",
+                            "geometry_distance",
+                            "scale_error",
+                            "joint_distance",
+                        ),
+                    ),
+                    (
+                        "latent",
+                        ("A", "G", "interaction") if name == "paper" else ("A", "G"),
+                    ),
+                ):
+                    for j, k in enumerate(keys):
+                        v = trace[tensor][:, j].cpu().numpy()
+                        maximum[k] = max(
+                            maximum.get(k, 0.0), float(np.abs(v - old[k]).max())
+                        )
+                        np.testing.assert_allclose(
+                            v, old[k], atol=1e-10, rtol=1e-12, err_msg=k
+                        )
+                original = scores[files[key]]
+                check_output(f"{key} {name}", values.view("u4"), original.view("u4"))
+                cutoff = thresholds[name]["threshold"]
+                check_output("alarms", values > cutoff, original > cutoff)
+                alarms[name] += int((values > cutoff).sum())
+                del trace
+            count += len(old["slots"])
+        if n % 16 == 0 or n == 1:
+            print(
+                f"{n}/{len(DEV)} raw scans, {count:,} returns, {time.monotonic() - start:.1f}s",
+                flush=True,
+            )
+    if count != 22825494:
+        raise ValueError("Incomplete live inheritance")
+    result = dict(
+        scans=len(DEV),
+        returns=count,
+        alarms=alarms,
+        max_error=maximum,
+        seconds=time.monotonic() - start,
+        peak_gpu_bytes=torch.cuda.max_memory_allocated(),
+    )
+    p.write_json(directory / "parity.json", result)
+    print(result)
+
+
+def energy_signal():
+    """Can a single normal observation forecast later loss of corroboration?"""
+    import train
+
+    start = time.monotonic()
+    model = train.ATGFormer.load(train.ENERGY / "initial.pt")
+    result = {}
+    for part in ("train", "selection", "transfer"):
+        d = train.energy_predictions(model, train.energy_data(part), verify=True)
+        if part == "train":
+            fitted = {
+                outcome: [
+                    train.energy_link(d, outcome, score=use) for use in (False, True)
+                ]
+                for outcome in ("change", "motion")
+            }
+            result["links"] = {
+                k: [w.tolist() for w in pair] for k, pair in fitted.items()
+            }
+        block = d["block"].numpy()
+        compare = block_interval(block)
+        table = dict(
+            observed=len(block), wrong=int(d["wrong"].sum()), ce=float(d["ce"].mean())
+        )
+        for key, weights in fitted.items():
+            base, full = [train.link_loss(d, key, w).numpy() for w in weights]
+            v = d["score"]
+            low, high = torch.quantile(v, v.new_tensor([0.1, 0.9]))
+            table[key] = dict(
+                slope=float(weights[1][-1]),
+                overall=float(d[key].mean()),
+                low=float(d[key][v <= low].mean()),
+                high=float(d[key][v >= high].mean()),
+                base=float(base.mean()),
+                full=float(full.mean()),
+                gain=compare(base - full, block),
+            )
+        result[part] = table
+        print(part, table, time.monotonic() - start, flush=True)
+    result.update(
+        seconds=time.monotonic() - start,
+        peak_gpu_bytes=torch.cuda.max_memory_allocated(),
+    )
+    p.write_json(train.ENERGY / "signal.json", result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -3245,6 +3380,8 @@ def main():
             "revisits",
             "surface",
             "inherit-retention",
+            "inherit-energy",
+            "energy-signal",
             "retention-dev",
             "retention-full",
             "retention-normal",
@@ -3289,6 +3426,10 @@ def main():
             return inherit(
                 train.SHARED if args.action == "inherit" else train.RETENTION
             )
+        if args.action == "energy-signal":
+            return energy_signal()
+        if args.action == "inherit-energy":
+            return energy_parity()
         if args.action == "retention-normal":
             return retention_study()
         if args.action == "retention-dev":
