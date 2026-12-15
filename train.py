@@ -2803,9 +2803,10 @@ def energy_predictions(model, samples, *, verify=False):
         points, idx = energy_scan(key, batch)
         state = {}
         score = model(points, trace=state)[idx]
+        refs = state["reference_ids"][idx].cpu()
         if verify:
             torch.testing.assert_close(
-                state["reference_ids"][idx].cpu(),
+                refs,
                 batch["reference_ids"],
                 atol=0,
                 rtol=0,
@@ -2822,6 +2823,9 @@ def energy_predictions(model, samples, *, verify=False):
                 batch,
                 score=score.double().cpu(),
                 wrong=classes != batch["label"],
+                overlap=(refs[:, :, None] == batch["reference_ids"][:, None])
+                .any(2)
+                .sum(1),
                 ce=ce.cpu(),
             )
         )
@@ -2926,6 +2930,7 @@ def energy_metrics(model, samples, outcome, weights, *, verify=False):
         loss=float(loss.mean()),
         semantic=float(data["ce"].double().mean()),
         wrong=int(data["wrong"].sum()),
+        matches=torch.bincount(data["overlap"], minlength=5).tolist(),
         quantiles=torch.quantile(y, y.new_tensor([0, 0.01, 0.5, 0.99, 1])).tolist(),
     )
 
