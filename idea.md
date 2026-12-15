@@ -158,3 +158,39 @@ A center-blind scene query predicts the distribution over rows before the actual
 The direct orientation moment measured on the first scan has much lower error than any categorical forecast. The next question is whether normal observations can distinguish repeatable surface detail from viewing and sampling variation *within* the same semantic and template context. A useful geometry field should preserve real detail that the reference bank omits. Its expected reliability needs independent evidence. The repeat study did not measure the consequences of changing the anomaly score.
 
 A [controlled filtering experiment](docs/experiments.md#which-neighbors-improve-a-later-geometry-prediction) separated how much to pool from which neighbors to use. Adaptive estimates of the later observation outperform a common weight in both drives. The identities picked for extra weight help on STU 201 and hurt on CUDAL 34 overall, with more consistent results at labeled boundaries. Do not use a successful prediction of surface orientation as a direct justification for pooling anomaly evidence. An observation can be informative about sensor sampling and still carry little information about semantic membership.
+
+## How much should the verifier trust the retrieved rows?
+
+Suppose the first scan retrieves the four normal returns $J$ on the side of a vehicle. A slightly different sampling pattern might return two of them and two others. A fixed shortlist gives probability zero to any of the other 508 rows when explaining local shape. Changing which points are nearest would also change absolute support. We can separate those decisions.
+
+Let $b_t$ be the normal range prior, $\pi_t$ the scene forecast and $q_t$ a distribution over the same row identities inferred from the center. The untrained center forecast is the prior restricted to $J$. Write
+
+$$
+q^0_t=\frac{b_t \mathbf 1(t\in J)}{\sum_{s\in J} b_s},
+\qquad
+R=\sum_t q_t\frac{\pi_t}{b_t},\qquad
+p_t=\frac{q_t\pi_t/b_t}{R}.
+$$
+
+Then the two original raw comparisons are precisely
+
+$$C=-\log R,\qquad L=\log b_L(k)-\log\sum_t p_t h_t(k)$$
+
+when $q=q^0$. This follows by cancellation. For the [shared model](#how-the-shared-model-changes-inference), multiply $q^0_t$ by $w_t$ and renormalize. The same equations give $C^*$ and $L^*$. The center and scene therefore each predict normal reference identities. Their agreement is evaluated relative to how often a row is expected at this range. A frequent row carries less evidence of agreement than a rare one with the same forecast probabilities. A scene equal to the prior makes $R=1$ for every center. Agreement alone cannot detect a point far from all rows, hence the need for absolute distances.
+
+This identity was checked using all 2,048 sampled centers of STU 206/000001. In FP64 the largest differences in $C$ and $C+L$ were $1.17\times10^{-15}$ and $2.66\times10^{-15}$. The algebraic form differs from the original FP32 evaluation by up to $6.55\times10^{-7}$ in the raw terms. A deployed conversion must retain the arithmetic of the original reduction for the hard limit.
+
+### A measured prediction beyond the current set
+
+For a uniformly chosen member of the next observed four matches, the empirical probability of staying inside the current four is $y=|J\cap J'|/4$. This outcome requires a second observation only during fitting or evaluation. The proposed attention predicts a retention probability $\gamma$ and two conditional distributions. Put
+
+$$
+q_t=\gamma\, q^{\rm in}_t + (1-\gamma)\, q^{\rm out}_t,
+\qquad
+q^{H}_t=\frac{\mathbf{1}(t\in H)b_t\exp u_t(X)}
+{\sum_{s\in H} b_s\exp u_s(X)}
+$$
+
+where the two sets $H$ are $J$ and its complement. Learn a continuous compatibility $u_t(X)$ from the first observation. At $\gamma=1$ and $u=0$ the reference calculation is recovered. The four joint IDs, bank order and $D$ never change. Holding $\gamma$ fixed while changing the two distributions separates how much to trust the present set from which other explanations to consider.
+
+Predicting $y$ is identifiable from genuine normal pairs. Whether independent scene evidence improves that forecast is an empirical question. A distribution near the prior can suppress both useful and spurious conflicts. The [prior-adjusted product](docs/related.md#comparing-two-forecasts-for-the-same-row) is an exact rewrite at initialization. Its interpretation as a likelihood ratio after learning additionally requires calibrated posteriors for one variable, a common prior and conditional independence of the observations. The shared sensor and spatial correlations threaten all three. Test the two individual forecasts, their normalized combination and a held-out shape measurement separately. No correspondence accuracy by itself establishes a gain in anomaly ranking.
