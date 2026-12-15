@@ -267,3 +267,52 @@ All intervals resample four source-frame blocks. Cases are restricted to stable,
 The extra eight encoded features reduced error by .000016 [.000009, .000023] on 201 and increased it by .000014 [−.000007, .000033] on 34. Most of the evidence for adaptive geometry filtering can therefore be obtained directly from the raw scan. The off-center mass intervention retains a value predicted with the full inputs. It is not an independently refitted restricted model.
 
 The first attempt stopped before fitting when the overlap report compared integer lag keys with the strings read from JSON. After correcting the key type all per-file counts and overlap totals matched. Sparse and whole-scan fields matched for all 925 paired centers in 206/000001. Explicit quadratic forms, cyclic weights, finite differences and direct center errors were checked. Run `python study.py surface` after the previous diagnostic. The complete command took 118.3 s, one CPU thread and 2,576,364 KiB peak RSS. The fitted coefficients and held contrasts are local in `assets/runs/atg/surface.json`.
+
+## Experiment 3 on real normals
+
+[Architecture](../assets/posterior.png) and [implementation](https://github.com/JasonGao1010/SERVE/blob/1cadcfb/train.py). The shared model has 88,980 trainable parameters, down from 139,986. Its state occupies 3,314,676 bytes including the two 512 by 512 frequency tables, up from 1,442,060. Fewer trainable parameters do not imply a smaller memory. At zero updates all twelve calibration values at 17,953 normal centers matched. In 76.7 seconds the actual raw forward on 125/000003 and the cached sensor measurements on all 192 Dev scans recovered the original branch values, four ordered joint IDs, 22,825,494 point scores and 268,038 pre-mask alarms. The additive intervention on the same zero state was also bit-exact. The broader 1,965-file zero-update identity check above applies to the original ATGFormer conversion.
+
+### Can residual dependence survive a neural scene forecast?
+
+Holding the count-based observation tables fixed, replace the two neighborhood modes by the scene probabilities learned in experiment 1. Both controls use the same probabilities. Changes in nats with descriptive four-frame block intervals, with lower values favored.
+
+| Sample | Shared minus independent pair | Set | Local shape using A and G vs G | Local shape inside J with vs without A and G |
+| --- | ---: | ---: | ---: | ---: |
+| STU 206 diagnostic | −.2010 [−.2148, −.1885] | −.2573 [−.2732, −.2440] | −.0541 [−.0571, −.0505] | −.0373 [−.0399, −.0348] |
+| STU 201 selection | −.1058 [−.1521, −.0634] | −.2009 [−.2520, −.1585] | −.0075 [−.0211, .0048] | −.0432 [−.0458, −.0400] |
+| CUDAL 34 transfer | −.0385 [−.0760, −.0007] | −.1385 [−.1685, −.1102] | +.0226 [.0136, .0321] | −.0123 [−.0197, −.0042] |
+
+There is still predictive structure after the stronger scene forecast. The restrictions on that claim matter. Using A in addition to G hurts the unrestricted shape prediction on 34. A and G still help choose weights among the four retrieved rows. A correct forecast of a set can coexist with mistakes among members of that set.
+
+### Joint optimization
+
+Each arm saw 802,816 training centers and exactly the same batch draws. The selected update is **4,096** by the minimum of the five-term STU 201 shared objective. The independent arm is measured at this update too. Selection values apply to an objective whose units combine squared errors and log losses. They cannot be compared with the seven-term directional objective.
+
+| Updates | Shared | Independent | Center squared error | Reference set loss | Shape loss | Region Brier |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 18.5751 | 18.5751 | .2111 | 2.1557 | 1.7899 | .02310 |
+| 1,024 | 14.3101 | 14.4551 | .1682 | 2.1197 | 1.7115 | .01055 |
+| 4,096 | 14.2887 | 14.3342 | .1659 | 2.0312 | 1.7001 | .00994 |
+| 8,192 | 14.3383 | 14.3919 | .1674 | 2.0327 | 1.7080 | .00992 |
+
+The shared gradients reached the scene stem through each of the five tasks. The paired and shape losses reached both observation matrices. The edge loss reached the projected template message and the face attention. At the selected state, changing the withheld center feature and local code left the pre-observation paired and joint losses, C and the spatial message unchanged. Removing alignment of either retrieved marginal set changed the shape likelihood. These are checks of computational access. The shared encoder can still convey information about the withheld features. Both fits took 104.1 seconds together, with peak allocated GPU memory 2.90 GB.
+
+### Why the identity and set results disagree
+
+Let $U$ be uniform on the sixteen index pairs, $m$ the probability mass assigned to their union by the model, and $P_S$ its distribution conditional on that union. The mean log loss on those pairs is
+
+$$-\log m + \log 16 + \mathrm{KL}(U\Vert P_S).$$
+
+The uniform weights specify a measurement convention. No physical matching between the sixteen alternatives was observed. A better prediction of the union can be outweighed by an increasingly uneven distribution within the set. These are changes at the fixed state. The product control uses exactly the same two marginals. The last column instead compares with the separately trained independent network.
+
+| Sample | Mean pair loss | Union loss | Within-set KL | Shape loss with vs without conditioning | Pair loss vs separate fit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| STU 206 diagnostic | −.15819 | −.28164 | +.12346 | −.04295 | −.10227 |
+| STU 201 selection | +.04830 | −.16905 | +.21735 | −.04634 | +.03344 |
+| CUDAL 34 transfer | +.15616 | −.11854 | +.27470 | −.00194 | +.09900 |
+| STU 201 wrong known | +.22627 | −.05569 | +.28196 | −.04161 | +.20169 |
+| CUDAL 34 wrong known | +.45157 | +.07742 | +.37415 | −.00905 | +.44529 |
+
+**The prespecified strong coupling claim fails.** The observed pair loss increased on 201 even though set and withheld shape losses improved. At update 1,024 the change in pair loss was −.0781 on 201. Switching checkpoints to keep that favorable sign would change the decision rule. On 34, the total objective is 15.9726 for shared and 15.9007 for independent. Within things the shape effect of conditioning is −.0125 on 201 and +.0131 on 34. The distinction motivates using real reobservations to define a template prediction task. The finite, improved normal objective and calibration satisfy the separate criterion to evaluate both full detectors.
+
+Local records under `assets/runs/atg/shared/` include `parity.json`, `neural.json` and `normal.json`.

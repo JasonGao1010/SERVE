@@ -165,6 +165,10 @@ The direct orientation moment measured on the first scan has much lower error th
 
 A [controlled filtering experiment](docs/experiments.md#which-neighbors-improve-a-later-geometry-prediction) separated how much to pool from which neighbors to use. Adaptive estimates of the later observation outperform a common weight in both drives. The identities picked for extra weight help on STU 201 and hurt on CUDAL 34 overall, with more consistent results at labeled boundaries. Do not use a successful prediction of surface orientation as a direct justification for pooling anomaly evidence. An observation can be informative about sensor sampling and still carry little information about semantic membership.
 
+### What was learned from all sixteen pairs?
+
+[Experiment 3](docs/experiments.md#experiment-3-on-real-normals) improved probability mass on the observed sets by 0.169 nats on 201. It also made the distribution inside the set less uniform, with 0.217 nats more conditional divergence from a uniform draw. Together these imply a loss of 0.048 nats per pair, violating one of the two original criteria. The local code improved by 0.046 nats on 201 and only 0.002 on transfer when the observed sets were used. The product model can improve one aspect of prediction and harm another. Uniform probability over combinations is a training convention. A separate scan can supply actual subsequent measurements.
+
 ## How much should the verifier trust the retrieved rows?
 
 Suppose the first scan retrieves the four normal returns $J$ on the side of a vehicle. A slightly different sampling pattern might return two of them and two others. A fixed shortlist gives probability zero to any of the other 508 rows when explaining local shape. Changing which points are nearest would also change absolute support. We can separate those decisions.
