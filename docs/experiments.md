@@ -581,3 +581,27 @@ At e3f4068 the original FP64 partial sums, matrix products, roots, coordinate ac
 | Fixed addition | 22,825,494 | 91,301,976 | 0 | 269,676 | 0 |
 
 The comparisons took 404.1 seconds inside the study with peak device allocation 1,764,300,288 bytes and process peak RSS 3,146,976 KiB. `assets/runs/atg/energy/parity.json` stores the counts. There are 13,233,888 trainable parameters, of which 12,911,422 belong to the point encoder, 147,296 to reference keys and transforms, 130,096 to the scene forecast and 45,074 to the energy decoder. The two files occupy about 54.3 MB each. Construction still reads the converted initial asset and the adapted host, and the residual density calibration is fixed. This establishes a strong starting state on the exposed development sample. It does not show that the normal objective improves anomaly detection or that every inherited operation is necessary.
+### Measurements that do not justify training the energy
+
+**Discard the direct normal change link.** The [predeclared link](../program.md#test-a-learning-signal-without-anomaly-labels) fitted on 206 had positive slopes for both lost reference mass (0.07938) and physical moment change (0.16654). Neither improved held-out log scores. Lower and upper denote the measured outcomes in the bottom and top deciles of the initial energy. Gains are reductions in mean binary log loss in nats relative to true class and log range. The last two columns restrict the gain to known things and known semantic errors.
+
+| Route and outcome | Lower | Upper | Base | With energy | Gain [95%] | Things | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 206 lost rows | 0.482584 | 0.438273 | 0.672694 | 0.672355 | 0.000340 [0.000135, 0.000554] | 0.002978 | −0.000534 |
+| 206 physical | 0.023011 | 0.028257 | 0.104014 | 0.103858 | 0.000156 [0.000123, 0.000192] | 0.000188 | 0.000724 |
+| 201 lost rows | 0.542973 | 0.491881 | 0.701804 | 0.702152 | −0.000348 [−0.001283, 0.000482] | 0.005928 | −0.001576 |
+| 201 physical | 0.033573 | 0.021339 | 0.112056 | 0.112277 | −0.000222 [−0.000308, −0.000136] | 0.000671 | 0.000056 |
+| 34 lost rows | 0.562245 | 0.521939 | 0.709473 | 0.714037 | −0.004564 [−0.006666, −0.002389] | −0.004277 | −0.016389 |
+| 34 physical | 0.047235 | 0.038232 | 0.158056 | 0.158887 | −0.000831 [−0.001123, −0.000624] | −0.000067 | −0.000971 |
+
+The gain on 1,120 known object returns in 201 was +0.00593 [0.00152, 0.01174] for row loss. On 291 such returns in 34 the estimate was −0.00428 [−0.01933, 0.00237]. A selected stratum could easily give a misleading general interpretation. Even the unadjusted training relationship does not support treating the score as a monotone probability of losing a reference. A high score can accompany a consistently unusual observation.
+
+**Discard the semantic temperature interpretation.** No change in the predicted class occurs under these positive temperatures. The final comparison adds the initial energy to the logit margin at the same point. In 201 the extra loss was concentrated on known mistakes (0.2932 nats per mistake). In 34 those errors cost an extra 0.5898 nats apiece. Class likelihood and anomaly membership are distinct even on aligned normal returns.
+
+| Route | Known | Unscaled | Global | Margin | Energy | Both | Gain beyond margin [95%] |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 206 | 802,816 | 0.195836 | 0.194946 | 0.190958 | 0.184333 | 0.184021 | 0.006937 [0.006185, 0.007710] |
+| 201 | 123,641 | 0.458146 | 0.446686 | 0.451800 | 0.474133 | 0.474209 | −0.022410 [−0.040000, −0.007111] |
+| 34 | 65,536 | 1.004636 | 0.969624 | 0.941895 | 1.093695 | 1.069361 | −0.127466 [−0.169164, −0.087967] |
+
+The first numerical fit at fb710b2 terminated at the limited-memory iteration limit with an ill-conditioned intercept and complete class indicators. Retain the same regularized objective. At 7ea58ff the exact Hessian solver recovered gradients of $3.83\times10^{-12}$ and $4.67\times10^{-12}$ by independent autograd on the two base fits. At zero log-temperature the implementation agreed with ordinary log loss on 93,268 measured inliers. The successful study took 601.5 seconds, peak RSS 3,937,928 KiB. The native path checked first-scan identities on all 488 files and selected exactly the registered pairs for the change experiment. No detector optimization was run on either failed target. The local record is `assets/runs/atg/energy/signal.json`.
