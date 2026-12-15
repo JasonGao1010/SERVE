@@ -1285,24 +1285,43 @@ def cell_tokens(xyz, probability, width):
     target = keys[:, None] + np.column_stack((-stride, stride)).ravel()
     row = np.searchsorted(keys, target).clip(max=len(keys) - 1)
     device = probability.device
-    order = torch.as_tensor(back.argsort(kind="stable"), device=device)
-    sizes = torch.as_tensor(counts, device=device)
-    means = torch.segment_reduce(probability[order].double(), "mean", lengths=sizes)
-    used = torch.as_tensor(keys[row] == target, device=device)
-    tokens = means[torch.as_tensor(row, device=device)] * used.unsqueeze(-1)
+    # The CPU segment reduction and serial face sum preserve native addition
+    # order. A CUDA reduction changed 32 rounded FP32 values on the first scan.
+    order = torch.from_numpy(back.argsort(kind="stable"))
+    means = torch.segment_reduce(
+        probability.cpu()[order].double(), "mean", lengths=torch.from_numpy(counts)
+    )
+    used = torch.from_numpy(keys[row] == target)
+    tokens = means[torch.from_numpy(row)] * used.unsqueeze(-1)
     n = used.sum(1, keepdim=True)
-    design = torch.cat((tokens.sum(1) / n.clamp_min(1), n.double() / 6), 1)
+    design = torch.cat((sum(tokens.unbind(1)) / n.clamp_min(1), n.double() / 6), 1)
     tokens = torch.cat((tokens.float(), used.unsqueeze(-1)), 2)
-    return design.float(), tokens, torch.as_tensor(back, device=device)
+    return (
+        design.float().to(device),
+        tokens.to(device),
+        torch.as_tensor(back, device=device),
+    )
 
 
 @torch.no_grad()
 def nearest_rows(x, keys, k):
     """Only the addresses are discrete. Values are recomputed in the live graph."""
-    distance = torch.cdist(x, keys, compute_mode="donot_use_mm_for_euclid_dist")
-    if k == 1:
-        return distance.argmin(1, keepdim=True)
-    return torch.argsort(distance, dim=1, stable=True)[:, :k].contiguous()
+    # FP64 matrix multiplication is much faster than a direct pairwise norm.
+    # Bound roundoff in squared distances by a multiple of the dot product
+    # error, using 2 |x.k| <= ||x||^2 + ||k||^2. Recheck any possibly tied
+    # ranks including the cutoff by direct subtraction and stable bank order.
+    a, b = x.square().sum(1), keys.square().sum(1)
+    squared = torch.addmm(a[:, None] + b[None], x, keys.T, alpha=-2)
+    values, indices = squared.topk(k + 1, dim=1, largest=False, sorted=True)
+    bound = 32 * (x.shape[1] + 3) * torch.finfo(x.dtype).eps * (a + b.max())
+    uncertain = torch.where((values.diff(dim=1) <= bound[:, None]).any(1))[0]
+    ids = indices[:, :k].contiguous()
+    if len(uncertain):
+        direct = torch.cdist(
+            x[uncertain], keys, compute_mode="donot_use_mm_for_euclid_dist"
+        )
+        ids[uncertain] = torch.argsort(direct, dim=1, stable=True)[:, :k]
+    return ids
 
 
 class ReferenceKeys(nn.Module):
