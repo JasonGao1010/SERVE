@@ -203,7 +203,7 @@ def collect(keys, identities, training=False, *, patches=False):
         pairs=len(group),
         lag=step,
         counts=np.sum(counts, axis=0).tolist(),
-        overlap={k: v.tolist() for k, v in overlap_counts.items()},
+        overlap={str(k): v.tolist() for k, v in overlap_counts.items()},
         files=[
             dict(source=f, target=f + step, counts=c) for f, c in zip(group, counts)
         ],
