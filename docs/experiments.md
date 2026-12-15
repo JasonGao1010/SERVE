@@ -316,3 +316,60 @@ The uniform weights specify a measurement convention. No physical matching betwe
 **The prespecified strong coupling claim fails.** The observed pair loss increased on 201 even though set and withheld shape losses improved. At update 1,024 the change in pair loss was −.0781 on 201. Switching checkpoints to keep that favorable sign would change the decision rule. On 34, the total objective is 15.9726 for shared and 15.9007 for independent. Within things the shape effect of conditioning is −.0125 on 201 and +.0131 on 34. The distinction motivates using real reobservations to define a template prediction task. The finite, improved normal objective and calibration satisfy the separate criterion to evaluate both full detectors.
 
 Local records under `assets/runs/atg/shared/` include `parity.json`, `neural.json` and `normal.json`.
+
+## Experiment 3 on development and normal transfer scans
+
+The primary readout is **shared**. The independently fitted control sees the same observations at the same update. The **uncoupled** intervention removes the center update to the shared model's template probabilities, keeping its learned weights, region memberships and branch calibration. Each model has a separate cutoff fitted on the STU operating set. The hard interventions restore deterministic region masks. The maximum control additionally restores competition among E, C and L.
+
+The 192 development scans include 8,450 positives and 273 scan-instances. Each of the five historical anchors reproduced its native scores on every nonempty return. The new native export was also checked on all 125,458 returns in 125/000003 for shared, shared-hard, independent and uncoupled. All four matched the cached path bit for bit. The first three also matched their stored eligible scores. AP, AUROC, FPR95 and recall changes are in percentage units.
+
+| Model | AP | AUROC | FPR95 | 0.01% hits / objects | 0.1% | 1% | Normal cutoff TP / FP |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| paper | 45.6691 | 98.8034 | 5.3612 | 3,556 / 105 | 5,380 / 149 | 7,462 / 220 | 6,982 / 97,695 |
+| additive | 48.2351 | 98.8069 | 5.3561 | 3,783 / 117 | 5,404 / 158 | 7,463 / 221 | 6,993 / 99,112 |
+| context | 49.6953 | 98.8005 | 5.3307 | 3,760 / 114 | 5,502 / 158 | 7,443 / 217 | 6,963 / 94,825 |
+| paired | 48.6228 | 98.7834 | 5.5787 | 3,719 / 114 | 5,441 / 158 | 7,404 / 216 | 6,883 / 90,651 |
+| regions | 48.9640 | 98.8077 | 5.4180 | 3,702 / 110 | 5,471 / 156 | 7,437 / 208 | 6,872 / 89,400 |
+| shared-hard | 49.2511 | 98.8243 | 5.2729 | 3,719 / 117 | 5,484 / 159 | 7,497 / 219 | 6,986 / 95,712 |
+| shared-max | 46.4606 | 98.8203 | 5.2567 | 3,482 / 105 | 5,443 / 150 | 7,483 / 218 | 6,964 / 94,929 |
+| shared | 49.4693 | 98.8638 | 5.0225 | 3,679 / 111 | 5,515 / 157 | 7,507 / 212 | 6,990 / 94,555 |
+| independent-hard | 50.0976 | 98.8168 | 5.3871 | 3,726 / 115 | 5,651 / 158 | 7,483 / 218 | 6,990 / 96,647 |
+| independent | 50.4202 | 98.8581 | 5.1964 | 3,724 / 113 | 5,689 / 155 | 7,501 / 212 | 6,998 / 95,321 |
+| uncoupled | 50.3390 | 98.8591 | 5.1906 | 3,734 / 112 | 5,641 / 157 | 7,508 / 212 | 6,998 / 95,223 |
+
+| Contrast | AP change | Strict point recall change | Strict object recall change | Points gained / lost | Objects gained / lost |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| shared vs paper | 3.80 [1.18, 9.44] | 1.46 [−0.47, 6.09] | 2.20 [−1.96, 6.43] | 396 / 273 | 12 / 6 |
+| shared vs additive | 1.23 [−1.03, 6.36] | −1.23 [−3.04, 4.07] | −2.20 [−5.43, 0.38] | 219 / 323 | 4 / 10 |
+| shared vs context | −0.23 [−1.46, 2.99] | −0.96 [−2.54, 1.88] | −1.10 [−4.22, 1.59] | 212 / 293 | 5 / 8 |
+| shared vs paired | 0.85 [−0.69, 4.59] | −0.47 [−1.92, 3.33] | −1.10 [−4.42, 2.06] | 251 / 291 | 6 / 9 |
+| shared vs regions | 0.51 [−0.87, 3.91] | −0.27 [−1.62, 2.77] | 0.37 [−2.86, 3.30] | 207 / 230 | 6 / 5 |
+| shared vs independent | −0.95 [−1.85, 1.02] | −0.53 [−1.42, 1.37] | −0.73 [−2.89, 2.02] | 77 / 122 | 2 / 4 |
+| shared vs shared-hard | 0.22 [−0.05, 0.73] | −0.47 [−0.80, 0.77] | −2.20 [−3.74, 0.38] | 69 / 109 | 0 / 6 |
+| shared-hard vs additive | 1.02 [−1.13, 5.68] | −0.76 [−2.53, 3.83] | 0.00 [−3.70, 2.30] | 201 / 265 | 6 / 6 |
+| shared-hard vs context | −0.44 [−1.60, 2.41] | −0.49 [−2.05, 1.70] | 1.10 [−2.60, 3.16] | 185 / 226 | 6 / 3 |
+| independent vs additive | 2.19 [0.54, 5.64] | −0.70 [−2.50, 3.45] | −1.47 [−4.81, 0.45] | 215 / 274 | 2 / 6 |
+| shared vs uncoupled | −0.87 [−1.59, 0.86] | −0.65 [−1.47, 0.53] | −0.37 [−3.03, 1.79] | 62 / 117 | 2 / 3 |
+| shared-hard vs independent-hard | −0.85 [−1.67, 0.95] | −0.08 [−1.23, 1.45] | 0.73 [−1.52, 1.92] | 105 / 112 | 3 / 1 |
+| shared-max vs paper | 0.79 [−1.03, 4.25] | −0.88 [−2.60, 2.06] | 0.00 [−2.16, 1.84] | 99 / 173 | 2 / 2 |
+| shared-hard vs shared-max | 2.79 [1.70, 5.24] | 2.80 [1.34, 4.66] | 4.40 [0.82, 7.89] | 337 / 100 | 13 / 1 |
+
+**What survives the controls?** Addition instead of competition at the same shared weights gives +2.79 AP points, 237 additional strict hits and 12 additional strict objects. Against fixed addition the primary gains 1.23 AP points but loses 104 hits and six objects. At the same learned weights, conditioning on the marginal sets lowers FPR95 by 0.168 points yet loses 0.87 AP points. The AP interval spans zero. Spatial learning at fixed shared weights recovers no new strict objects and loses six, despite better normal region prediction. The small, overlapping drive sample supports a direct count of exchanges. It cannot resolve a population advantage of the learned coupling. Among 829 unknowns with host confidence at least 0.95 the primary detects 50 at the strict ceiling, compared with 43 for SERVE and 49 without the conditioning step.
+
+The CUDAL 34 panel uses 32 scans and 2,828,996 known returns. The 741,190 mistaken host classifications remain negatives. Each entry is the alarm fraction within the indicated population using the frozen STU cutoff. The macro column averages over represented categories.
+
+| Model | STU threshold | Alarms | All known | Macro | Host correct | Host wrong |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| paper | 3.38604 | 1,160 | 0.04100% | 0.46190% | 0.00340% | 0.14693% |
+| additive | 3.39970 | 1,363 | 0.04818% | 0.48104% | 0.00762% | 0.16244% |
+| context | 3.41131 | 1,393 | 0.04924% | 0.31690% | 0.00695% | 0.16838% |
+| paired | 3.51715 | 1,538 | 0.05437% | 0.29130% | 0.00728% | 0.18700% |
+| regions | 3.50594 | 1,480 | 0.05232% | 0.31604% | 0.00690% | 0.18025% |
+| shared-hard | 3.44050 | 1,347 | 0.04761% | 0.28032% | 0.00556% | 0.16608% |
+| shared-max | 3.42663 | 1,186 | 0.04192% | 0.26658% | 0.00297% | 0.15165% |
+| shared | 3.43167 | 1,294 | 0.04574% | 0.30669% | 0.00551% | 0.15907% |
+| independent-hard | 3.43492 | 1,394 | 0.04928% | 0.27997% | 0.00853% | 0.16406% |
+| independent | 3.42643 | 1,338 | 0.04730% | 0.30871% | 0.00805% | 0.15785% |
+| uncoupled | 3.42243 | 1,372 | 0.04850% | 0.30972% | 0.00805% | 0.16244% |
+
+The same-weight intervention changes total alarms by 78. The primary improves over the unconditioned model here but emits 134 more alarms than SERVE. Macro rates and pooled rates order these systems differently. This motivates the separately specified panel on six additional normal routes. No transfer or development scores entered selection. Calibration, transfer, matched development prediction and comparison took 405.2 seconds, with 1.92 GB peak allocated GPU memory. Local records are in `assets/runs/atg/shared/{calibration,transfer,dev}.json`.
