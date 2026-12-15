@@ -1272,6 +1272,70 @@ REPEATS = INITIAL.parent / "repeats"
 REPEATED_FIELDS = ("feature", "local", "a_ids", "g_ids", "reference_ids", "semantic")
 
 
+def filtered_surface(data, fit):
+    """A physical first-scan estimate of a repeated direction tensor.
+
+    The same six coordinates are expressed in the center's own sensor basis
+    before combining neighboring estimates. No second scan is read here.
+    """
+    model = SurfaceAttention("moments")
+    model.scaling = np.array(fit["mean"]), np.array(fit["scale"])
+    model.theta = np.array(fit["theta"])
+    w = model.weights(data)
+    m = data["measures"]
+    diff = m[:, 1:] - m[:, :1]
+    shift = np.einsum("bi,bij->bj", w, diff)
+    # The trace is one for every valid tensor. Remove the dependent zz entry.
+    change = np.square(shift).sum(1)
+    spread = np.einsum("bi,bij,bij->b", w, diff, diff) - change
+    return np.column_stack(((m[:, 0] + shift)[:, :5], w.sum(1), change, spread))
+
+
+def retention_features(d, rows):
+    """Observable covariates for retention of the four original joint rows."""
+    basis = d["reference_ids"]
+    fields = dict(range=np.log1p(d["range"][:, None]).astype(float))
+    for name, group in (("a", slice(0, 48)), ("g", slice(48, 112))):
+        x = d["feature"][:, group].astype(float)
+        code = rows[:, group][basis]
+        distance = np.square(x[:, None, :] - code).sum(2)
+        scatter = code - code.mean(1, keepdims=True)
+        spread = np.square(scatter).sum(2).mean(1)
+        common = (basis[:, :, None] == d[name + "_ids"][:, None, :]).sum((1, 2)) / 4
+        fields[name] = np.column_stack((x, distance, spread, common))
+    fields["raw"] = d["before"][:, :5]
+    fields["filtered"] = d["filtered"]
+    return fields
+
+
+def retention_target(d):
+    common = d["reference_ids"][:, :, None] == d["next_reference_ids"][:, None, :]
+    return common.any(axis=2).mean(1)
+
+
+def fit_retention(d, rows):
+    """Fit an intercept and standardized ridge slopes to observed fractional overlap."""
+    fields = retention_features(d, rows)
+    y = retention_target(d)
+    models = {}
+    for key in ("range", "a", "g", "ag", "raw", "surface"):
+        inputs = ["range"]
+        if key != "range":
+            inputs.extend([key] if key in ("a", "g") else ["a", "g"])
+        if key in ("raw", "surface"):
+            inputs.append("raw")
+        if key == "surface":
+            inputs.append("filtered")
+        x = np.column_stack([fields[k] for k in inputs])
+        mean, scale = x.mean(0), x.std(0).clip(min=1e-8)
+        x -= mean
+        x /= scale
+        gram = x.T @ x + np.eye(x.shape[1]) * (len(x) * 1e-6)
+        slopes = np.linalg.solve(gram, x.T @ (y - y.mean()))
+        models[key] = (inputs, mean, scale, slopes)
+    return float(y.mean()), models
+
+
 def repeat_version(part):
     """Include both observations, published poses, matching rules and encoding path."""
     import revisits
@@ -1303,6 +1367,15 @@ def repeat_version(part):
         registered=p.digest(revisits.__file__),
         encode=hashlib.sha256(inspect.getsource(encode_repeat).encode()).hexdigest(),
         poses=hashlib.sha256(revisits.poses(seq).tobytes()).hexdigest(),
+        surface=json.loads((INITIAL.parent / "surface.json").read_text())["fit"][
+            "moments"
+        ],
+        filter_code=hashlib.sha256(
+            "".join(
+                inspect.getsource(f)
+                for f in (filtered_surface, SurfaceAttention, revisits.surface_links)
+            ).encode()
+        ).hexdigest(),
         fields=REPEATED_FIELDS,
         sequence=seq,
         records=records,
@@ -1355,12 +1428,13 @@ def collect_repeats():
         measurements = [obs["data"] for _, obs in normal_observations(part)]
         ids = {
             k: torch.cat([m[k] for m in measurements]).numpy()
-            for k in ("frame", "slot", "label")
+            for k in ("frame", "slot", "label", "edges")
         }
         del measurements
         d, summary = revisits.collect(
-            normal_partitions()[part], ids, training=part == "train"
+            normal_partitions()[part], ids, training=part == "train", patches=True
         )
+        del ids
         if any(v != baseline[part][k] for k, v in summary.items()):
             raise ValueError(f"Changed surface pairs in {part}")
         keep = (
@@ -1378,6 +1452,7 @@ def collect_repeats():
             "metre",
         )
         data = {k: torch.from_numpy(d[k]) for k in keep}
+        data["filtered"] = torch.from_numpy(filtered_surface(d, meta["surface"]))
         data["next_frame"] = data["frame"] + summary["lag"]
         values = []
         for i, row in enumerate(summary["files"]):

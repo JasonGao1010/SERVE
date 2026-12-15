@@ -159,6 +159,12 @@ Score each of the three individual observations, their products in pairs and tog
 
 A cross-observation mechanism should improve prediction of later identities over the same-scan fit and the scene alone on STU 201. To claim complementary information from A and G beyond the current joint retrieval, require improvements against removing either stream. A poor product relative to separate or mixture forecasts motivates testing the factorization itself. Only real normal observations may determine the design. This experiment does not measure anomaly detection.
 
+### How predictable is the retained mass?
+
+On the same registered observations use a small regression to predict $|J\cap J'|/4$. Compare the training mean with log range, range plus A, range plus G, all three, and two further controls adding physical measurements. Each stream supplies the actual center vector, the four squared distances to its coordinates in the joint rows, their dispersion and its retrieval overlap with $J$. The first physical control adds the measured direction tensor. The second also includes the estimate from physical edges and moments in the smoothing study, its off-center mass, squared change and weighted dispersion. The earlier scan supplies every input. Remove the redundant last diagonal coordinate of all unit-trace matrices. The smoothing coefficients were fitted on the same 206 pairs as this training study. They have no access to either evaluation drive.
+
+Fit an unpenalized intercept and least squares with a $10^{-6}$ penalty on standardized slopes, then clip predictions to the unit interval. Report the Brier score averaged over four actual outcomes for each source. This equals the squared error on the fractional response plus $y(1-y)$ for response $y$. Use the same block intervals. Test whether both streams improve on either alone and whether the physical estimator adds to single-scan measurements. A gain on 201 can motivate a learned retention query. A transfer claim requires corresponding evidence on 34. This diagnostic leaves the full detector untouched.
+
 ## Interpreting full validation AP
 
 After the shared detector's blind native export, compare all its fixed anchors and controls on exactly the same eligible returns. Save one bit per native slot indicating the original host's maximum class probability at least 0.95. Verify against every cached development measurement. This bit is for evaluation only. Ground-truth unknowns remain positive even when host confidence is high.

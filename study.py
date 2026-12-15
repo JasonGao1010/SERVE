@@ -1767,7 +1767,7 @@ def strata():
     p.write_json(train.PAIRED / "strata.json", result)
 
 
-def normal_identities(part, *, spatial=False):
+def normal_identities(part, *, spatial=False, centers=False):
     """Stream the sampled IDs and context modes without loading dense features."""
     import train
 
@@ -1783,6 +1783,8 @@ def normal_identities(part, *, spatial=False):
     )
     if spatial:
         fields += ("edges", "relation")
+    if centers:
+        fields += ("feature", "range")
     result = {k: [] for k in (*fields, "band", "modes")}
     for key, obs in train.normal_observations(part):
         meta = obs["meta"]
@@ -2324,7 +2326,7 @@ def registered_observations(part):
     import train
 
     d = {k: value.numpy() for k, value in train.repeat_observations(part).items()}
-    src = normal_identities(part)
+    src = normal_identities(part, centers=True)
     for k, value in src.items():
         if k in d:
             check_output("registered " + k, d[k], value[d["index"]])
@@ -2472,6 +2474,38 @@ def transition_report(d, models):
     )
 
 
+def retention_report(d, rows, fitted):
+    import train
+
+    intercept, models = fitted
+    x = train.retention_features(d, rows)
+    target = train.retention_target(d)
+    estimates = dict(constant=np.full(len(target), intercept))
+    for name, (inputs, mean, scale, slopes) in models.items():
+        value = np.column_stack([x[k] for k in inputs])
+        estimates[name] = (intercept + ((value - mean) / scale) @ slopes).clip(0, 1)
+    # The term y(1-y) restores the mean over the four binary member outcomes.
+    brier = {k: (v - target) ** 2 + target * (1 - target) for k, v in estimates.items()}
+    compare = block_interval(d["block"])
+    pairs = (
+        ("range", "constant"),
+        ("ag", "range"),
+        ("ag", "a"),
+        ("ag", "g"),
+        ("raw", "ag"),
+        ("surface", "raw"),
+        ("surface", "ag"),
+    )
+    return dict(
+        observed=float(target.mean()),
+        probability={k: float(v.mean()) for k, v in estimates.items()},
+        brier={k: float(v.mean()) for k, v in brier.items()},
+        contrasts={
+            f"{a} over {b}": compare(brier[a] - brier[b], d["block"]) for a, b in pairs
+        },
+    )
+
+
 def transition_study():
     import train
 
@@ -2484,9 +2518,17 @@ def transition_study():
         models[name], alpha[name] = transition_model(
             d, train.NREF, codes, second=name == "repeat"
         )
-    result = dict(train=len(d["label"]), concentration=alpha)
+    rows = initial["network"]["rows"].double().numpy()
+    retention = train.fit_retention(d, rows)
+    result = dict(
+        train=len(d["label"]), concentration=alpha, train_retention=retention[0]
+    )
+    del d
     for key in ("selection", "transfer"):
-        report = transition_report(registered_observations(key), models)
+        d = registered_observations(key)
+        report = transition_report(d, models)
+        report["retention"] = retention_report(d, rows, retention)
+        print(key, report["retention"]["brier"], flush=True)
         result[key] = report
         print(key, report["overlap"], flush=True)
         summary = report["groups"]["all"]["means"]
