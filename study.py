@@ -1096,17 +1096,15 @@ def calibrate(study, version):
     return result
 
 
-def transfer(study, cuts):
-    """Full mapped normal returns, fixed STU thresholds and no CUDAL refitting."""
-    from train import normal_partitions
-
+def normal_panel(study, cuts, keys):
+    """Test fixed thresholds. Count known semantic mistakes as inliers too."""
     n = np.zeros(p.CLASSES, np.int64)
     wrong = np.zeros_like(n)
     flagged = {k: np.zeros_like(n) for k in cuts}
     errors = {k: np.zeros_like(n) for k in cuts}
     frames = []
-    for key in normal_partitions()["transfer"]:
-        x, _, c, _, source, _, _ = p.normal_scan(*key)
+    for key in keys:
+        x, slots, c, _, source, _, _ = p.normal_scan(*key)
         z = {}
         study.detector.predict(x, trace=z)
         if len(z["slots"]) != len(x):
@@ -1115,23 +1113,50 @@ def transfer(study, cuts):
         misclassified = valid & (c != z["semantic"].cpu().numpy())
         n += np.bincount(c[valid], minlength=p.CLASSES)
         wrong += np.bincount(c[misclassified], minlength=p.CLASSES)
-        frame = dict(frame=key[1], source=source, known=int(valid.sum()), alarms={})
-        for name, score in study.readouts(z, z["space"], x).items():
-            hit = (score > cuts[name]["threshold"]) & valid
+        other = np.zeros_like(valid)
+        if key[0] == 201:
+            packed = np.frombuffer(p.read_bytes(*key, True), "<u4")[slots]
+            normal = p.in_range(x) & (p.unified_labels(packed) == 1)
+            if np.any(valid & ~normal):
+                raise ValueError("Mapped return outside STU inliers")
+            other = normal & ~valid
+        frame = dict(
+            frame=key[1],
+            source=source,
+            known=int(valid.sum()),
+            untyped=int(other.sum()),
+            alarms={},
+            extra={},
+        )
+        outputs = study.readouts(z, z["space"], x)
+        if outputs.keys() != cuts.keys():
+            raise ValueError("Readout thresholds changed")
+        for name, score in outputs.items():
+            if len(score) != len(valid) or not np.isfinite(score).all():
+                raise ValueError("Incomplete external scores")
+            alarm = score > cuts[name]["threshold"]
+            hit = alarm & valid
+            frame["extra"][name] = int((alarm & other).sum())
             flagged[name] += np.bincount(c[hit], minlength=p.CLASSES)
             errors[name] += np.bincount(c[hit & misclassified], minlength=p.CLASSES)
             frame["alarms"][name] = int(hit.sum())
         frames.append(frame)
         if len(frames) % 8 == 0:
-            print(f"Normal transfer {len(frames)}/32", flush=True)
-    if n.sum() != 2828996:
-        raise ValueError("Normal transfer population changed")
+            print(f"Normal sequence {key[0]} {len(frames)}/{len(keys)}", flush=True)
     result = dict(
-        known=n.tolist(), misclassified=wrong.tolist(), frames=frames, readouts={}
+        known=n.tolist(),
+        misclassified=wrong.tolist(),
+        frames=frames,
+        readouts={},
+        untyped=sum(row["untyped"] for row in frames),
     )
     for name, alarms in flagged.items():
         present = n > 0
+        other = sum(row["extra"][name] for row in frames)
         result["readouts"][name] = dict(
+            untyped=other,
+            overall_fpr=100
+            * float((alarms.sum() + other) / (n.sum() + result["untyped"])),
             alarms=alarms.tolist(),
             errors=errors[name].tolist(),
             fpr=100 * float(alarms.sum() / n.sum()),
@@ -1139,7 +1164,115 @@ def transfer(study, cuts):
             error_fpr=100 * float(errors[name].sum() / wrong.sum()),
             correct_fpr=100 * float((alarms - errors[name]).sum() / (n - wrong).sum()),
         )
+    return result
+
+
+def transfer(study, cuts):
+    from train import normal_partitions
+
+    result = normal_panel(study, cuts, normal_partitions()["transfer"])
+    if sum(result["known"]) != 2828996:
+        raise ValueError("Normal transfer population changed")
     p.write_json(study.output / "transfer.json", result)
+
+
+def alarm_contrasts(blocks, names):
+    """Paired rates for whole drives, or blocks of four files on a single drive."""
+    count = len(blocks)
+    draws = np.random.default_rng(206).multinomial(
+        count, np.full(count, 1 / count), size=1000
+    )
+    totals = np.array(
+        [sum(row["known"] + row["untyped"] for row in block) for block in blocks]
+    )
+    totals_drawn = draws @ totals
+    rates = {}
+    for name in names:
+        flagged = np.array(
+            [
+                sum(row["alarms"][name] + row["extra"][name] for row in block)
+                for block in blocks
+            ]
+        )
+        rates[name] = (
+            100 * np.r_[flagged.sum() / totals.sum(), (draws @ flagged) / totals_drawn]
+        )
+    result = {}
+    for name in names:
+        delta = rates[name] - rates["paper"]
+        result[name] = dict(
+            fpr=float(rates[name][0]),
+            difference=float(delta[0]),
+            interval=np.quantile(delta[1:], [0.025, 0.975]).tolist(),
+        )
+    return result
+
+
+@torch.inference_mode()
+def generalization(study):
+    """Extra real normal panels, outside fitting and operating point calibration."""
+    import train
+
+    start = time.monotonic()
+    cuts = json.loads((study.output / "calibration.json").read_text())
+    selection = train.normal_partitions()["selection"]
+    used = set(selection + train.OPERATING + [(201, f + 1) for s, f in selection])
+    used.update((201, (2 * i + 1) * 682 // 128) for i in range(64))
+    panels = {}
+    counts = {
+        201: 4573793,
+        30: 2605889,
+        31: 2633566,
+        32: 2810246,
+        36: 2727500,
+        40: 2557604,
+        41: 2770606,
+    }
+    for seq, expected in counts.items():
+        if seq == 201:
+            keys = [(201, (8 * i + 7) * 682 // 512) for i in range(64)]
+            if used.intersection(keys):
+                raise ValueError("Overlapping STU normal panels")
+        else:
+            keys = [(seq, (2 * i + 1) * len(p.frames(seq)) // 64) for i in range(32)]
+        panel = normal_panel(study, cuts, keys)
+        if sum(panel["known"]) != expected or panel["untyped"] != (
+            6057 if seq == 201 else 0
+        ):
+            raise ValueError(f"Normal population changed for {seq}")
+        panels[seq] = panel
+    external = [panels[s] for s in p.SOURCES]
+    cudal = alarm_contrasts([p0["frames"] for p0 in external], cuts)
+    known = np.sum([x["known"] for x in external], axis=0)
+    errors = np.sum([x["misclassified"] for x in external], axis=0)
+    valid = known > 0
+    for name, row in cudal.items():
+        alarms, wrong = [
+            np.sum([x["readouts"][name][k] for x in external], axis=0)
+            for k in ("alarms", "errors")
+        ]
+        np.testing.assert_allclose(
+            100 * alarms.sum() / known.sum(), row["fpr"], atol=1e-12, rtol=0
+        )
+        row.update(
+            alarms=int(alarms.sum()),
+            mistake_alarms=int(wrong.sum()),
+            macro_fpr=float(100 * (alarms[valid] / known[valid]).mean()),
+            error_fpr=float(100 * wrong.sum() / errors.sum()),
+            correct_fpr=float(100 * (alarms - wrong).sum() / (known - errors).sum()),
+        )
+    stu = alarm_contrasts(list(batched(panels[201]["frames"], 4)), cuts)
+    result = dict(
+        panels=panels,
+        external=cudal,
+        stu=stu,
+        known=known.tolist(),
+        mistakes=errors.tolist(),
+        seconds=time.monotonic() - start,
+        peak_gpu_bytes=torch.cuda.max_memory_allocated(),
+    )
+    p.write_json(study.output / "generalization.json", result)
+    print(f"Normal panels finished in {result['seconds']:.1f}s", flush=True)
 
 
 def attribution(result, precisions, scores, meta):
@@ -2385,6 +2518,7 @@ def main():
             "surface",
             "joint-dev",
             "joint-full",
+            "generalization",
         ],
     )
     parser.add_argument("--workers", type=int, default=3)
@@ -2406,6 +2540,8 @@ def main():
             return spatial_support()
     p.configure_runtime()
     with threadpool_limits(limits=p.THREADS):
+        if args.action == "generalization":
+            return generalization(SharedStudy())
         if args.action == "inherit":
             return inherit()
         if args.action == "neural":
