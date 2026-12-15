@@ -3363,7 +3363,27 @@ def observed_normals(model, part):
         for k, obs in train.normal_observations(part)
     }
     print(part, len(samples), "labeled normal files", flush=True)
-    data = train.energy_predictions(model, samples, verify=True, semantics=True)
+    # A failed numerical fit must not discard hundreds of native forward
+    # passes. Reuse only the exact same encoder, weights, scans and queries.
+    path = train.ENERGY / f"observed-{part}.pt"
+    producer = dict(
+        training=p.digest(train.__file__),
+        state=p.digest(train.ENERGY / "initial.pt"),
+        normals=train.normal_version(),
+        part=part,
+    )
+    if path.exists():
+        saved = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
+        if saved["producer"] != producer:
+            raise ValueError("Changed normal energy inputs")
+        data = saved["data"]
+        for k in names:
+            torch.testing.assert_close(
+                data[k], torch.cat([b[k] for b in samples.values()]), atol=0, rtol=0
+            )
+    else:
+        data = train.energy_predictions(model, samples, verify=True, semantics=True)
+        train.disk_save(dict(producer=producer, data=data), path)
     idx = train.repeat_observations(part)["index"]
     rows = train.energy_data(part)
     pairs = {

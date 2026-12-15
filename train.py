@@ -2837,40 +2837,48 @@ def energy_design(labels, distance):
 
 def energy_link(data, outcome, *, score):
     """Fit one normal-only logit link. No fitted coefficient enters deployment."""
-    from scipy.optimize import minimize
     from scipy.special import expit
 
     x = energy_design(data["label"], data["range"])
     if score:
         x = torch.cat((x, data["score"][:, None]), 1)
     x, y = x.numpy(), data[outcome].numpy()
+    # The constant is collinear with all class indicators before ridge
+    # regularization. Solve the small, positive-definite Newton system
+    # directly to avoid slow limited-memory updates along that direction.
+    w = np.zeros(x.shape[1])
+    ridge = np.full_like(w, 1.0e-5)
+    ridge[0] = 0.0
 
-    def objective(w):
-        z = x @ w
-        diff = np.logaddexp(0, z) - y * z
-        penalty = w.copy()
-        penalty[0] = 0.0
-        return (
-            diff.mean() + 0.5e-5 * (penalty @ penalty),
-            x.T @ (expit(z) - y) / len(y) + 1.0e-5 * penalty,
-        )
+    def cost(v):
+        z = x @ v
+        return (np.logaddexp(0, z) - y * z).mean() + 0.5 * (v * ridge) @ v
 
-    fit = minimize(
-        objective,
-        np.zeros(x.shape[1]),
-        jac=True,
-        method="L-BFGS-B",
-        options=dict(maxiter=500, gtol=1e-9, ftol=1e-14),
-    )
-    if not fit.success or abs(fit.jac).max() > 1e-6:
-        raise RuntimeError(f"Normal link failed: {fit.message}, gradient {fit.jac}")
-    return torch.from_numpy(fit.x)
+    for _ in range(50):
+        prob = expit(x @ w)
+        grad = x.T @ (prob - y) / len(y) + ridge * w
+        if abs(grad).max() <= 1.0e-9:
+            return torch.from_numpy(w)
+        hessian = (x.T * (prob * (1 - prob))) @ x / len(y) + np.diag(ridge)
+        update = np.linalg.solve(hessian, grad)
+        before = cost(w)
+        for power in range(32):
+            step = update * (0.5**power)
+            if (
+                cost(w - step)
+                <= before - 1.0e-4 * (grad @ step) + 4 * np.finfo(float).eps
+            ):
+                w -= step
+                break
+        else:
+            raise ArithmeticError("Normal link line search failed")
+    raise RuntimeError(f"Normal link has not converged: gradient {grad}")
 
 
 @torch.inference_mode()
 def energy_predictions(model, samples, *, verify=False, semantics=False):
     parts = []
-    for key, batch in samples.items():
+    for i, (key, batch) in enumerate(samples.items(), 1):
         points, idx = energy_scan(key, batch)
         state = {}
         score = model(points, trace=state)[idx]
@@ -2902,6 +2910,8 @@ def energy_predictions(model, samples, *, verify=False, semantics=False):
         )
         if semantics:
             parts[-1]["logits"] = -state["energy"][idx].cpu()
+            if i % 64 == 0:
+                print(f"Measured {i}/{len(samples)} scans", flush=True)
         del state
     return {k: torch.cat([chunk[k] for chunk in parts]) for k in parts[0]}
 
