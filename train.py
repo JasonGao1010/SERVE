@@ -1605,13 +1605,29 @@ class ATGFormer(nn.Module):
         model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
         return model
 
+    def point_view(self, sample):
+        """Recompute and differentiate one complete view at a time.
+
+        The geometry and semantic paths consume the same taps at different
+        times. Lazy recomputation per tensor keeps both full LitePT graphs
+        live. Reentrant checkpointing collects all five adjoints before
+        recomputing a view, completing its backward before starting the
+        other. The native XYZI input participates in the detail embedding.
+        """
+        if not torch.is_grad_enabled() or not self.encoder.host.queries.requires_grad:
+            return self.encoder.view(sample, slice(None))
+
+        def process(xyzi):
+            return self.encoder.view(dict(sample, xyzi=xyzi), slice(None))
+
+        points = sample["xyzi"].detach().requires_grad_()
+        return checkpoint(process, points, use_reentrant=True, preserve_rng_state=True)
+
     def encode(self, points):
         sample = p.to_device(p.voxelize(points), "cuda")
         enc = self.encoder
-        a, e, context, g1, s = retain_memory(enc.view, sample, slice(None))
-        b, f, other, g2, t = retain_memory(
-            enc.view, p.complementary_view(sample), slice(None)
-        )
+        a, e, context, g1, s = self.point_view(sample)
+        b, f, other, g2, t = self.point_view(p.complementary_view(sample))
         use = p.semantic_ambiguity(f) < p.semantic_ambiguity(e)
         energy = torch.where(use[:, None], f, e)
         g = 0.5 * (F.normalize(g1, dim=1) + F.normalize(g2, dim=1))
