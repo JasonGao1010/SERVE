@@ -158,6 +158,26 @@ python study.py inherit-energy
 python study.py energy-signal
 ```
 
+Run the following after a supported normal link. The first fit updates the entire network and the second is a matched decoder-only control. Skip the downstream evaluation if both fits select step zero. A zero-step outcome reuses the already measured additive state.
+
+```bash
+python train.py energy-gradient
+python train.py energy
+python train.py energy --decoder-only
+python study.py energy-dev
+run=assets/runs/atg/energy
+for name in energy decoder
+do
+    if test -f "$run/$name.pt"
+    then
+        python train.py score --checkpoint "$run/$name.pt" --directory "assets/runs/atg/$name"
+        python -c "import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / 'atg/$name'))"
+    fi
+done
+python study.py energy-full
+python study.py energy-transfer
+```
+
 ## Provenance and scope
 
 The Git repositories exclude the original initializer, intermediate and final checkpoints. The retained semantic parameters were extracted from the original detector. The other active parameters were reconstructed from historical training code, records and normal scans. Original and reconstructed checkpoint byte identities differ. The detector path includes a constructor dependency on the initializer, even though its state is replaced by the final checkpoint.

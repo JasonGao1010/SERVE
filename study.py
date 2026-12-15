@@ -1114,6 +1114,48 @@ class RetentionStudy:
         return scores
 
 
+class EnergyStudy:
+    """Use matched frozen predictions as comparators, never as inputs to a trained score."""
+
+    anchors = ("paper", "additive", "context")
+    extra = ()
+
+    def __init__(self, *, deploy):
+        import train
+
+        self.output = train.ENERGY
+        self.outputs = tuple(
+            name
+            for name in ("energy", "decoder")
+            if json.loads((self.output / f"{name}.json").read_text())["selected"] > 0
+        )
+        if not self.outputs:
+            raise ValueError(
+                "Both normal fits retained the already evaluated additive state"
+            )
+        self.primary = [(name, base) for name in self.outputs for base in self.anchors]
+        if len(self.outputs) == 2:
+            self.primary.append(self.outputs)
+        self.pairs = self.primary
+        if deploy:
+            self.models = {
+                k: train.ATGFormer.load(self.output / f"{k}.pt") for k in self.outputs
+            }
+            self.detector = train.FrozenATG(train.INITIAL)
+            self.context = load_sensor_match(self.detector, train.PAIRED / "aligned.pt")
+
+    def readouts(self, data, space, xyzi):
+        import train
+
+        outputs = {k: net(xyzi).cpu().numpy() for k, net in self.models.items()}
+        initial = dict(data, **train.support(self.detector.network, data))
+        outputs["paper"] = train.readout(initial, space, "paired-maximum")[1]
+        outputs["additive"] = train.readout(initial, space, "additive")[1]
+        fitted = dict(data, **train.support(self.context, data))
+        outputs["context"] = train.readout(fitted, space, "additive")[1]
+        return outputs
+
+
 def calibrate(study, version):
     """Fit one full-scan cutoff per readout, independently of the branch quantiles."""
     import train
@@ -1590,10 +1632,11 @@ def complete(directory, study):
         )
     }
     packed = None
-    if study in (SharedStudy, RetentionStudy):
+    if study in (SharedStudy, RetentionStudy) or isinstance(study, EnergyStudy):
         import train
 
-        # Both fits use the identical frozen host, checked in their anchor runs.
+        # Define the same strata by the historical host for every model, even
+        # after updating the semantic encoder in end-to-end experiments.
         packed = np.load(train.SHARED / "confidence.npy", mmap_mode="r")
         meta["confident"] = np.empty(n, bool)
         far, exposed = [], []
@@ -3382,6 +3425,9 @@ def main():
             "inherit-retention",
             "inherit-energy",
             "energy-signal",
+            "energy-dev",
+            "energy-full",
+            "energy-transfer",
             "retention-dev",
             "retention-full",
             "retention-normal",
@@ -3426,6 +3472,13 @@ def main():
             return inherit(
                 train.SHARED if args.action == "inherit" else train.RETENTION
             )
+        if args.action == "energy-dev":
+            return development(EnergyStudy(deploy=True))
+        if args.action == "energy-full":
+            study = EnergyStudy(deploy=False)
+            return complete(study.output, study)
+        if args.action == "energy-transfer":
+            return generalization(EnergyStudy(deploy=True))
         if args.action == "energy-signal":
             return energy_signal()
         if args.action == "inherit-energy":

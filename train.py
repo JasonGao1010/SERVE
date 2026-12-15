@@ -2837,6 +2837,174 @@ def link_loss(data, outcome, weights):
     return F.binary_cross_entropy_with_logits(logits, data[outcome], reduction="none")
 
 
+def energy_target():
+    """Choose a real normal observation before any detector comparison."""
+    signals = json.loads((ENERGY / "signal.json").read_text())
+    for outcome in ("change", "motion"):
+        test = signals["selection"][outcome]
+        if test["slope"] > 0 and test["gain"]["mean"] > 0:
+            return outcome, torch.tensor(
+                signals["links"][outcome][1], dtype=torch.float64
+            )
+    raise ValueError("Neither measured outcome has a supported positive link")
+
+
+def energy_groups(model, *, initial=None):
+    """Measure which weights receive a gradient or actually change, including the stem."""
+    sizes = {}
+    norms = {}
+    for name, param in model.named_parameters():
+        value = (
+            param.grad if initial is None else param.detach() - initial[name].to(param)
+        )
+        if value is None:
+            continue
+        group = name.split(".")
+        if name.startswith("encoder.host.backbone.embedding."):
+            k = "stem"
+        elif name.startswith("encoder.host.backbone."):
+            k = "backbone"
+        elif name.startswith("decoder.attention."):
+            k = ".".join(group[1:3])
+        else:
+            k = ".".join(group[:2])
+        sizes[k] = sizes.get(k, 0) + param.numel()
+        norms[k] = norms.get(k, 0.0) + value.detach().double().square().sum()
+    return {k: dict(size=sizes[k], norm=float(v.sqrt())) for k, v in norms.items()}
+
+
+def energy_gradient():
+    """Check a full backward pass from the deployed score alone, with no auxiliary loss."""
+    start = time.monotonic()
+    outcome, w = energy_target()
+    model = ATGFormer.load(ENERGY / "initial.pt")
+    key, batch = next(iter(energy_data("train").items()))
+    x, i = energy_scan(key, batch)
+    with torch.inference_mode():
+        deployed = model(x)
+    actual = model(x)
+    torch.testing.assert_close(actual, deployed, atol=0, rtol=0)
+    loss = link_loss(dict(batch, score=actual[i].double().cpu()), outcome, w).mean()
+    loss.backward()
+    groups = energy_groups(model)
+    if any(not math.isfinite(v["norm"]) for v in groups.values()) or not all(
+        groups[k]["norm"] > 0
+        for k in (
+            "stem",
+            "backbone",
+            "attention.0",
+            "attention.1",
+            "decoder.value",
+            "decoder.project",
+        )
+    ):
+        raise ValueError(f"Invalid scalar gradient: {groups}")
+    result = dict(
+        key=key,
+        outcome=outcome,
+        returns=len(x),
+        pairs=len(i),
+        loss=float(loss.detach()),
+        groups=groups,
+        parameters=sum(v.numel() for v in model.parameters()),
+        peak_gpu_bytes=torch.cuda.max_memory_allocated(),
+        seconds=time.monotonic() - start,
+    )
+    print(result, flush=True)
+    p.write_json(ENERGY / "gradient.json", result)
+
+
+@torch.inference_mode()
+def energy_metrics(model, samples, outcome, weights, *, verify=False):
+    data = energy_predictions(model, samples, verify=verify)
+    loss = link_loss(data, outcome, weights)
+    if not (loss.isfinite().all() and data["ce"].isfinite().all()):
+        raise ValueError("Nonfinite normal predictions")
+    y = data["score"]
+    return dict(
+        n=len(y),
+        loss=float(loss.mean()),
+        semantic=float(data["ce"].double().mean()),
+        wrong=int(data["wrong"].sum()),
+        quantiles=torch.quantile(y, y.new_tensor([0, 0.01, 0.5, 0.99, 1])).tolist(),
+    )
+
+
+def fit_energy(decoder_only):
+    """Predict a fixed normal observation with a single scan and the actual score."""
+    start = time.monotonic()
+    outcome, w = energy_target()
+    name = "decoder" if decoder_only else "energy"
+    path = ENERGY / f"{name}.pt"
+    if path.exists():
+        raise FileExistsError(path)
+    model = ATGFormer.load(ENERGY / "initial.pt")
+    if decoder_only:
+        model.requires_grad_(False)
+        model.decoder.requires_grad_(True)
+    params = [v for v in model.parameters() if v.requires_grad]
+    opt = torch.optim.Adam(params, lr=1e-5)
+    train = energy_data("train")
+    valid = energy_data("selection")
+    keys = list(train)
+    rng = np.random.default_rng(206)
+    norm = sum(len(b["slot"]) for b in train.values()) / len(keys)
+    history = {}
+    selected = 0
+    step = 0
+    report = dict(
+        target=outcome, history=history, trainable=sum(v.numel() for v in params)
+    )
+
+    def evaluate():
+        nonlocal selected
+        v = energy_metrics(model, valid, outcome, w, verify=step == 0)
+        history[step] = v
+        if step and v["loss"] < history[selected]["loss"]:
+            selected = step
+            disk_save(model.state_dict(), path)
+        report.update(
+            selected=selected,
+            seconds=time.monotonic() - start,
+            peak_gpu_bytes=torch.cuda.max_memory_allocated(),
+        )
+        p.write_json(ENERGY / f"{name}.json", report)
+        print(name, step, v, selected, round(report["seconds"], 1), flush=True)
+
+    evaluate()
+    for _ in range(2):
+        for j in rng.permutation(len(keys)):
+            key = keys[j]
+            batch = train[key]
+            x, idx = energy_scan(key, batch)
+            opt.zero_grad(set_to_none=True)
+            score = model(x)[idx].double().cpu()
+            loss = link_loss(dict(batch, score=score), outcome, w).sum() / norm
+            loss.backward()
+            gradient = torch.nn.utils.clip_grad_norm_(
+                params, 1.0, error_if_nonfinite=True
+            )
+            opt.step()
+            step += 1
+            if step % 16 == 0:
+                print(
+                    f"{name} {step} gradient {float(gradient):.6g} elapsed {time.monotonic() - start:.1f}s peak {torch.cuda.max_memory_allocated() / 1.0e9:.2f} GB",
+                    flush=True,
+                )
+            if step in (48, 192, 384):
+                evaluate()
+    del opt, model, params
+    initial = torch.load(ENERGY / "initial.pt", map_location="cpu", weights_only=True)
+    model = ATGFormer.load(path if selected else ENERGY / "initial.pt")
+    report["changes"] = energy_groups(model, initial=initial)
+    if energy_metrics(model, valid, outcome, w) != history[selected]:
+        raise ValueError("Saved model did not reproduce selection")
+    report["transfer"] = energy_metrics(model, energy_data("transfer"), outcome, w)
+    report["seconds"] = time.monotonic() - start
+    p.write_json(ENERGY / f"{name}.json", report)
+    print(name, "selected", selected, "transfer", report["transfer"], flush=True)
+
+
 @torch.no_grad()
 def initialize_retention():
     """Set units on matched training rows without changing any decision."""
@@ -3235,6 +3403,8 @@ def main():
             "initialize-shared",
             "initialize-retention",
             "initialize-energy",
+            "energy-gradient",
+            "energy",
             "retention",
             "joint",
             "score",
@@ -3242,6 +3412,11 @@ def main():
     )
     parser.add_argument(
         "--include-parent", action="store_true", help="Also export registered controls."
+    )
+    parser.add_argument(
+        "--decoder-only",
+        action="store_true",
+        help="Hold encoder and templates fixed in the energy control.",
     )
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--directory", type=Path)
@@ -3253,6 +3428,10 @@ def main():
         return collect_normal()
     if args.action == "repeats":
         return collect_repeats()
+    if args.action == "energy-gradient":
+        return energy_gradient()
+    if args.action == "energy":
+        return fit_energy(args.decoder_only)
     if args.action == "initialize-energy":
         return initialize_energy()
     if args.action == "initialize-retention":
@@ -3269,7 +3448,15 @@ def main():
         return fit()
     if args.checkpoint is None or args.directory is None:
         parser.error("Scoring requires --checkpoint and --directory")
-    model = FrozenATG(args.checkpoint)
+    weights = torch.load(
+        args.checkpoint, map_location="cpu", weights_only=True, mmap=True
+    )
+    if "decoder.project.weight" in weights:
+        if args.include_parent:
+            parser.error("Energy checkpoints each deploy one network")
+        model = ATGFormer.load(args.checkpoint)
+    else:
+        model = FrozenATG(args.checkpoint)
     if args.include_parent:
         return score_with_controls(model, args.directory, args.checkpoint)
     p.score_validation(model.predict, args.directory, args.checkpoint)
