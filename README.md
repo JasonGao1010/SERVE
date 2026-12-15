@@ -121,6 +121,10 @@ python study.py joint-full
 
 The controls compare a retrained factorized model, the same fitted weights without row conditioning and the effects of retaining hard spatial masks. The five previous full runs for paper, additive, context, paired and regions supply fixed comparisons. The metric commands require the corresponding complete native files. Large tensors and the sampled normal inputs remain local.
 
+## Registered physical measurements
+
+Run `python study.py revisits` and then `python study.py surface` after the normal observations are available. Both use raw point clouds and frame poses from STU 206, STU 201 and CUDAL 34. The latter compares adaptive smoothing, fixed smoothing and donor selection for a measured later neighborhood. No second frame enters the detector. See the [matched comparisons](docs/experiments.md#which-neighbors-improve-a-later-geometry-prediction).
+
 ## Provenance and scope
 
 The Git repositories exclude the original initializer, intermediate and final checkpoints. The retained semantic parameters were extracted from the original detector. The other active parameters were reconstructed from historical training code, records and normal scans. Original and reconstructed checkpoint byte identities differ. The detector path includes a constructor dependency on the initializer, even though its state is replaced by the final checkpoint.

@@ -209,3 +209,24 @@ Relative to context, using the marginal sets decreased error by .00729 [.00572, 
 Within fixed raw class, file and metre bins, we exchanged the later targets for distant observations at 42,550 and 16,068 endpoints. The two baseline means conditional only on those controls had unchanged error to numerical precision. The change for the shared A,G prediction was +.00489 [.00396, .00596] and +.00534 [.00450, .00635]. For the measured current moment it was +.14806 [.13968, .15682] and +.12623 [.11961, .13245]. Direct geometry contains much more location-specific information in this test than the shortlists preserve. Repeating that geometry can also repeat sampling artifacts. It is neither an anomaly score nor evidence that adding a raw surface penalty will improve detection.
 
 All intervals resample four source-frame blocks. Cases are restricted to stable, labeled surfaces. The 71.2 s CPU run used one thread and 1,323,472 KiB peak RSS. The numerical checks independently reconstructed five later moments on 206/000001 to within 4.53×10⁻¹⁵ and verified reciprocal indices against full distance vectors. Local record in `assets/runs/atg/revisits.json`, command `python study.py revisits`.
+
+## Which neighbors improve a later geometry prediction?
+
+[Protocol](../program.md#which-local-surface-observations-should-be-combined) and [estimator](https://github.com/JasonGao1010/SERVE/blob/03ea134/train.py). The 190,911 fit centers, 53,574 STU 201 centers and 19,594 CUDAL 34 centers are the same registered measurements as in the preceding study. Squared Frobenius errors use genuine later returns. Boundaries have at least one valid donor from a different known region. There were 1,598 and 683 such centers respectively. The two thing subsets have 1,120 and 291 centers.
+
+| Estimate from the source | 201 | 201 boundary | 201 thing | 34 | 34 boundary | 34 thing |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Measured center | .04852 | .05734 | .05632 | .07402 | .06162 | .05848 |
+| Equal with center | .04879 | .07359 | .05678 | .06206 | .06253 | .04703 |
+| Fitted common logit | .03993 | .05155 | .04694 | .05782 | .05080 | .04604 |
+| Physical edges | .03919 | .04897 | .04521 | .05764 | .04959 | .04456 |
+| Physical and direction tensors | .03861 | .04763 | .04490 | .05734 | .04899 | .04432 |
+| Full attention | .03860 | .04747 | .04494 | .05736 | .04912 | .04438 |
+| Equal donors at the fitted mass | .03910 | .05346 | .04577 | .05689 | .05086 | .04470 |
+| Cycled donors at the fitted mass | .03913 | .05269 | .04574 | .05701 | .05089 | .04417 |
+
+**Strength and destination have different transfer behavior.** The full estimator lowered average error relative to a fitted constant on both 201 and 34 by .00133 [.00118, .00147] and .00046 [.00019, .00070]. At unchanged off-center mass, the gain over uniform assignment on 201 was .00050 [.00037, .00063]. On 34 the same contrast reversed, a loss of .00047 [.00010, .00087]. Rotating weights among valid edges gave the same sign reversal. The full estimator predicted 58.7% and 62.2% average off-center mass respectively. At labeled boundaries 31.6% and 29.8% of determined donors were outside the center's region. They received 22.4% and 23.8% of the assigned off-center mass on determined edges. Assigning weights to individual donors helped on that subset on both drives, but those centers constitute only 3.0% and 3.5% of all pairs.
+
+The extra eight encoded features reduced error by .000016 [.000009, .000023] on 201 and increased it by .000014 [−.000007, .000033] on 34. Most of the evidence for adaptive geometry filtering can therefore be obtained directly from the raw scan. The off-center mass intervention retains a value predicted with the full inputs. It is not an independently refitted restricted model.
+
+The first attempt stopped before fitting when the overlap report compared integer lag keys with the strings read from JSON. After correcting the key type all per-file counts and overlap totals matched. Sparse and whole-scan fields matched for all 925 paired centers in 206/000001. Explicit quadratic forms, cyclic weights, finite differences and direct center errors were checked. Run `python study.py surface` after the previous diagnostic. The complete command took 118.3 s, one CPU thread and 2,576,364 KiB peak RSS. The fitted coefficients and held contrasts are local in `assets/runs/atg/surface.json`.
