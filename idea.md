@@ -204,3 +204,28 @@ $$
 where the two sets $H$ are $J$ and its complement. Learn a continuous compatibility $u_t(X)$ from the first observation. At $\gamma=1$ and $u=0$ the reference calculation is recovered. The four joint IDs, bank order and $D$ never change. Holding $\gamma$ fixed while changing the two distributions separates how much to trust the present set from which other explanations to consider.
 
 Predicting $y$ is identifiable from genuine normal pairs. Whether independent scene evidence improves that forecast is an empirical question. A distribution near the prior can suppress both useful and spurious conflicts. The [prior-adjusted product](docs/related.md#comparing-two-forecasts-for-the-same-row) is an exact rewrite at initialization. Its interpretation as a likelihood ratio after learning additionally requires calibrated posteriors for one variable, a common prior and conditional independence of the observations. The shared sensor and spatial correlations threaten all three. Test the two individual forecasts, their normalized combination and a held-out shape measurement separately. No correspondence accuracy by itself establishes a gain in anomaly ranking.
+
+## Experiment 4. Predicting the next observation from the current scan
+
+On real registered returns, [the three-set product](docs/experiments.md#predicting-a-later-normal-retrieval) improves the probability of covering the next set and hurts individual ID prediction relative to J alone. Yet A and G each help predict *how much* of that set will stay. The joint first ID persists on only 38.36% of STU 201 pairs. This is evidence for estimating conditional probabilities directly. A detector that trusts all four equally on every observation discards measurable information.
+
+**The prediction unit is a normal memory row observed again at the same surface.** It is defined by the frozen sensor. It is neither a physical point track nor a ground-truth category. The target is drawn uniformly from the four measured matches on a registered second scan. The estimator sees the first observation only. Static nearby surfaces are overrepresented in the training correspondences, and the temporal offset differs between datasets. Preserve learning on the entire normal training sample for the measurements available without registration.
+
+The center predicts $\gamma$ with the range and both streams' standardized features, distances to the four paired rows, within-set dispersion and overlap with marginal retrievals. The first equation below starts at one. The two remaining queries distinguish competition *among* current matches from the less constrained alternatives outside. For the 125-vector $x$ and standardized normal row $z_t$,
+
+$$
+\gamma=e^{-\rho}+(1-e^{-\rho})\sigma(x^\top w+c),\quad \rho\geq0,\qquad
+u_t^H=\frac{(x^\top W_H)z_t}{\sqrt{112}},\quad H\in\{J,\bar J\}.
+$$
+
+Here $\rho,w,c,W_H$ all start at zero. At initialization the two restricted softmaxes reduce to the inherited prior renormalized within their sets. The center places all mass on the current set. No learned weights replace the ordered retrieval or its distance. The second query trains even when its evidence has zero initial influence, since its supervised task is conditional on the later ID falling outside J.
+
+The scene independently predicts the same target from the twelve neighboring cells and range. Its attention supplies a shared normal reference for three tasks. It predicts the complete feature vector, sends a template message to the eight spatial relations and combines with the center to explain the withheld local code. The shape likelihood trains both predictors through the prior-adjusted posterior. There is no label for agreement or anomaly. A useful reliability estimate could keep a repeatable conflict visible and reduce suspicion of an unstable one. It could also erase real anomaly evidence. Normal prediction and detection comparisons answer different questions.
+
+For set $H$, use the unnormalized center log weight $v_t=\log b_t+u_t^H$. Define $C_H=\mathrm{LSE}_H(v)-\mathrm{LSE}_H(\log\pi+u^H)$ and $\ell_H=\mathbb E_{\mathrm{softmax}_H(\log\pi+u^H)}h_t(k)$. Then
+
+$$v_{\rm out}=(1-\gamma)e^{C_J-C_{\bar J}},\quad
+d=\gamma+v_{\rm out},\quad C=C_J-\log d,\quad
+L=\log b_L(k)-\log\left(\ell_J+\frac{v_{\rm out}}{d}(\ell_{\bar J}-\ell_J)\right).$$
+
+At zero updates the correction to each inherited term is exactly zero under the original FP32 reductions. In a calculation on 2,048 real training returns, the two-set formula matched a direct dense prior quotient within $1.34\times10^{-15}$ in FP64 at both limiting masses and at intermediate values. This identity does not establish that multiplying the two fitted forecasts is appropriate. The combined forecast must be compared with the center and scene separately.

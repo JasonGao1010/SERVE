@@ -373,3 +373,96 @@ The CUDAL 34 panel uses 32 scans and 2,828,996 known returns. The 741,190 mistak
 | uncoupled | 3.42243 | 1,372 | 0.04850% | 0.30972% | 0.00805% | 0.16244% |
 
 The same-weight intervention changes total alarms by 78. The primary improves over the unconditioned model here but emits 134 more alarms than SERVE. Macro rates and pooled rates order these systems differently. This motivates the separately specified panel on six additional normal routes. No transfer or development scores entered selection. Calibration, transfer, matched development prediction and comparison took 405.2 seconds, with 1.92 GB peak allocated GPU memory. Local records are in `assets/runs/atg/shared/{calibration,transfer,dev}.json`.
+
+## Predicting a later normal retrieval
+
+The [observations](../program.md#how-predictable-is-the-retained-mass) use the same mutual correspondences as the surface study. We ran the frozen two-view sensor on the actual second scans and indexed the measured returns with the registered target slots. The first file of each split matched whole-scan features, local codes, marginal and joint IDs and host predictions exactly. Registration recovered all earlier per-file counts and the known-class and slot checks passed. The 206, 201 and 34 splits have 190,911, 53,574 and 19,594 matched centers respectively. The target is an observed retrieval under this sensor. An association across two scans does not imply an unchanging physical surface, uniform coverage or an independently measured semantic property.
+
+### Which identities persist?
+
+On training pairs the first retrieved joint ID persisted in 39.84% of observations, with 53.27% of all four IDs retained. All four survived in 19,698 pairs and none survived in 16,816. The last five columns below count pairs by the number of surviving IDs. The local code persisted in 80.96% on 201 and 66.38% on 34.
+
+| Route | Retrieval | First unchanged | Fraction retained | Zero | One | Two | Three | Four |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 201 | A | 35.17% | 48.27% | 8,079 | 11,757 | 14,848 | 13,564 | 5,326 |
+| 201 | G | 49.78% | 64.92% | 1,604 | 6,201 | 14,312 | 21,539 | 9,918 |
+| 201 | J | 38.36% | 50.01% | 6,518 | 11,843 | 15,492 | 14,531 | 5,190 |
+| 34 | A | 35.21% | 50.66% | 2,317 | 4,236 | 5,574 | 5,546 | 1,921 |
+| 34 | G | 44.18% | 60.09% | 1,046 | 2,874 | 5,628 | 7,219 | 2,827 |
+| 34 | J | 40.73% | 53.31% | 1,912 | 3,822 | 5,753 | 5,976 | 2,131 |
+
+### What additional information does a stream supply?
+
+Rows identify the fitting target (first or repeated retrieval) and the observations supplied to a categorical Bayesian update. The scene forecast is common to all rows within a fit. A, G and J denote the three first-scan sets. A concatenation of letters denotes the product of the corresponding likelihoods. The mixture averages the three individually normalized forecasts. Every row is tested against the same second retrieval. The losses are in nats per center, averaged over four identities for the ID column. The mass column gives the probability allocated to the *first* J. Higher mass need not be better.
+
+| Fit and observation | 201 later ID | 34 later ID | 201 set | 34 set | 201 first shape | 34 first shape | 201 later shape | 34 later shape | 201 mass | 34 mass |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| same-scene | 4.5131 | 4.7752 | 2.6541 | 2.7085 | 2.0831 | 2.7081 | 2.0877 | 2.6595 | 0.1268 | 0.1330 |
+| same-A | 3.9690 | 4.2344 | 1.8212 | 1.8838 | 1.9079 | 2.6164 | 1.9188 | 2.5732 | 0.3182 | 0.3007 |
+| same-G | 4.2513 | 4.5001 | 2.0858 | 2.1819 | 1.7962 | 2.5227 | 1.8101 | 2.5041 | 0.2227 | 0.2130 |
+| same-AG | 4.0724 | 4.2551 | 1.5983 | 1.6439 | 1.7575 | 2.5117 | 1.7736 | 2.4982 | 0.4046 | 0.3894 |
+| same-J | 3.8059 | 4.0147 | 1.6071 | 1.6285 | 1.8861 | 2.5960 | 1.8979 | 2.5602 | 0.4442 | 0.4205 |
+| same-JA | 4.1037 | 4.2704 | 1.4667 | 1.4465 | 1.8398 | 2.5887 | 1.8539 | 2.5590 | 0.6152 | 0.5892 |
+| same-JG | 4.0061 | 4.1787 | 1.4566 | 1.4888 | 1.7535 | 2.5138 | 1.7693 | 2.5035 | 0.5222 | 0.5061 |
+| same-JAG | 4.3809 | 4.4975 | 1.3999 | 1.3847 | 1.7520 | 2.5304 | 1.7688 | 2.5212 | 0.6611 | 0.6438 |
+| same-mix | 3.7702 | 3.9684 | 1.7123 | 1.7639 | 1.8385 | 2.5489 | 1.8516 | 2.5171 | 0.3284 | 0.3114 |
+| repeat-scene | 4.5243 | 4.7789 | 2.6566 | 2.7077 | 2.0865 | 2.7092 | 2.0915 | 2.6601 | 0.1288 | 0.1323 |
+| repeat-A | 4.0234 | 4.3081 | 1.9268 | 2.0111 | 1.9247 | 2.6288 | 1.9328 | 2.5794 | 0.2793 | 0.2623 |
+| repeat-G | 4.2678 | 4.5052 | 2.1067 | 2.1908 | 1.8066 | 2.5312 | 1.8147 | 2.5035 | 0.2207 | 0.2082 |
+| repeat-AG | 4.1018 | 4.2875 | 1.6886 | 1.7334 | 1.7701 | 2.5201 | 1.7792 | 2.4942 | 0.3596 | 0.3454 |
+| repeat-J | 3.8962 | 4.1497 | 1.7993 | 1.8548 | 1.9130 | 2.6157 | 1.9207 | 2.5708 | 0.3337 | 0.3138 |
+| repeat-JA | 3.9922 | 4.2277 | 1.5681 | 1.6003 | 1.8525 | 2.6010 | 1.8624 | 2.5594 | 0.4739 | 0.4494 |
+| repeat-JG | 4.0341 | 4.2265 | 1.6013 | 1.6401 | 1.7663 | 2.5206 | 1.7754 | 2.4981 | 0.4131 | 0.4011 |
+| repeat-JAG | 4.2384 | 4.4008 | 1.4766 | 1.4870 | 1.7550 | 2.5322 | 1.7656 | 2.5103 | 0.5276 | 0.5165 |
+| repeat-mix | 3.8950 | 4.1139 | 1.8588 | 1.9249 | 1.8599 | 2.5670 | 1.8675 | 2.5260 | 0.2779 | 0.2614 |
+
+Paired changes in individual later ID loss with 95% four-frame block intervals. More negative is better.
+
+| Observation contrast | 201 later ID change | 34 later ID change |
+| --- | ---: | ---: |
+| repeat-JAG vs repeat-J | 0.3421 [0.2639, 0.4393] | 0.2511 [0.1834, 0.3251] |
+| repeat-JAG vs repeat-JG | 0.2043 [0.1668, 0.2483] | 0.1743 [0.1432, 0.2088] |
+| repeat-JAG vs repeat-JA | 0.2461 [0.1938, 0.3068] | 0.1730 [0.1501, 0.1967] |
+| repeat-JAG vs repeat-AG | 0.1366 [0.0965, 0.1778] | 0.1133 [0.0845, 0.1406] |
+| repeat-JAG vs repeat-mix | 0.3434 [0.2711, 0.4306] | 0.2869 [0.2152, 0.3647] |
+| repeat-JAG vs same-JAG | −0.1425 [−0.1754, −0.1123] | −0.0967 [−0.1178, −0.0747] |
+| repeat-J vs same-J | 0.0904 [0.0676, 0.1127] | 0.1350 [0.1172, 0.1540] |
+| repeat-mix vs same-mix | 0.1248 [0.1087, 0.1404] | 0.1455 [0.1318, 0.1579] |
+| repeat-J vs repeat-scene | −0.6281 [−0.6772, −0.5762] | −0.6293 [−0.6813, −0.5768] |
+| repeat-AG vs repeat-G | −0.1661 [−0.2109, −0.1201] | −0.2177 [−0.2530, −0.1797] |
+| repeat-AG vs repeat-A | 0.0784 [0.0209, 0.1423] | −0.0206 [−0.0633, 0.0207] |
+
+Changing the target of the product fit to the later retrieval lowers its loss compared with the same-scan fit. The corresponding changes **hurt** the single J and mixture models. Both A and G hurt individual ID prediction when added to the other and J. Their product also loses to J alone and to the mixture on both drives. It allocates useful mass to the observed union but too unevenly among alternatives. The single-target effect again differs from the set effect.
+
+For a withheld first-scan local code the product of all three improves on J by 0.1580 and 0.0835 nats on 201 and 34. The gain over JG on 201 is 0.0114 [0.0035, 0.0180], but adding A to JG **costs** 0.0116 [0.0053, 0.0178] nats on 34. The corresponding later-code changes are −0.0098 and +0.0122. These results do not justify an independence product or a uniform benefit of all three observations.
+
+The things panels contain only 1,120 and 291 matched centers. There are 5,695 and 4,982 wrong predictions on mapped known targets. The last two columns give the increase in ID loss when exchanging second-scan targets at the same first-scan class, file and integer metre among the 42,550 and 16,068 exchangeable rows. These are diagnostics only. A large increase can coexist with poor forecasting under the true correspondence.
+
+| Observation | 201 things | 34 things | 201 wrong | 34 wrong | 201 exchanged change | 34 exchanged change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| same-JAG | 3.4211 | 2.8020 | 5.5182 | 5.7863 | 3.0510 [2.7767, 3.3718] | 4.3931 [3.7857, 4.9599] |
+| repeat-scene | 4.6329 | 3.7671 | 5.5536 | 5.6134 | 0.3116 [0.2387, 0.4162] | 1.0701 [0.8246, 1.3021] |
+| repeat-J | 3.7122 | 3.1215 | 4.8842 | 5.0606 | 1.1812 [1.0545, 1.3412] | 2.1195 [1.7377, 2.4570] |
+| repeat-A | 3.9057 | 3.3095 | 5.0332 | 5.2356 | 1.0438 [0.9149, 1.2110] | 1.9975 [1.6473, 2.3228] |
+| repeat-G | 3.8606 | 3.0986 | 5.3263 | 5.6580 | 0.8687 [0.7760, 1.0027] | 1.7506 [1.4497, 2.0237] |
+| repeat-AG | 3.5759 | 2.9472 | 5.1049 | 5.4741 | 1.6009 [1.4545, 1.7940] | 2.6779 [2.2736, 3.0526] |
+| repeat-JAG | 3.4371 | 2.8271 | 5.2962 | 5.6987 | 2.4705 [2.2467, 2.7319] | 3.7273 [3.1853, 4.2281] |
+| repeat-mix | 3.7040 | 3.1208 | 4.8328 | 4.9965 | 1.0037 [0.9043, 1.1382] | 1.8579 [1.5434, 2.1508] |
+
+### What predicts the amount to retain?
+
+The binary outcomes are the four indicators of a later ID belonging to J. The regression uses the fraction as its training target and reports mean per-indicator Brier scores. Both streams contain information about this fraction even though multiplying their categorical likelihoods fails the individual ID test.
+
+| Retention predictors | 201 Brier | 34 Brier | 201 predicted | 34 predicted |
+| --- | ---: | ---: | ---: | ---: |
+| constant | 0.251059 | 0.248906 | 0.532691 | 0.532691 |
+| range | 0.250185 | 0.248593 | 0.521638 | 0.526834 |
+| a | 0.238565 | 0.241940 | 0.534371 | 0.553883 |
+| g | 0.240791 | 0.242022 | 0.523679 | 0.526572 |
+| ag | 0.234903 | 0.239002 | 0.520238 | 0.540688 |
+| raw | 0.234864 | 0.238963 | 0.519898 | 0.540996 |
+| surface | 0.234808 | 0.239092 | 0.519446 | 0.540553 |
+
+Including both streams improves on A alone by 0.00366 [0.00201, 0.00529] and 0.00294 [0.00215, 0.00379]. Against G alone the improvements are 0.00589 and 0.00302. The physical filter improves over the raw moment by 0.000055 [0.000004, 0.000111] on 201 but costs 0.000129 [0.000065, 0.000186] on 34. The filtered features require additional geometry and add little to the existing learned coordinates on 201. The simpler A and G regression is the reference for the next mechanism. It still overpredicts retention on 201 by two percentage points.
+
+The [collection and comparison](https://github.com/JasonGao1010/SERVE/tree/c9746c6) took 370.4 and 19.2 seconds. Peak GPU allocation was 1.91 GB for collection. Peak RSS was 3,285,980 and 3,154,368 KiB. Local records are in `assets/runs/atg/repeats/`. No second-scan field is needed at deployment.
