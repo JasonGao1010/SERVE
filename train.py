@@ -2963,15 +2963,15 @@ def energy_groups(model, *, initial=None):
 def energy_gradient():
     """Check a full backward pass from the deployed score alone, with no auxiliary loss."""
     start = time.monotonic()
-    outcome, w = energy_target()
     model = ATGFormer.load(ENERGY / "initial.pt")
     key, batch = next(iter(energy_data("train").items()))
     x, i = energy_scan(key, batch)
+    actual = model(x)
     with torch.inference_mode():
         deployed = model(x)
-    actual = model(x)
     torch.testing.assert_close(actual, deployed, atol=0, rtol=0)
-    loss = link_loss(dict(batch, score=actual[i].double().cpu()), outcome, w).mean()
+    # Probe the Jacobian of the score without choosing a target or updating weights.
+    loss = actual[i].double().mean()
     loss.backward()
     groups = energy_groups(model)
     if any(not math.isfinite(v["norm"]) for v in groups.values()) or not all(
@@ -2988,7 +2988,7 @@ def energy_gradient():
         raise ValueError(f"Invalid scalar gradient: {groups}")
     result = dict(
         key=key,
-        outcome=outcome,
+        outcome="mean_score",
         returns=len(x),
         pairs=len(i),
         loss=float(loss.detach()),
