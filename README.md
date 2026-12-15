@@ -129,6 +129,25 @@ Run `python study.py revisits` and then `python study.py surface` after the norm
 
 Use `python train.py repeats` to encode real later observations on the same registered pairs, followed by `python study.py transitions` for matched normal prediction. This measures whether a normal template remains plausible across scans. The input is the earlier observation. The targets are separate measured identities and local codes.
 
+## Predicting a repeated retrieval
+
+Fit the fourth detector after the repeated normal measurements have been collected. Its initializer uses the original sensor and scene weights. Development and full evaluation also require the shared model's native exports. The constant and fixed-set readouts are same-weight interventions. Keep the fitting and scoring checkpoints separate.
+
+```bash
+python train.py initialize-retention
+python study.py inherit-retention
+python train.py retention
+python study.py retention-normal
+python study.py retention-dev
+run=assets/runs/atg/retention
+python train.py score --checkpoint "$run/retention.pt" --directory "$run" --include-parent
+for name in retention constant fixed-set retention-hard
+do
+    python -c "import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS / 'atg/$name'))"
+done
+python study.py retention-full
+```
+
 ## Provenance and scope
 
 The Git repositories exclude the original initializer, intermediate and final checkpoints. The retained semantic parameters were extracted from the original detector. The other active parameters were reconstructed from historical training code, records and normal scans. Original and reconstructed checkpoint byte identities differ. The detector path includes a constructor dependency on the initializer, even though its state is replaced by the final checkpoint.

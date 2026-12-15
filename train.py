@@ -737,7 +737,17 @@ class Scene(nn.Module):
         return band, seen, hidden, prior, logits
 
     def explain(
-        self, data, expected, band, prior, logits, center, *, update=None, shape=None
+        self,
+        data,
+        expected,
+        band,
+        prior,
+        logits,
+        center,
+        *,
+        update=None,
+        shape=None,
+        alternative=None,
     ):
         """The same event and row factors enter both terms of the odds ratio."""
         refs, local = data["reference_ids"], data["local"]
@@ -754,6 +764,15 @@ class Scene(nn.Module):
         if shape is None:
             shape = self.local_table[band[:, None], refs, local[:, None]]
         likelihood = (shape * selected.softmax(1)).sum(1)
+        if alternative is not None:
+            # Each set has a center mass and an average scene-to-prior ratio.
+            # Divide the summed ratio by the inside ratio before taking logs
+            # to keep the original FP32 reduction exact at unit retention.
+            retain, outside_cost, outside_likelihood = alternative
+            other = (1 - retain) * (surprise - outside_cost).exp()
+            mass = retain + other
+            surprise = surprise - mass.log()
+            likelihood = torch.lerp(likelihood, outside_likelihood, other / mass)
         shape_loss = -likelihood.log()
         if expected is None:
             expected = data["context"] @ self.ridge + self.bias
@@ -845,21 +864,11 @@ class TemplateAttention(Scene):
         return y
 
 
-class SharedAttention(Scene):
-    """One scene query generates joint, A, G, shape and region predictions.
+class ObservationAttention(Scene):
+    """A row predicts local shape and contributes to the region query."""
 
-    The control draws an independent latent row for each observed stream.
-    A unit-weight uniform draw from each measured four-entry set is the
-    target distribution. Each observation thus contributes sixteen pairs.
-    """
-
-    def __init__(self, codes, *, shared=True):
+    def __init__(self, codes):
         super().__init__(3)
-        self.shared = shared
-        self.register_buffer("profiles", torch.zeros(2, NREF, NREF))
-        self.strength = nn.Parameter(torch.zeros(2))
-        self.appearance = nn.Parameter(torch.zeros(112, 48))
-        self.geometry = nn.Parameter(torch.zeros(112, 64))
         self.shape = nn.Parameter(torch.zeros(112, codes))
         self.region_input = nn.Parameter(torch.zeros(112, 16))
 
@@ -874,6 +883,32 @@ class SharedAttention(Scene):
         if self.local_table[:, :, : self.shape.shape[1]].min() <= 0:
             raise ValueError("Missing local emissions")
 
+    def shape_table(self, z):
+        base = self.local_table[:, :, : self.shape.shape[1]]
+        # A normalized logit tilt relative to the original probability law.
+        # The ratio is exactly 1 when the projection is zero, including all
+        # original FP32 rounding in the historical local table.
+        before = base.log()
+        ratio = (before + z @ self.shape).log_softmax(-1) - before.log_softmax(-1)
+        return base * ratio.exp()
+
+
+class SharedAttention(ObservationAttention):
+    """One scene query generates joint, A, G, shape and region predictions.
+
+    The control draws an independent latent row for each observed stream.
+    A unit-weight uniform draw from each measured four-entry set is the
+    target distribution. Each observation thus contributes sixteen pairs.
+    """
+
+    def __init__(self, codes, *, shared=True):
+        super().__init__(codes)
+        self.shared = shared
+        self.register_buffer("profiles", torch.zeros(2, NREF, NREF))
+        self.strength = nn.Parameter(torch.zeros(2))
+        self.appearance = nn.Parameter(torch.zeros(112, 48))
+        self.geometry = nn.Parameter(torch.zeros(112, 64))
+
     def laws(self):
         """Two trainable row distributions and a range-specific shape law."""
         z = (self.rows - self.rows.mean(0)) / self.rows.std(0).clamp_min(1e-6)
@@ -884,13 +919,7 @@ class SharedAttention(Scene):
             change = (z @ w) @ key.T / math.sqrt(key.shape[1])
             logits = self.strength[i] * self.profiles[i] + change
             result.append(logits.softmax(1).T.contiguous())
-        base = self.local_table[:, :, : self.shape.shape[1]]
-        # A normalized logit tilt relative to the original probability law.
-        # The ratio is exactly 1 when the projection is zero, including all
-        # original FP32 rounding in the historical local table.
-        before = base.log()
-        ratio = (before + z @ self.shape).log_softmax(-1) - before.log_softmax(-1)
-        return *result, base * ratio.exp()
+        return *result, self.shape_table(z)
 
     def forward(self, data, expected=None, *, laws=None, report=False, condition=None):
         band, _, _, prior, logits = self.scene_distribution(data)
@@ -929,6 +958,147 @@ class SharedAttention(Scene):
         return y
 
 
+class RetentionAttention(ObservationAttention):
+    """Predict a real later match from the first center and its surrounding cells.
+
+    The detector retains all distances and ordered IDs. The two queries change
+    the mass allocated within and outside the original set for C and L only.
+    """
+
+    controls = ("constant", "fixed-set")
+
+    def __init__(self, codes):
+        super().__init__(codes)
+        self.register_buffer("location", torch.zeros(125))
+        self.register_buffer("scale", torch.ones(125))
+        self.register_buffer("average", torch.ones(()))
+        self.register_buffer("control_limits", self.quantiles.repeat(2, 1, 1))
+        self.release = nn.Parameter(torch.zeros(()))
+        self.retention_weight = nn.Parameter(torch.zeros(125))
+        self.retention_bias = nn.Parameter(torch.zeros(()))
+        self.inside = nn.Parameter(torch.zeros(125, 112))
+        self.outside = nn.Parameter(torch.zeros(125, 112))
+
+    def covariates(self, data):
+        ids = data["reference_ids"]
+        rows = self.rows[ids]
+        fields = [data["range"][:, None].log1p()]
+        for k, section in (("a_ids", slice(0, 48)), ("g_ids", slice(48, 112))):
+            x = data["feature"][:, section]
+            r = rows[:, :, section]
+            d = (x[:, None] - r).square().sum(2)
+            scatter = (
+                (r - r.mean(1, keepdim=True)).square().sum(2).mean(1, keepdim=True)
+            )
+            share = (
+                (ids[:, :, None] == data[k][:, None, :])
+                .any(2)
+                .to(x.dtype)
+                .mean(1, keepdim=True)
+            )
+            fields.extend((x, d, scatter, share))
+        return torch.cat(fields, dim=1)
+
+    def laws(self):
+        z = (self.rows - self.rows.mean(0)) / self.rows.std(0).clamp_min(1e-6)
+        return z, self.shape_table(z)
+
+    def query(self, data, z, control):
+        x = (self.covariates(data) - self.location) / self.scale
+        # A learned nonnegative release gives exactly unit retention before
+        # fitting. The derivative at zero is nonzero even for the first pair.
+        release = -torch.expm1(-self.release)
+        keep = 1 - release * torch.sigmoid(
+            -(x @ self.retention_weight + self.retention_bias)
+        )
+        ids = data["reference_ids"]
+        inner = ((x @ self.inside)[:, None, :] * z[ids]).sum(2) / math.sqrt(112)
+        outer = ((x @ self.outside) @ z.T) / math.sqrt(112)
+        if control == "constant":
+            keep = self.average.expand_as(keep)
+        elif control == "fixed-set":
+            keep = torch.ones_like(keep)
+            inner = torch.zeros_like(inner)
+            outer = torch.zeros_like(outer)
+        elif control is not None:
+            raise ValueError(f"Unknown control {control}")
+        return keep, inner, outer.scatter(1, ids, -torch.inf)
+
+    def forward(self, data, expected=None, *, laws=None, control=None):
+        band, _, _, prior, logits = self.scene_distribution(data)
+        center = logits.softmax(1) @ self.rows
+        z, table = self.laws() if laws is None else laws
+        keep, inside, outside = self.query(data, z, control)
+        selected = logits + outside
+        cost = torch.logsumexp(prior + outside, 1) - torch.logsumexp(
+            logits.log_softmax(1) + outside, 1
+        )
+        # This is the observed code's column across all 512 rows.
+        column = table[band, :, data["local"]]
+        likelihood = (selected.softmax(1) * column).sum(1)
+        shape = column.gather(1, data["reference_ids"])
+        y = self.explain(
+            data,
+            expected,
+            band,
+            prior,
+            logits,
+            center,
+            update=inside,
+            shape=shape,
+            alternative=(keep, cost, likelihood),
+        )
+        y["region_context"] = center @ self.region_input
+        y["retention"] = keep
+        return y
+
+    def forecast(self, data, later, *, control=None, report=False):
+        """Supervise two predictors without reading the later scan as an input."""
+        _, _, _, prior, logits = self.scene_distribution(data)
+        z, _ = self.laws()
+        keep, inside, outside = self.query(data, z, control)
+        ids = data["reference_ids"]
+        match = later[:, :, None] == ids[:, None, :]
+        retained = match.any(2)
+        lp_in = (prior.gather(1, ids) + inside).log_softmax(1)
+        lp_out = (prior + outside).log_softmax(1)
+        selected = torch.where(
+            retained, (match * lp_in[:, None, :]).sum(2), lp_out.gather(1, later)
+        )
+        scene = logits.log_softmax(1)
+        losses = dict(
+            scene_loss=-scene.gather(1, later).mean(1),
+            retention_brier=(keep[:, None] - retained.float()).square().mean(1),
+            conditional_loss=-selected.mean(1),
+        )
+        if report:
+            # Keep zero support at initialization. Evaluate in double to
+            # distinguish missing support from FP32 softmax underflow.
+            k = keep.double()[:, None]
+            q = ((1 - k) * lp_out.double().exp()).scatter(
+                1, ids, k * lp_in.double().exp()
+            )
+            p = scene.double().exp()
+            post = q * p / prior.double().exp()
+            post = post / post.sum(1, keepdim=True)
+            y = retained.double().mean(1)
+            losses.update(
+                observed=y,
+                predicted=keep,
+                constant_brier=(self.average - retained.float()).square().mean(1),
+            )
+            for name, prob in (("center", q), ("product", post), ("scene", p)):
+                torch.testing.assert_close(
+                    prob.sum(1), torch.ones_like(y), rtol=0, atol=2e-6
+                )
+                hit = prob.gather(1, later)
+                losses[name + "_identity"] = -hit.log().mean(1)
+                losses[name + "_set"] = -hit.sum(1).log()
+                losses[name + "_zeros"] = (hit == 0).sum(1)
+                losses[name + "_mass"] = prob.gather(1, ids).sum(1)
+        return losses
+
+
 MEASUREMENTS = (
     "feature_error",
     "reference_surprise",
@@ -954,7 +1124,7 @@ def gather(data, idx):
 def measure(network, data, **options):
     """Preserve the original full-scan regression and 8,192-row query layout."""
     expected = data["context"] @ network.ridge + network.bias
-    if isinstance(network, SharedAttention):
+    if isinstance(network, ObservationAttention):
         options["laws"] = network.laws()
     parts = []
     for start in range(0, len(expected), CHUNK):
@@ -995,7 +1165,10 @@ def readout(values, space, mode, membership=None):
 
 def support(network, data, **options):
     measured = measure(network, data, **options)
-    for name, key, q in zip("ECLU", MEASUREMENTS, network.quantiles):
+    limits = network.quantiles
+    if isinstance(network, RetentionAttention) and options.get("control") is not None:
+        limits = network.control_limits[network.controls.index(options["control"])]
+    for name, key, q in zip("ECLU", MEASUREMENTS, limits):
         measured[name] = excess(measured[key], q)
     return measured
 
@@ -1008,6 +1181,7 @@ def save_model(path, weights, network, mode):
         {
             "sensor": weights,
             "shared": network.shared if isinstance(network, SharedAttention) else None,
+            "retention": isinstance(network, RetentionAttention),
             "network": {k: v.detach().cpu() for k, v in network.state_dict().items()},
             "readout": mode,
         },
@@ -1037,7 +1211,9 @@ def load_model(path):
     the FP32 linear kernel. Training and deployment both use ordinary weights.
     """
     model = torch.load(path, map_location="cpu", weights_only=True)
-    if model.get("shared") is None:
+    if model.get("retention"):
+        network = RetentionAttention(int(model["sensor"]["fine_support.count"]))
+    elif model.get("shared") is None:
         network = TemplateAttention()
     else:
         network = SharedAttention(
@@ -1498,6 +1674,7 @@ LOSSES = (
 PAIRED = INITIAL.parent / "paired"
 REGIONS = INITIAL.parent / "regions"
 SHARED = INITIAL.parent / "shared"
+RETENTION = INITIAL.parent / "retention"
 
 
 @torch.no_grad()
@@ -1522,20 +1699,20 @@ def calibration(measured, names):
 
 
 @torch.inference_mode()
-def calibration_values(net, data):
+def calibration_values(net, data, **options):
     """Reproduce the two different FP32 layouts of the archived normal fits.
 
     The regression and scene fits processed all eligible draws together. The
     local-shape fit queried posterior weights separately inside each frame.
     Matrix products can round differently from deployment in 8192-row blocks.
     """
-    values = net(gather(data, slice(None)))
+    values = net(gather(data, slice(None)), **options)
     sizes = torch.unique_consecutive(data["frame"], return_counts=True)[1].tolist()
     local = []
     start = 0
     for size in sizes:
         stop = start + size
-        local.append(net(gather(data, slice(start, stop)))["shape_surprise"])
+        local.append(net(gather(data, slice(start, stop)), **options)["shape_surprise"])
         start = stop
     values["shape_surprise"] = torch.cat(local)
     return values
@@ -1547,7 +1724,7 @@ def audit_initial(net, data):
     y = calibration_values(net, data)
     neutral = (
         ("region_context",)
-        if isinstance(net, SharedAttention)
+        if isinstance(net, ObservationAttention)
         else ("a_change", "g_change", "cross_surprise")
     )
     for k in neutral:
@@ -1652,14 +1829,18 @@ def forecast_differences(data, aligned, permuted):
     return result
 
 
-def batches(n, steps, batch_size):
-    """One stream of random permutations shared by all matched variants."""
-    if n % batch_size:
-        raise ValueError("Expected whole batches on fitting data")
-    rng = np.random.default_rng(206)
+def batches(n, steps, batch_size, *, seed=206):
+    """Stream consecutive permutations without dropping a partial batch."""
+    rng = np.random.default_rng(seed)
+    remainder = None
     for _ in range(math.ceil(steps * batch_size / n)):
         order = torch.from_numpy(rng.permutation(n)).cuda()
-        yield from order.split(batch_size)
+        if remainder is not None:
+            order = torch.cat((remainder, order))
+        end = len(order) // batch_size * batch_size
+        remainder = order[end:] if end < len(order) else None
+        if end:
+            yield from order[:end].split(batch_size)
 
 
 def fit():
@@ -1933,14 +2114,20 @@ def initialize_shared():
 SHARED_LOSSES = ("feature_error", "joint_loss", "pair_loss", "shape_loss")
 
 
-def shared_step(net, data, idx):
-    y = net(gather(data, idx), report=True)
+def region_loss(net, data, idx, y):
     edges, nearby, target = (data[k][idx] for k in ("edges", "nearby", "relation"))
     raw = net.region(edges, nearby, y["region_context"])
     ok = target >= 0
     residual = (raw - target[:, :, None]).square()
-    brier = (residual * ok[:, :, None]).sum() / (2 * ok.sum())
-    return {**{k: y[k].mean() for k in SHARED_LOSSES}, "brier": brier}
+    return (residual * ok[:, :, None]).sum() / (2 * ok.sum())
+
+
+def shared_step(net, data, idx):
+    y = net(gather(data, idx), report=True)
+    return {
+        **{k: y[k].mean() for k in SHARED_LOSSES},
+        "brier": region_loss(net, data, idx, y),
+    }
 
 
 @torch.inference_mode()
@@ -1974,18 +2161,9 @@ def shared_metrics(net, data, *, condition=None):
     return result
 
 
-def check_shared_learning(net, data):
-    """Confirm that spatial, observation and shape gradients reach the common scene."""
-    part = slice(0, 1024)
-    values = shared_step(net, data, part)
+def gradient_norms(net, values, paths):
     probes = {}
-    for name, parameters in {
-        "brier": ("region_input", "stem.weight", "mix"),
-        "pair_loss": ("strength", "appearance", "geometry", "keys", "stem.weight"),
-        "shape_loss": ("shape", "appearance", "geometry", "stem.weight"),
-        "feature_error": ("values", "stem.weight"),
-        "joint_loss": ("keys", "stem.weight"),
-    }.items():
+    for name, parameters in paths.items():
         grads = torch.autograd.grad(
             values[name], [net.get_parameter(k) for k in parameters], retain_graph=True
         )
@@ -1993,6 +2171,24 @@ def check_shared_learning(net, data):
         if not all(math.isfinite(v) and v > 0 for v in sizes.values()):
             raise ArithmeticError(f"Gradient failed on {name}: {sizes}")
         probes[name] = sizes
+    return probes
+
+
+def check_shared_learning(net, data):
+    """Confirm that spatial, observation and shape gradients reach the common scene."""
+    part = slice(0, 1024)
+    values = shared_step(net, data, part)
+    probes = gradient_norms(
+        net,
+        values,
+        {
+            "brier": ("region_input", "stem.weight", "mix"),
+            "pair_loss": ("strength", "appearance", "geometry", "keys", "stem.weight"),
+            "shape_loss": ("shape", "appearance", "geometry", "stem.weight"),
+            "feature_error": ("values", "stem.weight"),
+            "joint_loss": ("keys", "stem.weight"),
+        },
+    )
     # Changing the withheld input cannot change a pre-observation prediction.
     with torch.no_grad():
         d = gather(data, part)
@@ -2099,6 +2295,241 @@ def fit_shared():
     )
 
 
+def aligned_repeats(part, data):
+    """Check the link from every repeated target to its original training slot."""
+    pairs = repeat_observations(part)
+    d = {
+        k: pairs[k].to(data["frame"].device)
+        for k in ("index", "next_reference_ids", "block")
+    }
+    idx = d["index"]
+    for k in ("frame", "slot"):
+        torch.testing.assert_close(
+            data[k][idx].cpu().long(), pairs[k].long(), atol=0, rtol=0
+        )
+    return d
+
+
+@torch.no_grad()
+def initialize_retention():
+    """Set units on matched training rows without changing any decision."""
+    weights, parent, _ = load_model(INITIAL)
+    net = RetentionAttention(int(weights["fine_support.count"])).cuda()
+    net.inherit(parent)
+    train = normal_data("train", joint=True)
+    set_region_scale(net.region, train)
+    pairs = aligned_repeats("train", train)
+    i = pairs["index"]
+    values = torch.cat([net.covariates(gather(train, b)) for b in i.split(CHUNK)])
+    std, mean = torch.std_mean(values.double(), dim=0)
+    net.location.copy_(mean)
+    net.scale.copy_(std.clamp_min(1e-6))
+    observed = (
+        pairs["next_reference_ids"][:, :, None] == train["reference_ids"][i, None, :]
+    ).any(2)
+    net.average.copy_(observed.double().mean())
+    net.control_limits.copy_(net.quantiles)
+    audit_initial(net, normal_data("calibration"))
+    save_model(RETENTION / "initial.pt", weights, net, "maximum")
+    print(
+        f"Registered {len(i):,} pairs, retention {float(net.average):.8f}, {sum(v.numel() for v in net.parameters()):,} parameters"
+    )
+
+
+def retention_step(net, data, pairs, idx, paired):
+    """One unpaired task on all observations and one task on revisited surfaces."""
+    y = net(gather(data, idx))
+    d = gather(data, pairs["index"][paired])
+    out = net.forecast(d, pairs["next_reference_ids"][paired])
+    return dict(
+        feature_error=y["feature_error"].mean(),
+        shape_loss=y["shape_loss"].mean(),
+        brier=region_loss(net, data, idx, y),
+        **{k: v.mean() for k, v in out.items()},
+    )
+
+
+@torch.inference_mode()
+def repeat_forecasts(net, data, pairs, control=None):
+    n = len(pairs["index"])
+    parts = []
+    for i in range(0, n, CHUNK):
+        sl = slice(i, i + CHUNK)
+        d = gather(data, pairs["index"][sl])
+        parts.append(
+            net.forecast(
+                d, pairs["next_reference_ids"][sl], control=control, report=True
+            )
+        )
+    return {k: torch.cat([row[k] for row in parts]) for k in parts[0]}
+
+
+def forecast_means(out):
+    """Distinguish zero-support log losses from numerical failures in JSON."""
+    result = {}
+    for k, v in out.items():
+        if k.endswith("_zeros"):
+            result[k] = int(v.sum())
+        elif k.endswith(("_identity", "_set")) and torch.isposinf(v).any():
+            if not out[k.split("_")[0] + "_zeros"].any():
+                raise ArithmeticError(f"Unexplained infinite loss in {k}")
+            result[k] = None
+        elif torch.isfinite(v).all():
+            result[k] = float(v.double().mean())
+        else:
+            raise ArithmeticError(f"Nonfinite values in {k}")
+    return result
+
+
+@torch.inference_mode()
+def retention_metrics(net, data, pairs, *, control=None):
+    y = measure(net, data, control=control)
+    row = {
+        k: float(y[k].double().mean())
+        for k in ("feature_error", "joint_loss", "shape_loss")
+    }
+    row["region"] = region_report(net.region, data, y["region_context"])
+    row["forecast"] = forecast_means(repeat_forecasts(net, data, pairs, control))
+    first = row["feature_error"] + row["shape_loss"] + row["region"]["brier"]
+    row["objective"] = first + sum(
+        row["forecast"][k]
+        for k in ("scene_loss", "retention_brier", "conditional_loss")
+    )
+    row.update(
+        rows=len(data["frame"]), pairs=len(pairs["index"]), release=float(net.release)
+    )
+    return row
+
+
+def check_retention_learning(net, data, pairs):
+    s = slice(0, 1024)
+    losses = retention_step(net, data, pairs, s, s)
+    norms = gradient_norms(
+        net,
+        losses,
+        {
+            "conditional_loss": ("inside", "outside"),
+            "retention_brier": ("retention_weight", "release"),
+            "scene_loss": ("keys", "stem.weight", "mix"),
+            "brier": ("region_input", "region.output", "stem.weight"),
+            "shape_loss": (
+                "shape",
+                "inside",
+                "outside",
+                "retention_weight",
+                "stem.weight",
+            ),
+            "feature_error": ("values", "stem.weight"),
+        },
+    )
+    with torch.no_grad():
+        d = gather(data, pairs["index"][s])
+        ids = pairs["next_reference_ids"][s]
+        first = net.forecast(d, ids)
+        changed = dict(d, local=d["local"].roll(1), feature=d["feature"].roll(1, 0))
+        context = dict(
+            d,
+            local=d["local"].roll(1),
+            context=d["context"].roll(1, 0),
+            tokens=d["tokens"].roll(1, 0),
+        )
+        a, b = net.forecast(changed, ids), net.forecast(context, ids)
+        for k, v in first.items():
+            same, other = (a, b) if k == "scene_loss" else (b, a)
+            torch.testing.assert_close(v, same[k], atol=0, rtol=0)
+            if torch.equal(v, other[k]):
+                raise ValueError(f"No response to the visible input in {k}")
+        clean = net(d)
+        changed = net(dict(d, local=d["local"].roll(1)))
+        for k in ("reference_surprise", "retention", "region_context", "feature_error"):
+            torch.testing.assert_close(clean[k], changed[k], atol=0, rtol=0)
+        if torch.equal(clean["shape_loss"], changed["shape_loss"]):
+            raise ValueError("Insensitivity to the observed local code")
+    return norms
+
+
+def fit_retention_attention():
+    """Train a single verifier. Recompute the two interventions at the selected weights."""
+    from copy import deepcopy
+
+    path = RETENTION / "initial.pt"
+    if (RETENTION / "normal.json").exists():
+        raise FileExistsError(RETENTION / "normal.json")
+    weights, net, _ = load_model(path)
+    calib = normal_data("calibration")
+    audit_initial(net, calib)
+    train = normal_data("train", joint=True)
+    selection = normal_data("selection", joint=True)
+    train_pairs = aligned_repeats("train", train)
+    test_pairs = aligned_repeats("selection", selection)
+    stream = batches(len(train["local"]), max(p.UPDATES), 1024)
+    registered = batches(len(train_pairs["index"]), max(p.UPDATES), 1024, seed=207)
+    opt = torch.optim.Adam(net.parameters(), lr=0.001)
+    start = time.monotonic()
+    best = None
+    history = {}
+    for step in range(max(p.UPDATES) + 1):
+        if step:
+            net.train()
+            opt.zero_grad(set_to_none=True)
+            values = retention_step(
+                net, train, train_pairs, next(stream), next(registered)
+            )
+            sum(values.values()).backward()
+            opt.step()
+            with torch.no_grad():
+                net.release.clamp_min_(0)
+        if step not in p.UPDATES:
+            continue
+        net.eval()
+        summary = retention_metrics(net, selection, test_pairs)
+        history[step] = summary
+        f = summary["forecast"]
+        error = summary["objective"]
+        if not math.isfinite(error):
+            raise ArithmeticError("Nonfinite retention objective")
+        print(
+            f"Update {step}, total {error:.6f}, retention Brier {f['retention_brier']:.6f}, center {f['center_identity']}, product {f['product_identity']}, {time.monotonic() - start:.1f}s",
+            flush=True,
+        )
+        if best is None or error < best[1]:
+            best = step, error, deepcopy(net)
+    step, _, net = best
+    result = dict(
+        selected=step,
+        history=history,
+        training=len(train["local"]),
+        pairs=len(train_pairs["index"]),
+        average=float(net.average),
+    )
+    if step:
+        result["gradients"] = check_retention_learning(net, selection, test_pairs)
+        transfer = normal_data("transfer", joint=True)
+        held = aligned_repeats("transfer", transfer)
+        for name, limits in zip(
+            (None, *net.controls), (net.quantiles, *net.control_limits)
+        ):
+            limits.copy_(
+                calibration(
+                    calibration_values(net, calib, control=name), MEASUREMENTS[:3]
+                )
+            )
+            result[name or "retention"] = dict(
+                quantiles=limits.tolist(),
+                selection=retention_metrics(net, selection, test_pairs, control=name),
+                transfer=retention_metrics(net, transfer, held, control=name),
+            )
+        if result["retention"]["selection"] != history[step]:
+            raise ValueError("Selected repeat predictions did not reproduce")
+        save_model(RETENTION / "retention.pt", weights, net, "additive")
+    result.update(
+        seconds=time.monotonic() - start,
+        peak_gpu_bytes=torch.cuda.max_memory_allocated(),
+    )
+    p.write_json(RETENTION / "normal.json", result)
+    print(f"Selected {step}, peak {result['peak_gpu_bytes'] / 1e9:.2f} GB", flush=True)
+
+
 def check_region_parent(network, parent):
     state = parent.state_dict()
     for key, value in network.state_dict().items():
@@ -2110,7 +2541,13 @@ def score_with_controls(model, directory, checkpoint):
     """Evaluate locked controls on the same native returns and sensor weights."""
     directory, checkpoint = directory.resolve(), checkpoint.resolve()
     use_shared = directory == SHARED
-    if use_shared and checkpoint == SHARED / "shared.pt":
+    use_retention = directory == RETENTION
+    if use_retention and checkpoint == RETENTION / "retention.pt":
+        companion_path = checkpoint
+        exports = {
+            name: "additive" for name in ("retention-hard", *model.network.controls)
+        }
+    elif use_shared and checkpoint == SHARED / "shared.pt":
         companion_path = SHARED / "independent.pt"
         exports = {
             "shared-hard": "additive",
@@ -2122,11 +2559,16 @@ def score_with_controls(model, directory, checkpoint):
         exports = {"paired": "paired", "context": "additive", "context-max": "maximum"}
     else:
         raise ValueError("Control export requires the corresponding fitted primary")
-    weights, parent, mode = load_model(companion_path)
+    if use_retention:
+        weights, parent, mode = model.sensor.weights, model.network, model.mode
+        if not isinstance(parent, RetentionAttention) or mode != "additive":
+            raise ValueError("Incorrect retention model")
+    else:
+        weights, parent, mode = load_model(companion_path)
     if use_shared:
         if not model.network.shared or parent.shared:
             raise ValueError("Incorrect factorization")
-    else:
+    elif not use_retention:
         check_region_parent(model.network, parent)
     if (
         mode != model.mode
@@ -2167,16 +2609,25 @@ def score_with_controls(model, directory, checkpoint):
         trace = {}
         primary = model.predict(x, trace=trace)
         slots, space = trace["slots"], trace["space"]
-        if use_shared:
-            # One bit per native slot for post-scoring analysis only.
-            high = np.zeros(len(x), bool)
-            high[slots] = trace["confidence"].cpu().numpy() >= 0.95
-            confidence[offset // 8 : (offset + len(x)) // 8] = np.packbits(high)
-            # Before changing the network, retain its hard-mask counterfactual.
+        if use_retention or use_shared:
             raw = trace["scaled"].numpy()
             trace["A"] = torch.from_numpy(
                 scan_iqr(space.dilate(space.median(raw, same=False)))
             )
+        if use_retention:
+            results = {"retention-hard": readout(trace, space, mode)[1]}
+            # The center is absent from the region query. The two controls
+            # share these spatial weights and differ only in C and L.
+            membership = parent.region.memberships(trace, x[slots], space)
+            trace["A"] = pool_appearance(trace["scaled"], membership, space)
+            for name in parent.controls:
+                candidate = dict(trace, **support(parent, trace, control=name))
+                results[name] = readout(candidate, space, mode, membership)[1]
+        elif use_shared:
+            # One bit per native slot for post-scoring analysis only.
+            high = np.zeros(len(x), bool)
+            high[slots] = trace["confidence"].cpu().numpy() >= 0.95
+            confidence[offset // 8 : (offset + len(x)) // 8] = np.packbits(high)
             results = {"shared-hard": readout(trace, space, mode)[1]}
             no_update = dict(trace, **support(model.network, trace, condition=False))
             results["uncoupled"] = model.pool(
@@ -2255,6 +2706,8 @@ def main():
             "regions",
             "repeats",
             "initialize-shared",
+            "initialize-retention",
+            "retention",
             "joint",
             "score",
         ),
@@ -2272,6 +2725,10 @@ def main():
         return collect_normal()
     if args.action == "repeats":
         return collect_repeats()
+    if args.action == "initialize-retention":
+        return initialize_retention()
+    if args.action == "retention":
+        return fit_retention_attention()
     if args.action == "initialize-shared":
         return initialize_shared()
     if args.action == "joint":

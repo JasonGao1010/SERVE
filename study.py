@@ -1054,6 +1054,66 @@ class SharedStudy:
         return scores
 
 
+class RetentionStudy:
+    """Compare the original hard neighborhood, learned retention and two interventions."""
+
+    outputs = ("retention", "constant", "fixed-set", "retention-hard")
+    anchors = ("paper", "additive", "context", "shared")
+    extra = ()
+    primary = [
+        ("retention", "paper"),
+        ("retention", "additive"),
+        ("retention", "context"),
+        ("retention", "shared"),
+        ("retention", "constant"),
+        ("retention", "fixed-set"),
+        ("retention", "retention-hard"),
+        ("constant", "fixed-set"),
+    ]
+    pairs = primary + [("retention-max", "paper"), ("retention-hard", "retention-max")]
+
+    def __init__(self):
+        import train
+
+        self.output = train.RETENTION
+        self.detector = train.ATGFormer(train.INITIAL)
+        self.context = load_sensor_match(self.detector, train.PAIRED / "aligned.pt")
+        self.shared = load_sensor_match(self.detector, train.SHARED / "shared.pt")
+        self.net = load_sensor_match(self.detector, self.output / "retention.pt")
+
+    def readouts(self, data, space, xyzi):
+        import train
+
+        batch = dict(data, **train.support(self.detector.network, data))
+        scores = {
+            "paper": train.readout(batch, space, "paired-maximum")[1],
+            "additive": train.readout(batch, space, "additive")[1],
+        }
+        batch = dict(data, **train.support(self.context, data))
+        scores["context"] = train.readout(batch, space, "additive")[1]
+        batch = dict(data, **train.support(self.shared, data))
+        scores["shared"] = self.detector.pool(
+            batch, xyzi, space, self.shared.region, mode="additive"
+        )[1]
+        batch = dict(data, **train.support(self.net, data))
+        scores["retention-hard"] = train.readout(batch, space, "additive")[1]
+        scores["retention-max"] = train.readout(batch, space, "maximum")[1]
+        scores["retention"] = self.detector.pool(
+            batch, xyzi, space, self.net.region, mode="additive"
+        )[1]
+        for name in self.net.controls:
+            changed = dict(data, **train.support(self.net, data, control=name))
+            check_output(
+                "fixed region message",
+                changed["region_context"].cpu().numpy(),
+                batch["region_context"].cpu().numpy(),
+            )
+            scores[name] = self.detector.pool(
+                changed, xyzi, space, self.net.region, mode="additive"
+            )[1]
+        return scores
+
+
 def calibrate(study, version):
     """Fit one full-scan cutoff per readout, independently of the branch quantiles."""
     import train
@@ -1530,8 +1590,11 @@ def complete(directory, study):
         )
     }
     packed = None
-    if study is SharedStudy:
-        packed = np.load(directory / "confidence.npy", mmap_mode="r")
+    if study in (SharedStudy, RetentionStudy):
+        import train
+
+        # Both fits use the identical frozen host, checked in their anchor runs.
+        packed = np.load(train.SHARED / "confidence.npy", mmap_mode="r")
         meta["confident"] = np.empty(n, bool)
         far, exposed = [], []
     # Build the immutable population once. Open one raw export at a time to
@@ -1993,20 +2056,23 @@ def shared():
 
 
 @torch.inference_mode()
-def inherit():
-    """Check the shared scene before the forecast and spatial losses are fitted."""
+def inherit(directory):
+    """Check a new verifier before the prediction and spatial losses are fitted."""
     import train
 
     start = time.monotonic()
-    path = train.SHARED / "initial.pt"
+    path = directory / "initial.pt"
     model = train.ATGFormer(path)
     weights, parent, _ = train.load_model(train.INITIAL)
     for k, v in weights.items():
         torch.testing.assert_close(model.sensor.weights[k], v, rtol=0, atol=0)
     train.audit_initial(model.network, train.normal_data("calibration"))
-    a, g, h = model.network.laws()
-    if not (torch.all(a == 1 / train.NREF) and torch.all(g == 1 / train.NREF)):
-        raise ValueError("Initial law depends on the observed identities")
+    if isinstance(model.network, train.SharedAttention):
+        a, g, h = model.network.laws()
+        if not (torch.all(a == 1 / train.NREF) and torch.all(g == 1 / train.NREF)):
+            raise ValueError("Initial law depends on the observed identities")
+    else:
+        h = model.network.shape_table(model.network.rows)
     torch.testing.assert_close(
         h, parent.local_table[:, :, : h.shape[-1]], rtol=0, atol=0
     )
@@ -2073,11 +2139,11 @@ def inherit():
         alarms += int((raw > 3.386042833328247).sum())
         if (i + 1) % 48 == 0:
             print(
-                f"Shared initializer exact on {i + 1} scans and {total:,} returns",
+                f"{directory.name} initializer exact on {i + 1} scans and {total:,} returns",
                 flush=True,
             )
     if total != 22825494:
-        raise ValueError("Incomplete shared inheritance study")
+        raise ValueError("Incomplete inheritance study")
     record = dict(
         actual=total,
         alarms=alarms,
@@ -2091,7 +2157,7 @@ def inherit():
         seconds=time.monotonic() - start,
         peak_gpu_bytes=torch.cuda.max_memory_allocated(),
     )
-    p.write_json(train.SHARED / "parity.json", record)
+    p.write_json(directory / "parity.json", record)
     print(record, flush=True)
 
 
@@ -2495,7 +2561,7 @@ def transition_report(d, models):
     )
 
 
-def retention_report(d, rows, fitted):
+def retention_errors(d, rows, fitted):
     import train
 
     intercept, models = fitted
@@ -2507,6 +2573,11 @@ def retention_report(d, rows, fitted):
         estimates[name] = (intercept + ((value - mean) / scale) @ slopes).clip(0, 1)
     # The term y(1-y) restores the mean over the four binary member outcomes.
     brier = {k: (v - target) ** 2 + target * (1 - target) for k, v in estimates.items()}
+    return target, estimates, brier
+
+
+def retention_report(d, rows, fitted):
+    target, estimates, brier = retention_errors(d, rows, fitted)
     compare = block_interval(d["block"])
     pairs = (
         ("range", "constant"),
@@ -2559,6 +2630,78 @@ def transition_study():
     p.write_json(train.REPEATS / "transitions.json", result)
 
 
+@torch.inference_mode()
+def retention_study():
+    """Evaluate held-out predictions without using a detection threshold."""
+    import train
+
+    _, net, _ = train.load_model(train.RETENTION / "retention.pt")
+    rows = net.rows.cpu().double().numpy()
+    reported = json.loads((train.RETENTION / "normal.json").read_text())
+    first = json.loads((train.REPEATS / "transitions.json").read_text())
+    regression = train.fit_retention(registered_observations("train"), rows)
+    results = {}
+    for part in ("selection", "transfer"):
+        data = train.normal_data(part, joint=True)
+        pairs = train.aligned_repeats(part, data)
+        d = registered_observations(part)
+        target, _, brier = retention_errors(d, rows, regression)
+        np.testing.assert_allclose(
+            brier["ag"].mean(),
+            first[part]["retention"]["brier"]["ag"],
+            rtol=0,
+            atol=1e-12,
+        )
+        values = train.repeat_forecasts(net, data, pairs)
+        if train.forecast_means(values) != reported["retention"][part]["forecast"]:
+            raise ValueError(f"Forecast mismatch in {part}")
+        current = {k: v.cpu().double().numpy() for k, v in values.items()}
+        check_output("repeat target", target, current["observed"])
+        blocks = d["block"]
+        compare = block_interval(blocks)
+        constant = train.repeat_forecasts(net, data, pairs, "constant")
+        current["constant_identity"] = constant["center_identity"].cpu().numpy()
+        current["linear_brier"] = brier["ag"]
+        contrasts = {}
+        for a, b in (
+            ("retention_brier", "constant_brier"),
+            ("retention_brier", "linear_brier"),
+            ("center_identity", "constant_identity"),
+            ("center_identity", "scene_identity"),
+            ("product_identity", "center_identity"),
+            ("product_identity", "scene_identity"),
+            ("product_set", "center_set"),
+            ("product_set", "scene_set"),
+        ):
+            both = np.isfinite(current[a]) & np.isfinite(current[b])
+            contrasts[f"{a} vs {b}"] = (
+                compare(current[a] - current[b], blocks) if both.all() else None
+            )
+        shape = {
+            k: train.measure(net, data, control=k)["shape_loss"].cpu().double().numpy()
+            for k in (None, "constant", "fixed-set")
+        }
+        frames = data["frame"].cpu().numpy()
+        _, indices = np.unique(frames, return_inverse=True)
+        for k in ("constant", "fixed-set"):
+            contrasts[f"shape vs {k}"] = block_interval(indices // 4)(
+                shape[None] - shape[k], indices // 4
+            )
+        group = {}
+        for name, index in (
+            ("thing", d["label"] < 8),
+            ("wrong", d["label"] != d["semantic"]),
+        ):
+            mask = torch.as_tensor(index, device=data["feature"].device)
+            group[name] = dict(
+                rows=int(index.sum()),
+                **train.forecast_means({k: v[mask] for k, v in values.items()}),
+            )
+        results[part] = dict(contrasts=contrasts, groups=group)
+        print(part, contrasts, flush=True)
+    p.write_json(train.RETENTION / "contrasts.json", results)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2579,6 +2722,10 @@ def main():
             "transitions",
             "revisits",
             "surface",
+            "inherit-retention",
+            "retention-dev",
+            "retention-full",
+            "retention-normal",
             "joint-dev",
             "joint-full",
             "generalization",
@@ -2605,8 +2752,20 @@ def main():
     with threadpool_limits(limits=p.THREADS):
         if args.action == "generalization":
             return generalization(SharedStudy())
-        if args.action == "inherit":
-            return inherit()
+        if args.action in ("inherit", "inherit-retention"):
+            import train
+
+            return inherit(
+                train.SHARED if args.action == "inherit" else train.RETENTION
+            )
+        if args.action == "retention-normal":
+            return retention_study()
+        if args.action == "retention-dev":
+            return development(RetentionStudy())
+        if args.action == "retention-full":
+            import train
+
+            return complete(train.RETENTION, RetentionStudy)
         if args.action == "neural":
             return neural()
         if args.action == "strata":
