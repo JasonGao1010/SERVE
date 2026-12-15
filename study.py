@@ -3676,6 +3676,152 @@ def coverage_study():
     p.write_json(train.ENERGY / "coverage.json", report)
 
 
+def enrollment_rows():
+    """Reconstruct ordered (frame, slot, class) from the fit at f1f66f4.
+
+    The random stream uses a local position in the historical 128-file list.
+    Its label reader retained only singleton mappings within the metric range.
+    The separate 512 queries created by the dataset are not the fit's draws.
+    """
+    import train
+
+    rows = []
+    for local in (0, 16, 33, 50, 67, 84, 101, 118):
+        frame = int(np.linspace(0, 448, 128, dtype=int)[local])
+        _, slots, labels, *_ = p.normal_scan(206, frame)
+        rng = np.random.default_rng([206, local, 7301])
+        i = np.sort(rng.choice(np.flatnonzero(labels >= 0), 512, replace=False))
+        rows.append(np.column_stack((np.full(len(i), frame), slots[i], labels[i])))
+    if tuple(int(row[0, 0]) for row in rows) != train.ENROLLMENT:
+        raise ValueError("Enrollment identities changed")
+    rows = np.concatenate(rows)
+    return rows, np.random.default_rng(206).permutation(len(rows))[: train.NREF]
+
+
+def enrollment_data(part):
+    import train
+
+    fields = ("feature", "label", "semantic", "frame")
+    blocks = [obs["data"] for _, obs in train.normal_observations(part)]
+    x, y, host, frames = (torch.cat([b[k] for b in blocks]).numpy() for k in fields)
+    if y.min() < 0 or x.shape[1] != 112:
+        raise ValueError("Unmapped retrieval example")
+    for v in (x[:, :48], x[:, 48:]):
+        np.testing.assert_allclose(np.linalg.norm(v, axis=1), 1, atol=2e-6, rtol=0)
+    return x.astype(np.float64), y, host, frames
+
+
+def enrollment_panel(part, train_x, train_y, base, tags, draws):
+    """Test disjoint queries. Reference tags annotate results after nearest search."""
+    from templates import support_distances
+
+    x, y, host, frame = enrollment_data(part)
+    block = np.unique(frame, return_inverse=True)[1].ravel() // 4
+    compare = block_interval(block)
+    known = np.isin(y, tags)
+    available = np.isin(y, np.unique(train_y))
+    sets = dict(
+        all=y >= 0,
+        represented=known,
+        missing=~known & available,
+        absent=~known & ~available,
+        wrong=host != y,
+    )
+    sets.update({str(c): y == c for c in np.unique(y)})
+    metrics = ("appearance", "geometry", "first", "fourth", "gap", "agreement")
+    outcomes = {k: np.empty((len(v), len(x), len(metrics))) for k, v in draws.items()}
+    for start in range(0, len(x), 2048):
+        sl = slice(start, start + 2048)
+        original = support_distances(x[sl], base, tags)
+        for name, choices in draws.items():
+            for j, ids in enumerate(choices):
+                a, g, top, origin = (
+                    original
+                    if ids is None
+                    else support_distances(
+                        x[sl], train_x[ids], train_y[ids], base=original
+                    )
+                )
+                gap = top[:, 0] - (a + g) / 2
+                if gap.min() < -1e-12:
+                    raise ValueError("Joint distance below both independent minima")
+                outcomes[name][j, sl] = np.column_stack(
+                    (a, g, top[:, 0], top[:, -1], gap, origin == y[sl])
+                )
+    averages = {k: v.mean(axis=0) for k, v in outcomes.items()}
+    table = {}
+    for group, keep in sets.items():
+        if not keep.any():
+            continue
+        totals = {k: v[:, keep].mean(axis=1) for k, v in outcomes.items()}
+        details = dict(
+            rows=int(keep.sum()),
+            scans=int(len(np.unique(frame[keep]))),
+            wrong=int((host[keep] != y[keep]).sum()),
+        )
+        for name, v in totals.items():
+            details[name] = dict(mean=v.mean(0).tolist(), sd=v.std(0).tolist())
+        if group in ("all", "wrong", "missing", "represented", "absent"):
+            for a, b in (
+                ("balanced", "uniform"),
+                ("balanced", "greedy"),
+                ("greedy", "uniform"),
+            ):
+                delta = averages[a][keep] - averages[b][keep]
+                details[f"{a}-{b}"] = {
+                    k: compare(v, block[keep]) for k, v in zip(metrics, delta.T)
+                }
+        table[group] = details
+    return table
+
+
+def enrollment_study():
+    """Do real templates cover rare known observations under matched budgets?"""
+    import train
+    from templates import extend_coverage
+
+    rows, idx = enrollment_rows()
+    tags = rows[idx, 2]
+    seed = torch.load(train.INITIAL, map_location="cpu", weights_only=True)
+    base = train.recovered_rows(seed["sensor"]).float().double().numpy()
+    x, y, _, _ = enrollment_data("train")
+    classes, counts = np.unique(y, return_counts=True)
+    if len(y) != 802816 or len(classes) != 17 or counts.min() < 4:
+        raise ValueError("Training support changed")
+    budget = 4 * len(classes)
+    by_class = [np.flatnonzero(y == c) for c in classes]
+    draws = dict(
+        original=[None],
+        uniform=[],
+        balanced=[],
+        greedy=[extend_coverage(x, base, budget)],
+    )
+    for j in range(8):
+        rng = np.random.default_rng([206, j, 0])
+        draws["uniform"].append(rng.choice(len(y), budget, replace=False))
+        rng = np.random.default_rng([206, j, 1])
+        draws["balanced"].append(
+            np.concatenate([rng.choice(group, 4, replace=False) for group in by_class])
+        )
+    report = dict(
+        enrollment=rows[idx].tolist(),
+        pool=np.bincount(rows[:, 2], minlength=p.CLASSES).tolist(),
+        supply=np.bincount(tags, minlength=p.CLASSES).tolist(),
+        supplements={
+            name: [np.bincount(y[i], minlength=p.CLASSES).tolist() for i in ids]
+            for name, ids in draws.items()
+            if name != "original"
+        },
+        measures=["appearance", "geometry", "first", "fourth", "gap", "agreement"],
+    )
+    for part in ("selection", "transfer"):
+        report[part] = enrollment_panel(part, x, y, base, tags, draws)
+        print(
+            part, "missing", report[part]["missing"]["rows"], "observations", flush=True
+        )
+    p.write_json(train.ENERGY / "enrollment.json", report)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -3704,6 +3850,7 @@ def main():
             "energy-signal",
             "conditional",
             "coverage",
+            "enrollment",
             "energy-dev",
             "energy-full",
             "energy-transfer",
@@ -3717,6 +3864,9 @@ def main():
     )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+    if args.action == "enrollment":
+        with threadpool_limits(limits=1):
+            return enrollment_study()
     if args.action == "coverage":
         with threadpool_limits(limits=1):
             return coverage_study()

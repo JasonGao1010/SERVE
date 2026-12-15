@@ -129,3 +129,47 @@ def fit_directions(feature, rows, ids):
             k = np.array([concentration(d, u) for u in projection])
             result.setdefault(scheme, {})[name] = (mu, k, log_peak(d, k))
     return result
+
+
+def marginal_distances(query, bank):
+    """Squared distances in the two measured unit-vector spaces, before whitening."""
+    from scipy.spatial.distance import cdist
+
+    return (
+        cdist(query[:, :48], bank[:, :48], metric="sqeuclidean"),
+        cdist(query[:, 48:], bank[:, 48:], metric="sqeuclidean"),
+    )
+
+
+def extend_coverage(x, bank, count):
+    """Cover uncovered training directions greedily without reading their categories."""
+    n = len(x)
+    nearest = np.empty(n)
+    for i in range(0, n, 4096):
+        a, g = marginal_distances(x[i : i + 4096], bank)
+        nearest[i : i + len(a)] = (a + g).min(axis=1)
+    chosen = []
+    for _ in range(count):
+        k = nearest.argmax()
+        if nearest[k] <= 0:
+            raise ValueError("Insufficient distinct directions")
+        chosen.append(k)
+        a, g = marginal_distances(x, x[k : k + 1])
+        np.minimum(nearest, (a + g).ravel(), out=nearest)
+    return np.asarray(chosen)
+
+
+def support_distances(x, keys, labels, base=None):
+    """Merge exact top-four distances while preferring earlier row IDs on ties."""
+    a, g = marginal_distances(x, keys)
+    joint = (a + g) / 2
+    first = labels[joint.argmin(axis=1)]
+    a, g = a.min(1), g.min(1)
+    if base is not None:
+        a0, g0, top, first0 = base
+        a, g = np.minimum(a, a0), np.minimum(g, g0)
+        first = np.where(top[:, 0] <= joint.min(1), first0, first)
+        joint = np.column_stack((top, joint))
+    top = np.partition(joint, 3, axis=1)[:, :4]
+    top.sort(axis=1)
+    return a, g, top, first
