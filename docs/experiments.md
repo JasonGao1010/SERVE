@@ -935,3 +935,51 @@ Mass is averaged over supplementary rows closer than the fourth original distanc
 **Discard the claimed conditional gain.** Against a fitted bias the by-class query reduces D on 201 but increases it on 34. Using the by-class additions at unit mass already reduces D on both routes. The query model covers the missing categories on 201 much less well than that simple control. Fixing the draw matters. The uniform sample gives no comparable gain. The fits and both panels took 53.01 s with one CPU worker, 2,471,696 KiB peak RSS.
 
 There is a loss of gradient at the boundary. The shared raw mass ends at −0.07178 under uniform sampling and 1.07018 under by-class sampling. In the latter arm 38 of 68 fitted biases are at or below zero and 16 at or above one. All four person biases are negative. The query fit gives zero effective mass to all four person entries on the person training observations. Clipping an output that already left the interval supplies no derivative there, even when a future query would have benefited. The result does not distinguish poor optimization at zero from a lack of conditional information.
+
+### Can the four person references recover?
+
+**Keep the boundary diagnosis. Discard the claim of added query benefit.** The [projection comparison](../program.md#can-inactive-templates-recover-from-a-first-update) at `84e7f69` used the same 271 files, source indices and initial predictions. The unchanged controls reproduced the original observations. The analytic projection was checked against numerical minimization on all 68 fitted mass vectors plus five boundary cases. Squared-distance differences were below $10^{-14}$ and applying the projection twice left the weights unchanged within the same tolerance. The repetition took 52.28 s with one CPU worker, 2,472,488 KiB peak RSS.
+
+All four by-class person keys remained available after the change. Their mean mass on the 258 fitting person queries was 0.91569 and on the 419 person observations of 201 it was 0.91220, compared with zero on both samples before. Mass on an available reference does not imply that the attention window reached it. The active scalar reached one on the by-class keys and zero on the uniform keys. The conditional estimate was worse than the bias fit on both panels and for both draws. Redistribution by a separate query head is unsupported here. Do not add such a head to the network. The sample composition and the ability to activate references matter even when the additional query parameters do not help.
+
+| Enrollment | Route | Mass rule | Mean mass | D | All | Missing | Errors | p99 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| uniform | 201 | zero | 0.00000 | 0.61869 | 0.09147 | 0.48087 | 0.14880 | 0.48201 |
+| uniform | 201 | unit | 1.00000 | 0.62262 | 0.08932 | 0.47478 | 0.14574 | 0.47449 |
+| uniform | 201 | shared | 0.00000 | 0.61869 | 0.09147 | 0.48087 | 0.14880 | 0.48201 |
+| uniform | 201 | bias | 0.17387 | 0.61751 | 0.09116 | 0.47518 | 0.14836 | 0.47731 |
+| uniform | 201 | query | 0.32073 | 0.61847 | 0.09091 | 0.47570 | 0.14809 | 0.47793 |
+| uniform | 34 | zero | 0.00000 | 0.44869 | 0.11870 | 0.12365 | 0.14840 | 0.40420 |
+| uniform | 34 | unit | 1.00000 | 0.44561 | 0.11544 | 0.12063 | 0.14486 | 0.39786 |
+| uniform | 34 | shared | 0.00000 | 0.44869 | 0.11870 | 0.12365 | 0.14840 | 0.40420 |
+| uniform | 34 | bias | 0.13985 | 0.44809 | 0.11846 | 0.12141 | 0.14821 | 0.40381 |
+| uniform | 34 | query | 0.27440 | 0.44832 | 0.11804 | 0.12147 | 0.14783 | 0.40234 |
+| balanced | 201 | zero | 0.00000 | 0.61869 | 0.09147 | 0.48087 | 0.14880 | 0.48201 |
+| balanced | 201 | unit | 1.00000 | 0.49647 | 0.07995 | 0.24996 | 0.13399 | 0.36285 |
+| balanced | 201 | shared | 1.00000 | 0.49647 | 0.07995 | 0.24996 | 0.13399 | 0.36285 |
+| balanced | 201 | bias | 0.71560 | 0.49871 | 0.08088 | 0.25907 | 0.13721 | 0.37162 |
+| balanced | 201 | query | 0.76425 | 0.50561 | 0.08120 | 0.28341 | 0.13660 | 0.37465 |
+| balanced | 34 | zero | 0.00000 | 0.44869 | 0.11870 | 0.12365 | 0.14840 | 0.40420 |
+| balanced | 34 | unit | 1.00000 | 0.41761 | 0.10957 | 0.10761 | 0.13982 | 0.33794 |
+| balanced | 34 | shared | 1.00000 | 0.41761 | 0.10957 | 0.10761 | 0.13982 | 0.33794 |
+| balanced | 34 | bias | 0.70965 | 0.41444 | 0.11055 | 0.10829 | 0.14124 | 0.34844 |
+| balanced | 34 | query | 0.69880 | 0.41843 | 0.11092 | 0.10899 | 0.14140 | 0.35059 |
+
+| Enrollment | Route | Subtract from query | Change in D | Change in distance on missing classes |
+| --- | --- | --- | ---: | ---: |
+| uniform | 201 | zero | −0.00023 [−0.00125, 0.00077] | −0.00517 [−0.00728, −0.00088] |
+| uniform | 201 | unit | −0.00415 [−0.00553, −0.00259] | 0.00092 [0.00044, 0.00119] |
+| uniform | 201 | shared | −0.00023 [−0.00125, 0.00077] | −0.00517 [−0.00728, −0.00088] |
+| uniform | 201 | bias | 0.00096 [0.00072, 0.00119] | 0.00052 [0.00009, 0.00076] |
+| uniform | 34 | zero | −0.00037 [−0.00191, 0.00158] | −0.00218 [−0.00711, −0.00036] |
+| uniform | 34 | unit | 0.00271 [0.00074, 0.00490] | 0.00084 [0.00029, 0.00227] |
+| uniform | 34 | shared | −0.00037 [−0.00191, 0.00158] | −0.00218 [−0.00711, −0.00036] |
+| uniform | 34 | bias | 0.00023 [−0.00054, 0.00111] | 0.00006 [−0.00025, 0.00037] |
+| balanced | 201 | zero | −0.11308 [−0.13811, −0.09059] | −0.19746 [−0.37408, −0.13207] |
+| balanced | 201 | unit | 0.00914 [0.00544, 0.01401] | 0.03346 [0.01857, 0.06877] |
+| balanced | 201 | shared | 0.00914 [0.00544, 0.01401] | 0.03346 [0.01857, 0.06877] |
+| balanced | 201 | bias | 0.00691 [0.00041, 0.01318] | 0.02434 [0.00892, 0.05743] |
+| balanced | 34 | zero | −0.03026 [−0.03680, −0.02274] | −0.01466 [−0.03817, −0.00393] |
+| balanced | 34 | unit | 0.00082 [−0.00029, 0.00197] | 0.00137 [0.00052, 0.00319] |
+| balanced | 34 | shared | 0.00082 [−0.00029, 0.00197] | 0.00137 [0.00052, 0.00319] |
+| balanced | 34 | bias | 0.00399 [0.00295, 0.00518] | 0.00069 [0.00016, 0.00198] |
