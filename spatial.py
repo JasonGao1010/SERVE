@@ -112,3 +112,48 @@ def expected_order(values, probability, *, maximum=False):
         ).sum(-1)
         weight = p * (equal + 0.5 * adjacent)
     return (weight * sorted_values).sum(1)
+
+
+def surface_links(xyz, ids, distances, *, sampled=False):
+    """Compare each adjacent surface in one Cartesian basis, before reading any label.
+
+    All rows have the center in column zero. For sparse fitting observations,
+    query the union of the requested centers and donors with the same 33-NN
+    operator as deployment. Moments of the directions have unit trace when
+    defined. Their pairwise products do not depend on the chosen world axes.
+    """
+    if sampled:
+        needed, inverse = np.unique(ids, return_inverse=True)
+        graph, metric = neighbor_index(xyz, needed, workers=1)
+        link = inverse.reshape(ids.shape)
+        np.testing.assert_array_equal(graph[link[:, 0]], ids)
+    else:
+        graph, metric, link = ids, distances, ids
+        if len(ids) != len(xyz) or np.any(ids[:, 0] != np.arange(len(ids))):
+            raise ValueError("Expected a complete ordered neighbor graph")
+
+    x = xyz.astype(np.float64)
+    step = x[graph[:, 1:]] - x[graph[:, :1]]
+    d = metric[:, 1:]
+    valid = (d > 0) & (d <= 1)
+    unit = step / np.where(valid, d, 1)[:, :, None] * valid[:, :, None]
+    count = valid.sum(1)
+    moment = (unit.transpose(0, 2, 1) @ unit) / count.clip(min=1)[:, None, None]
+    left, right = link[:, :1], link[:, 1:]
+    ok = valid[left[:, 0]] & (count[right] >= 3) & (count[left] >= 3)
+    center, donor = moment[left], moment[right]
+    u = unit[left[:, 0]]
+    strength = np.square(moment).sum((1, 2))
+    fields = np.stack(
+        np.broadcast_arrays(
+            count[left],
+            count[right],
+            strength[left],
+            strength[right],
+            np.einsum("bnij,bnij->bn", center, donor),
+            np.einsum("bni,bnij,bnj->bn", u, center, u),
+            np.einsum("bni,bnij,bnj->bn", u, donor, u),
+        ),
+        axis=-1,
+    )
+    return fields, ok, moment, link

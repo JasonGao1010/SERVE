@@ -1543,7 +1543,7 @@ def strata():
     p.write_json(train.PAIRED / "strata.json", result)
 
 
-def normal_identities(part):
+def normal_identities(part, *, spatial=False):
     """Stream the sampled IDs and context modes without loading dense features."""
     import train
 
@@ -1557,6 +1557,8 @@ def normal_identities(part):
         "frame",
         "slot",
     )
+    if spatial:
+        fields += ("edges", "relation")
     result = {k: [] for k in (*fields, "band", "modes")}
     for key, obs in train.normal_observations(part):
         meta = obs["meta"]
@@ -1893,13 +1895,8 @@ def neural():
     p.write_json(train.SHARED / "neural.json", result)
 
 
-def moment_report(d, predictions):
-    from revisits import donors
-
-    def errors(target, predicted):
-        return np.square(target - predicted).sum(1)
-
-    block = d["block"]
+def block_interval(block):
+    """Paired resampling within a drive over consecutive four-frame blocks."""
     n = block.max() + 1
     draws = np.random.default_rng(206).multinomial(n, np.full(n, 1 / n), size=1000)
 
@@ -1911,6 +1908,17 @@ def moment_report(d, predictions):
             mean=float(v.mean()), interval=np.quantile(vals, [0.025, 0.975]).tolist()
         )
 
+    return bootstrap
+
+
+def moment_report(d, predictions):
+    from revisits import donors
+
+    def errors(target, predicted):
+        return np.square(target - predicted).sum(1)
+
+    block = d["block"]
+    bootstrap = block_interval(block)
     error = {k: errors(d["after"], predicted) for k, predicted in predictions.items()}
     pairs = (
         ("both", "context"),
@@ -1965,6 +1973,129 @@ def surface_forecasts():
     p.write_json(train.INITIAL.parent / "revisits.json", result)
 
 
+def surface_weights(d, models):
+    """Compare choice of individual donors at unchanged non-center mass."""
+    valid = d["eligible"]
+    n = valid.sum(1, keepdims=True)
+    weights = dict(center=np.zeros_like(valid, float), equal=valid / (n + 1))
+    weights.update((k, v.weights(d)) for k, v in models.items())
+    fitted = weights["full"]
+    mass = fitted.sum(1, keepdims=True)
+    weights["uniform"] = valid * (mass / n.clip(min=1))
+    # Cycle on the valid subset in original distance order.
+    order = np.argsort(~valid, axis=1, kind="stable")
+    previous = order[
+        np.arange(len(d["before"]))[:, None], (np.arange(8) - 1) % n.clip(min=1)
+    ]
+    rolled = np.zeros_like(fitted)
+    np.put_along_axis(
+        rolled, order, np.take_along_axis(fitted, previous, axis=1), axis=1
+    )
+    weights["cycle"] = rolled * valid
+    for name, w in weights.items():
+        if (w[~valid] != 0).any() or w.min() < 0 or w.sum(1).max() > 1 + 1e-14:
+            raise ArithmeticError(name)
+        if name in ("cycle", "uniform"):
+            np.testing.assert_allclose(w.sum(1), mass[:, 0], atol=2e-15, rtol=0)
+    return weights
+
+
+def surface_report(d, models):
+    weights = surface_weights(d, models)
+    delta = d["measures"][:, 1:] - d["measures"][:, :1]
+    target = d["after"] - d["measures"][:, 0]
+    errors = {}
+    for name, w in weights.items():
+        pred = np.einsum("bn,bni->bi", w, delta)
+        errors[name] = np.square(target - pred).sum(1)
+    block = d["block"]
+    bootstrap = block_interval(block)
+    pairs = [("full", k) for k in weights if k != "full"] + [
+        ("moments", "physical"),
+        ("physical", "constant"),
+        ("constant", "center"),
+    ]
+    changes = {
+        f"{a} over {b}": bootstrap(errors[a] - errors[b], block) for a, b in pairs
+    }
+    eligible, relation = d["eligible"], d["relation"]
+    cross = eligible & (relation == 0)
+    groups = {}
+    for key, rows in (
+        ("all", np.ones(len(target), bool)),
+        ("boundary", cross.any(1)),
+        ("thing", d["label"] < 8),
+    ):
+        if not rows.any():
+            continue
+        w = weights["full"][rows]
+        active = eligible[rows]
+        known = active & (relation[rows] >= 0)
+        groups[key] = dict(
+            centers=int(rows.sum()),
+            error={k: float(v[rows].mean()) for k, v in errors.items()},
+            off_center=float(w.sum(1).mean()),
+            cross_fraction=float(cross[rows].sum() / known.sum()),
+            cross_mass=float(w[cross[rows]].sum() / w[known].sum()),
+        )
+    return dict(groups=groups, contrasts=changes)
+
+
+def surface_study():
+    """Train and test one shared first-scan kernel on later measured orientation."""
+    import revisits
+    import train
+
+    folder = train.INITIAL.parent
+    baseline = json.loads((folder / "revisits.json").read_text())
+    parts = train.normal_partitions()
+
+    def data(key):
+        d, info = revisits.collect(
+            parts[key],
+            normal_identities(key, spatial=True),
+            training=key == "train",
+            patches=True,
+        )
+        if (
+            info["files"] != baseline[key]["files"]
+            or info["overlap"] != baseline[key]["overlap"]
+        ):
+            raise ValueError("Registered sample changed")
+        check_output(
+            "ordered source edges",
+            d["distance"].astype(np.float32),
+            d["edges"][:, :, 0],
+        )
+        return d
+
+    start = time.monotonic()
+    fitted = data("train")
+    models = {
+        name: train.SurfaceAttention(name)
+        for name in ("constant", "physical", "moments", "full")
+    }
+    results = dict(fit={})
+    for name, model in models.items():
+        summary = model.fit(fitted)
+        results["fit"][name] = summary
+        print(name, summary["objective"], summary["iterations"], flush=True)
+    del fitted
+    for key in ("selection", "transfer"):
+        report = surface_report(data(key), models)
+        summary = report["groups"]["all"]
+        np.testing.assert_allclose(
+            summary["error"]["center"],
+            baseline[key]["errors"]["current"],
+            atol=1e-14,
+            rtol=0,
+        )
+        results[key] = report
+        print(key, summary, flush=True)
+    results["seconds"] = time.monotonic() - start
+    p.write_json(folder / "surface.json", results)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1983,12 +2114,16 @@ def main():
             "inherit",
             "neural",
             "revisits",
+            "surface",
             "joint-dev",
             "joint-full",
         ],
     )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+    if args.action == "surface":
+        with threadpool_limits(limits=1):
+            return surface_study()
     if args.action == "revisits":
         with threadpool_limits(limits=1):
             return surface_forecasts()

@@ -10,7 +10,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 import prepare as p
-from spatial import neighbor_index
+from spatial import neighbor_index, surface_links
 from templates import normalize
 
 MAX_DISTANCE = 0.15
@@ -113,7 +113,7 @@ def directions(scan, rows, source_rotation, axis):
     return moment[:, i, j] * np.where(i == j, 1, np.sqrt(2)), n >= 3
 
 
-def measured(source, target, rows):
+def measured(source, target, rows, *, patches=False):
     ids, a, b, mutual = registered(source, target, rows)
     angle = np.arctan2(
         source.points[a, 1].astype(float), source.points[a, 0].astype(float)
@@ -135,10 +135,25 @@ def measured(source, target, rows):
         azimuth=angle[use],
         metre=np.floor(np.linalg.norm(source.points[a[use], :3].astype(float), axis=1)),
     )
+    if patches:
+        xyz = source.points[:, :3]
+        graph, metric = neighbor_index(xyz, a[use], workers=1)
+        fields, valid, moments, link = surface_links(xyz, graph, metric, sampled=True)
+        axes = basis[use, None]
+        rotated = axes.swapaxes(-1, -2) @ moments[link] @ axes
+        i, j = np.triu_indices(3)
+        measures = rotated[:, :, i, j] * np.where(i == j, 1, np.sqrt(2))
+        np.testing.assert_allclose(measures[:, 0], d["before"], atol=2e-14, rtol=0)
+        d.update(
+            measures=measures,
+            angular=fields,
+            eligible=valid,
+            distance=metric[:, 1:],
+        )
     return ids[use], d, [len(rows), mutual, len(a), int(use.sum())]
 
 
-def collect(keys, identities, training=False):
+def collect(keys, identities, training=False, *, patches=False):
     """Choose disjoint source and target files before observing registrations."""
     seq = keys[0][0]
     ordered = [f for s, f in keys if s == seq]
@@ -174,7 +189,7 @@ def collect(keys, identities, training=False):
         np.testing.assert_array_equal(
             source.labels[rows], identities["label"][low:high]
         )
-        ids, values, count = measured(source, target, rows)
+        ids, values, count = measured(source, target, rows, patches=patches)
         parts.append(dict(values, index=low + ids, block=np.full(len(ids), i // 4)))
         counts.append(count)
         if (i + 1) % 48 == 0:

@@ -529,6 +529,97 @@ def set_loss(logits, ids):
     return -lp.mean(1), -torch.logsumexp(lp, dim=1)
 
 
+class SurfaceAttention:
+    """Fit local donor weights against later geometry, with no score targets."""
+
+    def __init__(self, name):
+        self.name = name
+        self.scaling = None
+
+    def features(self, data):
+        if self.name == "constant":
+            shape = (*data["eligible"].shape, 0)
+            return np.empty(shape, np.float64)
+        e = data["edges"].astype(np.float64)
+        if self.name == "physical":
+            return e[:, :, :8]
+        if self.name == "moments":
+            e = e[:, :, :8]
+        elif self.name != "full":
+            raise ValueError(self.name)
+        return np.concatenate([e, data["angular"]], axis=-1)
+
+    @staticmethod
+    def probabilities(x, valid, theta):
+        # The query itself always has unnormalized mass one.
+        field = np.where(valid, x @ theta[1:] + theta[0], -np.inf)
+        shift = np.maximum(field.max(axis=1, keepdims=True), 0)
+        w = np.exp(field - shift)
+        return w / (np.exp(-shift) + w.sum(1, keepdims=True))
+
+    def fit(self, data):
+        from scipy.optimize import minimize
+
+        x = self.features(data)
+        valid = data["eligible"]
+        if x.shape[-1]:
+            samples = x[valid]
+            self.scaling = (samples.mean(0), samples.std(0).clip(min=1e-8))
+            del samples
+            x -= self.scaling[0]
+            x /= self.scaling[1]
+        m = data["measures"]
+        delta = m[:, 1:] - m[:, :1]
+        target = data["after"] - m[:, 0]
+
+        def loss(theta):
+            w = self.probabilities(x, valid, theta)
+            mean = np.einsum("bn,bni->bi", w, delta)
+            residual = mean - target
+            # The derivative of a softmax mean wrt logit j is p_j(x_j - mean).
+            grad = np.einsum("bi,bni->bn", residual, delta)
+            grad -= (residual * mean).sum(1, keepdims=True)
+            grad *= (2 / len(w)) * w
+            dx = np.r_[grad.sum(), np.einsum("bn,bnk->k", grad, x)]
+            penalty = theta[1:] * 1e-6
+            dx[1:] += 2 * penalty
+            value = np.square(residual).sum() / len(w) + penalty @ theta[1:]
+            return value, dx
+
+        initial = np.zeros(1 + x.shape[-1])
+        probe = np.linspace(-0.2, 0.2, len(initial))
+        step = 1e-5 * probe
+        direct = (loss(step)[0] - loss(-step)[0]) / 2e-5
+        np.testing.assert_allclose(
+            loss(initial)[1] @ probe, direct, atol=1e-10, rtol=1e-6
+        )
+        fit = minimize(
+            loss,
+            initial,
+            jac=True,
+            method="L-BFGS-B",
+            options=dict(ftol=1e-12, gtol=1e-8, maxiter=300),
+        )
+        if not fit.success or not np.isfinite(fit.fun):
+            raise ArithmeticError(f"Surface fit {self.name}: {fit.message}")
+        self.theta = fit.x
+        result = dict(
+            iterations=int(fit.nit),
+            objective=float(fit.fun),
+            gradient=float(np.max(abs(fit.jac))),
+            theta=self.theta.tolist(),
+        )
+        if self.scaling is not None:
+            result["mean"], result["scale"] = (v.tolist() for v in self.scaling)
+        return result
+
+    def weights(self, data):
+        x = self.features(data)
+        if self.scaling is not None:
+            x = (x - self.scaling[0]) / self.scaling[1]
+        return self.probabilities(x, data["eligible"], self.theta)
+
+
 class RegionAttention(nn.Module):
     """Infer which adjacent measurements belong together, starting at SERVE's masks."""
 
