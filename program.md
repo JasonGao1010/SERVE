@@ -290,3 +290,17 @@ Use either the initial additive energy, the negated log of one plus the top-two 
 ## Does the deployed scalar reach the encoder?
 
 Neither normal change target met its predictive requirements. Do not optimize either. Test gradient connectivity independently of any target on the first registered source scan. Require identical scores with and without gradient tracking. Differentiate the mean score on the matched observations through the complete scan, report finite gradient norms on the encoder, reference and decoder parameters, and discard the gradients. This measures connectivity, with no parameter updates or inference about usefulness.
+
+## Are rare known categories treated as exceptional?
+
+In the 392 normal training frames, 374 sampled person returns include 295 above the pooled 99th percentile of the additive score. All 65 motorcycle returns and all nine bicycle returns exceed that percentile. Some categories are absent. These are exploratory observations in 206. Check whether known categories explain score variation beyond finite group sizes and the range and correctness of the original semantic prediction. Use the recorded untrained scalar on the fixed 488 files. Keep the original class mapping and slot eligibility. Include every returned category with at least one observation. Do not choose a category or distance rule using validation.
+
+In one labeled scan write $p_c=n_c/n$ for the observed frequency of true class $c$, $Q_c$ for its empirical quantile function and $\bar Q=\sum_c p_c Q_c$. Define the normalized within-scan discrepancy
+
+$$
+D=\frac{\sum_c p_c\int_0^1 (Q_c(u)-\bar Q(u))^2\,du}{\frac1n\sum_i (s_i-\bar s)^2}.
+$$
+
+Compute the integral exactly over the union of all jumps. Compare with the between-class mean sum of squares divided by total sum of squares. The difference is due to centered distribution shapes. A one-class scan has zero discrepancy. An entirely constant score cannot identify a normalized discrepancy and must be reported. Compare each estimate to 16 permutations of category tags among returns of the same scan, then to 16 permutations constrained to the same range band and initial semantic correctness. Use the existing bands (10, 20, 35 m), NumPy seed 206, equal scan weights and four-file block intervals. Permutations only describe the size and stratification effects. They do not respect instance correlations and are never used to create examples or train a model.
+
+Report overall point counts, error counts, unique frames, class-specific alarms above the pooled within-panel higher empirical 99th percentile, and alarms on known mistakes. Keep this descriptive percentile separate from the fixed deployment cutoff. An excess over the stratified control in 201 justifies testing the loss on the model. Require the same effect on 34 to claim transfer. Report the effect on the centered shapes relative to the same control to determine whether a scalar class offset would suffice. Known categories can legitimately differ in observation quality, support, prevalence and spatial clustering. An excess is a testable reason to intervene, not a conclusion that all such differences should be removed.

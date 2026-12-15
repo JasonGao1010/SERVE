@@ -2838,6 +2838,62 @@ def energy_scan(key, batch):
     return points, torch.as_tensor(idx, device="cuda")
 
 
+def class_transport(scores, labels):
+    """Exact empirical 1-D W2 spread around the barycenter of known classes.
+
+    The integral is constant on intervals between successive jumps of any
+    class quantile function. Each class has its observed frequency as mass.
+    Work on the small supervised subset of one scan in CPU FP64. Sorting
+    is piecewise linear. Ties share the mean subgradient for slot symmetry.
+    """
+    x = scores.double().cpu()
+    y = labels.long().cpu()
+    if x.ndim != 1 or y.shape != x.shape or y.min() < 0 or y.max() >= p.CLASSES:
+        raise ValueError("Expected one known class per normal observation")
+    x = x - x.mean()
+    variance = x.square().mean()
+    if not (variance > 0 and variance.isfinite()):
+        raise ValueError("A constant or nonfinite score has no normalized spread")
+
+    _, group, counts = torch.unique(y, return_inverse=True, return_counts=True)
+    mass = counts.double() / len(x)
+    # Sort once by value, then stably group by label.
+    order = x.argsort(stable=True)
+    order = order[group[order].argsort(stable=True)]
+    values = x[order]
+    change = (values[1:] != values[:-1]) | (y[order[1:]] != y[order[:-1]])
+    if values.requires_grad and not change.all():
+        block = F.pad(change.long().cumsum(0), (1, 0))
+        means = torch.segment_reduce(values, "mean", lengths=block.bincount())
+        values = means[block]
+
+    offset = counts.cumsum(0) - counts
+    jumps = (torch.arange(len(x)) - offset[group[order]]).double() / counts[
+        group[order]
+    ]
+    edges = torch.unique(torch.cat((jumps, jumps.new_ones(1))))
+    width = edges.diff()
+    mid = edges[:-1] + 0.5 * width
+    indices = offset[:, None] + (counts[:, None] * mid).long()
+    quantile = values[indices]
+    center = mass @ quantile
+    spread = mass @ ((quantile - center).square() @ width)
+    location = mass @ (quantile @ width).square()
+    return spread / variance, location / variance
+
+
+def known_samples(part):
+    """Hold the sampled slots and true category fixed as the network changes."""
+    fields = ("slot", "reference_ids", "range", "frame", "label")
+    return {
+        key: {
+            k: obs["data"][k].long() if k == "label" else obs["data"][k].clone()
+            for k in fields
+        }
+        for key, obs in normal_observations(part)
+    }
+
+
 def energy_design(labels, distance):
     """Control for class and range in the normal loss only."""
     r = torch.log1p(distance.double())

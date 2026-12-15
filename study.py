@@ -3358,10 +3358,7 @@ def observed_normals(model, part):
     import train
 
     names = ("slot", "reference_ids", "range", "frame", "label")
-    samples = {
-        k: {v: obs["data"][v].long() if v == "label" else obs["data"][v] for v in names}
-        for k, obs in train.normal_observations(part)
-    }
+    samples = train.known_samples(part)
     print(part, len(samples), "labeled normal files", flush=True)
     # A failed numerical fit must not discard hundreds of native forward
     # passes. Reuse only the exact same encoder, weights, scans and queries.
@@ -3374,6 +3371,12 @@ def observed_normals(model, part):
     )
     if path.exists():
         saved = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
+        # Read the original experiment as historical evidence for follow-up
+        # analyses only. Never feed its outputs into a model fit or use
+        # these files to skip a forward pass of a changed training program.
+        historical = "84b6483eb95454458d79a89e23ae24c92792baa9aa059a8d1fb2d09ba620458a"
+        if model is None and saved["producer"]["training"] == historical:
+            producer["training"] = historical  # train.py at 7ea58ff
         if saved["producer"] != producer:
             raise ValueError("Changed normal energy inputs")
         data = saved["data"]
@@ -3607,6 +3610,75 @@ def conditional_study():
     p.write_json(train.ENERGY / "conditional.json", report)
 
 
+def nominal_coverage(data):
+    """Describe the normal tail at each panel's own empirical inlier budget."""
+    labels, scores = data["label"], data["score"].double()
+    cutoff = torch.quantile(scores, 0.99, interpolation="higher")
+    alarm = scores > cutoff
+
+    def counts(keep):
+        return dict(
+            rows=int(keep.sum()),
+            scans=int(data["frame"][keep].unique().numel()),
+            alarms=int(alarm[keep].sum()),
+            wrong=int(data["wrong"][keep].sum()),
+            false_on_wrong=int((data["wrong"] & alarm)[keep].sum()),
+        )
+
+    return dict(
+        cutoff=float(cutoff),
+        all=counts(labels >= 0),
+        classes={int(c): counts(labels == c) for c in labels.unique()},
+    )
+
+
+def coverage_study():
+    """Separate normal category dependence from empirical group sizes."""
+    import train
+
+    rng = np.random.default_rng(206)
+    report = {}
+    for part in ("train", "selection", "transfer"):
+        data, _ = observed_normals(None, part)
+        counts = data["frame"].unique_consecutive(return_counts=True)[1].tolist()
+        rows = []
+        start = 0
+        for count in counts:
+            sl = slice(start, start + count)
+            start += count
+            x, y = data["score"][sl], data["label"][sl]
+            band = np.searchsorted(train.BANDS, data["range"][sl].numpy(), side="right")
+            group = band * 2 + data["wrong"][sl].numpy()
+            sets = [np.flatnonzero(group == k) for k in np.unique(group)]
+            row = [train.class_transport(x, y)]
+            for groups in ([np.arange(count)], sets):
+                draws = []
+                for _ in range(16):
+                    perm = np.arange(count)
+                    for ids in groups:
+                        perm[ids] = rng.permutation(ids)
+                    draws.append(train.class_transport(x, y[perm]))
+                row.append(np.mean(draws, axis=0))
+            rows.append(row)
+        values = np.asarray(rows)
+        values = np.concatenate((values, values[:, :, :1] - values[:, :, 1:]), 2)
+        block = np.arange(len(rows)) // 4
+        compare = block_interval(block)
+        table = {}
+        for j, key in enumerate(("total", "location", "shape")):
+            a, b, c = values[:, :, j].T
+            table[key] = dict(
+                observed=float(a.mean()),
+                shuffled=float(b.mean()),
+                matched=float(c.mean()),
+                excess=compare(a - b, block),
+                adjusted=compare(a - c, block),
+            )
+        report[part] = dict(coverage=nominal_coverage(data), discrepancy=table)
+        print(part, table, flush=True)
+    p.write_json(train.ENERGY / "coverage.json", report)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -3634,6 +3706,7 @@ def main():
             "inherit-energy",
             "energy-signal",
             "conditional",
+            "coverage",
             "energy-dev",
             "energy-full",
             "energy-transfer",
@@ -3647,6 +3720,9 @@ def main():
     )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+    if args.action == "coverage":
+        with threadpool_limits(limits=1):
+            return coverage_study()
     if args.action == "conditional":
         with threadpool_limits(limits=1):
             return conditional_study()
