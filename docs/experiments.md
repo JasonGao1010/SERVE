@@ -466,3 +466,39 @@ The binary outcomes are the four indicators of a later ID belonging to J. The re
 Including both streams improves on A alone by 0.00366 [0.00201, 0.00529] and 0.00294 [0.00215, 0.00379]. Against G alone the improvements are 0.00589 and 0.00302. The physical filter improves over the raw moment by 0.000055 [0.000004, 0.000111] on 201 but costs 0.000129 [0.000065, 0.000186] on 34. The filtered features require additional geometry and add little to the existing learned coordinates on 201. The simpler A and G regression is the reference for the next mechanism. It still overpredicts retention on 201 by two percentage points.
 
 The [collection and comparison](https://github.com/JasonGao1010/SERVE/tree/c9746c6) took 370.4 and 19.2 seconds. Peak GPU allocation was 1.91 GB for collection. Peak RSS was 3,285,980 and 3,154,368 KiB. Local records are in `assets/runs/atg/repeats/`. No second-scan field is needed at deployment.
+
+## Which measurements change together?
+
+Three quantities change across the same 264,079 registered pairs. A and G are unit vectors. The physical measurement is a unit-trace second moment of displacement directions using the same earlier radial, tangent and vertical frame for both scans. Neither the semantic descriptor nor the learned geometry descriptor is involved in the third measurement. All three share registration errors and sampling effects.
+
+The average squared changes, in original units, differ considerably across routes.
+
+| Sample | Matched returns | Appearance | Geometry | Directional moment |
+| --- | ---: | ---: | ---: | ---: |
+| 206 training | 190,911 | .04900 | .005061 | .04426 |
+| 201 selection | 53,574 | .08128 | .005677 | .04852 |
+| 34 transfer | 19,594 | .08516 | .006810 | .07402 |
+
+The [log-linear test](../program.md#can-a-single-scan-predict-the-change-in-each-stream) uses R for log range, P for local edge measurements, N for the two scales of semantic cells and E for comparisons of the center with nearby returns. E in this table denotes inputs to a change regression. It is distinct from the squared feature error in SERVE. Scores use each target's 206 mean as its unit. Lower is better. Differences and paired four-file intervals compare the average descriptor score for separate fits with one fit to the average normalized change.
+
+| Inputs | 201 A | 201 G | 201 surface | 201 separate vs shared | 34 A | 34 G | 34 surface | 34 separate vs shared |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| constant | 1.6588 | 1.1216 | 1.0962 | 0.0000 [0.0000, 0.0000] | 1.7381 | 1.3455 | 1.6724 | 0.0000 [0.0000, 0.0000] |
+| R | 1.6292 | 1.0669 | 1.0914 | −0.0036 [−0.0079, 0.0003] | 1.6853 | 1.2504 | 1.6821 | −0.0028 [−0.0044, −0.0013] |
+| RP | 1.6678 | 1.0606 | 0.9870 | −0.0127 [−0.0187, −0.0076] | 1.6916 | 1.2405 | 1.6256 | −0.0057 [−0.0079, −0.0034] |
+| RN | 1.6443 | 1.1092 | 1.0207 | −0.0164 [−0.0276, −0.0084] | 1.7037 | 1.2771 | 1.5413 | −0.0111 [−0.0161, −0.0066] |
+| RE | 1.5604 | 0.9941 | 1.0926 | −0.0176 [−0.0238, −0.0116] | 1.5269 | 1.1831 | 1.6606 | −0.0188 [−0.0214, −0.0160] |
+| RPN | 1.6380 | 1.0805 | 0.9403 | −0.0220 [−0.0338, −0.0137] | 1.6819 | 1.2392 | 1.5398 | −0.0122 [−0.0173, −0.0074] |
+| RPE | 1.5766 | 0.9824 | 0.9882 | −0.0264 [−0.0333, −0.0200] | 1.5236 | 1.1694 | 1.5934 | −0.0201 [−0.0242, −0.0159] |
+| RNE | 1.5716 | 0.9917 | 1.0138 | −0.0269 [−0.0376, −0.0194] | 1.5779 | 1.1924 | 1.5329 | −0.0235 [−0.0311, −0.0166] |
+| RPNE | 1.5652 | 0.9867 | 0.9423 | −0.0297 [−0.0403, −0.0223] | 1.5701 | 1.1781 | 1.5330 | −0.0241 [−0.0320, −0.0169] |
+
+Adding center comparisons to RPN on 201 lowers the score for A by .0727 [.0386, .1036] and for G by .0938 [.0794, .1075]. The corresponding gains on 34 are .1118 and .0611. The physical score changes by +.0021 [−.0013, .0049] and −.0068 [−.0116, −.0013]. The feature comparisons capture something about changes in the learned representations beyond local measurements and neighboring predictions. This does not imply accurate prediction of physical change. The first and last predicted deciles of the full regression have observed normalized changes of 1.05 and 3.77 for A, .29 and 2.64 for G, and .19 and 2.12 for direction on 201. On 34 the respective pairs are .69 and 3.91, .40 and 3.18, .50 and 2.98.
+
+### A failure hidden by the average score
+
+**Discard the log-linear estimates as calibrated scales.** Two unit vectors have squared distance at most four. Two positive semidefinite unit-trace tensors have squared Frobenius distance at most two. Even on training data the full regression exceeds these bounds 169, 68 and 7 times, respectively. On 201 the counts are 149, 34 and 12 and on 34 they are 25, 3 and 0. The predicted normalized appearance mean on 201 is 187.68 against an observed 1.66. An average of log scores discounts arbitrarily large overpredictions much more than an average of the predictions themselves.
+
+For example, at 201/000546 slot 72737, a probability near .891 in the seventh zero-based coordinate of the fine-scale neighboring class vector is more than 271 training standard deviations from its mean. The training standard deviation of that coordinate was about .0033. On its own this variable added 9.04 to the predicted log change for G in the full model. On the same file in the RN fit it added 53.58. Very rare low similarities can have similar leverage. The defect is already visible on 206 and occurs without changing the label mapping or the measured targets.
+
+The fit at `94f21ae` used one CPU thread, 53.5 seconds and 1,648,160 KiB peak RSS. Independent means and edge spreads were checked on real inputs. A central difference on the first 925 matched observations agreed with the score gradient to within $9\times10^{-11}$. All eight fits had maximum absolute mean penalized gradient below $1.2\times10^{-6}$. The problem remains after convergence. The local record is `assets/runs/atg/repeats/changes.json`.

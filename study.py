@@ -2749,6 +2749,9 @@ def observed_changes(part):
                     "feature",
                     "label",
                     "semantic",
+                    "a_ids",
+                    "g_ids",
+                    "reference_ids",
                 )
             }
             for key in ("frame", "slot"):
@@ -2762,6 +2765,10 @@ def observed_changes(part):
                 dict(
                     risk,
                     error=err,
+                    H=x["semantic"][:, None],
+                    A=x["a_ids"],
+                    G=x["g_ids"],
+                    J=x["reference_ids"],
                     thing=x["label"] < 8,
                     wrong=x["label"] != x["semantic"],
                 )
@@ -2784,12 +2791,12 @@ def scale_score(log_v, target):
     return log_v + ratio, 1 - ratio
 
 
-def fit_change(x, y):
+def fit_change(x, y, *, ranked=False):
     """Joint optimization of four separable convex log-link regressions."""
     from scipy.optimize import minimize
 
     n, d = x.shape
-    mean, scale = x.mean(0), x.std(0).clip(min=1e-8)
+    mean, scale = x.mean(0), np.ones(d) if ranked else x.std(0).clip(min=1e-8)
     z = np.column_stack((np.ones(n), (x - mean) / scale))
     target = np.column_stack((y, y[:, :2].mean(1)))
 
@@ -2929,6 +2936,160 @@ def change_study():
     p.write_json(train.REPEATS / "changes.json", result)
 
 
+def history_tables(ids, groups, y, size):
+    """Smoothed empirical means. Training keys exclude their entire source block."""
+    keys = groups[:, None] * size + ids
+    total = (groups.max() + 1) * size
+
+    def joint(v):
+        return (
+            np.bincount(
+                keys.ravel(), weights=np.repeat(v, ids.shape[1]), minlength=total
+            ).reshape(-1, size)
+            / ids.shape[1]
+        )
+
+    counts = joint(np.ones(len(groups)))
+    sums = np.stack([joint(y[:, j]) for j in range(y.shape[1])], axis=-1)
+
+    def estimate(n, s):
+        base = s.sum(1, keepdims=True) / n.sum(1)[:, None, None]
+        return (s + base) / (n[:, :, None] + 1)
+
+    n = counts.sum(0, keepdims=True)
+    s = sums.sum(0, keepdims=True)
+    hold = estimate(n - counts, s - sums)
+    return estimate(n, s)[0], hold[groups[:, None], ids].mean(1)
+
+
+def empirical_ranks(x, sorted_train):
+    """Centered mid-ranks. All tied observations get the same value."""
+    ranked = np.empty_like(x, dtype=np.float64)
+    for j, col in enumerate(sorted_train.T):
+        v = x[:, j]
+        a = np.searchsorted(col, v, side="left")
+        b = np.searchsorted(col, v, side="right")
+        ranked[:, j] = (a + b) / len(col) - 1
+    return ranked
+
+
+HISTORY_INPUTS = (
+    "RPNE",
+    "RPNEH",
+    "RPNEHJ",
+    "RPNEHAG",
+    "RPNEHJA",
+    "RPNEHJG",
+    "RPNEHJAG",
+)
+
+
+def history_report(part, data, change, groups, dictionary, order, fits, reference):
+    units = np.array(reference["units"])
+    y = change / units
+    bound = np.array([4, 4, 2]) / units
+    if (y > bound).any():
+        raise ValueError("Change target outside physical limits")
+    base = np.column_stack([data[c] for c in "RPNE"])
+    original = predict_change(base, reference["fits"]["RPNE"])[:, :3]
+    guesses = {
+        "unit": np.zeros_like(original),
+        "original": original,
+        "projected": original,
+    }
+    for k, w in dictionary.items():
+        data[k] = w[data[k]].mean(1)
+        guesses[k] = np.log(data[k])
+    ranks = {k: empirical_ranks(data[k], v) for k, v in order.items()}
+    for key, fit in fits.items():
+        inp = np.column_stack([ranks[c] for c in key])
+        guesses[key] = predict_change(inp, fit)[:, :3]
+    compare = block_interval(groups)
+    report = {}
+    pairs = [
+        ("projected", "original"),
+        ("RPNE", "projected"),
+        ("RPNE", "unit"),
+        ("RPNEH", "RPNE"),
+        ("RPNEHJ", "RPNEH"),
+        ("RPNEHAG", "RPNEH"),
+        ("RPNEHJAG", "RPNEH"),
+        ("RPNEHJAG", "RPNEHAG"),
+        ("RPNEHJAG", "RPNEHJG"),
+        ("RPNEHJAG", "RPNEHJA"),
+        ("RPNEHJ", "RPNEHAG"),
+    ]
+    for c in "HJAG":
+        pairs.extend([(c, "unit"), (c, "RPNE")])
+    for j, variable in enumerate(("appearance", "geometry", "physical")):
+        summaries, losses = {}, {}
+        for name, g in guesses.items():
+            eta = g[:, j]
+            bad = eta > np.log(bound[j])
+            if name != "original":
+                eta = np.minimum(eta, np.log(bound[j]))
+            item, score = change_summary(
+                y[:, j], eta, units[j], {k: data[k] for k in ("thing", "wrong")}
+            )
+            item.update(
+                outside=int(bad.sum()), peak=float(np.exp(eta.max()) * units[j])
+            )
+            summaries[name] = item
+            losses[name] = score
+        baseline = reference[part]["tasks"][variable]["models"]["RPNE"]
+        np.testing.assert_allclose(
+            summaries["original"]["score"], baseline["score"], atol=1e-12, rtol=0
+        )
+        report[variable] = dict(
+            models=summaries,
+            contrasts={
+                f"{a} vs {b}": compare(losses[a] - losses[b], groups) for a, b in pairs
+            },
+        )
+        print(
+            part,
+            variable,
+            {k: (round(v["score"], 5), v["outside"]) for k, v in summaries.items()},
+            flush=True,
+        )
+    return report
+
+
+def history_study():
+    import train
+
+    start = time.monotonic()
+    reference = json.loads((train.REPEATS / "changes.json").read_text())
+    d, change, block = observed_changes("train")
+    units = np.array(reference["units"])
+    np.testing.assert_array_equal(change.mean(0), units)
+    y = change / units
+    dictionary = {}
+    for k in "HJAG":
+        dictionary[k], d[k] = history_tables(
+            d[k], block, y, p.CLASSES if k == "H" else train.NREF
+        )
+    order = {k: np.sort(d[k], axis=0) for k in HISTORY_INPUTS[-1]}
+    ranks = {k: empirical_ranks(d[k], v) for k, v in order.items()}
+    del d
+    fits = {}
+    for key in HISTORY_INPUTS:
+        x = np.column_stack([ranks[k] for k in key])
+        fits[key] = fit_change(x, y, ranked=True)
+        print(
+            f"{key} gradient {fits[key]['gradient']:.2e}, {time.monotonic() - start:.1f}s",
+            flush=True,
+        )
+    del x, ranks
+    out = dict(fits=fits, train=len(y))
+    for part in ("selection", "transfer"):
+        out[part] = history_report(
+            part, *observed_changes(part), dictionary, order, fits, reference
+        )
+    out["seconds"] = time.monotonic() - start
+    p.write_json(train.REPEATS / "history.json", out)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2948,6 +3109,7 @@ def main():
             "neural",
             "transitions",
             "changes",
+            "history",
             "revisits",
             "surface",
             "inherit-retention",
@@ -2961,6 +3123,9 @@ def main():
     )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+    if args.action == "history":
+        with threadpool_limits(limits=1):
+            return history_study()
     if args.action == "changes":
         with threadpool_limits(limits=1):
             return change_study()
