@@ -3842,7 +3842,25 @@ def directional_readout(x, batch, w):
     return ordered_attention(values, weights, 3), mass
 
 
-def fit_allocation(x, y, frame, keys, base, extra):
+@torch.no_grad()
+def project_mass(w):
+    """Euclidean projection for affine masses on the full observed feature ball."""
+    if len(w) == 1:
+        w.clamp_(0, 1)
+        return
+    radius = np.sqrt(2) * (1 + 2e-6)
+    b, v = w[0], w[1:]
+    norm = v.norm(dim=0)
+    d = torch.minimum(b, 1 - b)
+    active = radius * norm > d
+    r = ((norm + radius * d) / (1 + radius**2)).clamp(0, 0.5 / radius)
+    scale = torch.where(active, r / norm.clamp_min(1.0e-30), 1.0)
+    v.mul_(scale)
+    z = radius * r
+    b.copy_(torch.where(active, torch.where(b > 0.5, 1 - z, z), b))
+
+
+def fit_allocation(x, y, frame, keys, base, extra, project):
     """Mechanism test only. These parameters never initialize the detector."""
     import train
 
@@ -3873,6 +3891,9 @@ def fit_allocation(x, y, frame, keys, base, extra):
             loss, _ = train.class_transport(score, label)
             loss.backward()
         optimizer.step()
+        if project:
+            for w in parameters.values():
+                project_mass(w)
     if not all(w.isfinite().all() for w in parameters.values()):
         raise ValueError("Nonfinite normal fit")
     return {name: w.detach() for name, w in parameters.items()}
@@ -3931,7 +3952,7 @@ def allocation_panel(part, base, extra, missing, weights):
     return result
 
 
-def allocation_study():
+def allocation_study(project):
     import train
     from templates import extra_indices
 
@@ -3948,10 +3969,10 @@ def allocation_study():
     keys = np.setdiff1d(frame, excluded)
     if len(keys) != 271 or np.intersect1d(frame, train.ENROLLMENT).size:
         raise ValueError("Training and enrollment files overlap or changed")
-    report = dict(files=keys.tolist(), missing=missing.tolist())
+    report = dict(files=keys.tolist(), missing=missing.tolist(), project=project)
     for arm, indices in draws.items():
         extra = x[indices]
-        fitted = fit_allocation(x, y, frame, keys, base, extra)
+        fitted = fit_allocation(x, y, frame, keys, base, extra, project)
         record = dict(
             indices=indices.tolist(),
             parameters={k: w.tolist() for k, w in fitted.items()},
@@ -3970,7 +3991,8 @@ def allocation_study():
                 },
                 flush=True,
             )
-    p.write_json(train.ENERGY / "allocation.json", report)
+    path = "allocation-projected.json" if project else "allocation.json"
+    p.write_json(train.ENERGY / path, report)
 
 
 def main():
@@ -4003,6 +4025,7 @@ def main():
             "coverage",
             "enrollment",
             "allocation",
+            "allocation-projected",
             "energy-dev",
             "energy-full",
             "energy-transfer",
@@ -4016,9 +4039,9 @@ def main():
     )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
-    if args.action == "allocation":
+    if args.action in ("allocation", "allocation-projected"):
         with threadpool_limits(limits=1):
-            return allocation_study()
+            return allocation_study(args.action == "allocation-projected")
     if args.action == "enrollment":
         with threadpool_limits(limits=1):
             return enrollment_study()

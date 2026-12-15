@@ -160,6 +160,7 @@ python study.py conditional
 python study.py coverage
 python study.py enrollment
 python study.py allocation
+python study.py allocation-projected
 python train.py energy-gradient
 ```
 

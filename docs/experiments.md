@@ -883,3 +883,55 @@ The missing group in 201 includes 977 truck, 419 person and two bicycle returns.
 On missing categories the mean nearest appearance distance changes by −0.38406 (201) and −0.02761 (34) relative to uniform. For geometry the changes are only −0.00054 and −0.00014. The joint excess over the mean of the separate minima changes by −0.02413 [−0.05333, −0.00986] and −0.00229 [−0.01021, 0.00037]. The small numerical scale of geometry in this particular comparison does not measure its contribution after whitening or in the fine-structure predictor.
 
 **Keep the coverage result.** Both parts of the missing-category test improve against both equal-budget controls. This is evidence for investigating the allocation of template capacity inside the model. It does not show that a larger detector bank improves detection, nor that matching a class name is necessary for support. The CPU experiment took 52.81 s with one worker and 2,482,520 KiB peak RSS. Direct checks verified the greedy indices, merged order, distances and origin on a subset of real measurements.
+
+## Influence of a measured reference on each query
+
+[Mechanism study 372b447](../program.md#can-a-point-learn-how-much-support-a-reference-supplies) kept the same 271 fitting files (555,008 returns) after removing all files used for either supplement. All initial values matched the exact original fourth distance. A direct integral over all 580 ordered rows reproduced the reduced calculation within $10^{-13}$ on 127 real points of frame 206/1. An independent forward difference adding small positive weights at the zero boundary gave −0.411446693040 versus −0.411446693030 from autograd. All eight draws under both policies retained their original source indices after extracting the shared sampler.
+
+Mass is averaged over supplementary rows closer than the fourth original distance. D is the mean normalized inlier discrepancy across files. The next columns are mean fourth distances over each group and the overall 99th percentile. The contrasts subtract the named comparison from the query model and use paired four-file intervals. See `energy/allocation.json` for the exact selections, coefficients, score quantiles and remaining comparisons.
+
+| Enrollment | Route | Mass rule | Mean mass | D | All | Missing | Errors | p99 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| uniform | 201 | zero | 0.00000 | 0.61869 | 0.09147 | 0.48087 | 0.14880 | 0.48201 |
+| uniform | 201 | unit | 1.00000 | 0.62262 | 0.08932 | 0.47478 | 0.14574 | 0.47449 |
+| uniform | 201 | shared | 0.00000 | 0.61869 | 0.09147 | 0.48087 | 0.14880 | 0.48201 |
+| uniform | 201 | bias | 0.16958 | 0.61752 | 0.09119 | 0.47518 | 0.14849 | 0.47763 |
+| uniform | 201 | query | 0.32947 | 0.61785 | 0.09099 | 0.47527 | 0.14838 | 0.47749 |
+| uniform | 34 | zero | 0.00000 | 0.44869 | 0.11870 | 0.12365 | 0.14840 | 0.40420 |
+| uniform | 34 | unit | 1.00000 | 0.44561 | 0.11544 | 0.12063 | 0.14486 | 0.39786 |
+| uniform | 34 | shared | 0.00000 | 0.44869 | 0.11870 | 0.12365 | 0.14840 | 0.40420 |
+| uniform | 34 | bias | 0.13270 | 0.44808 | 0.11850 | 0.12141 | 0.14829 | 0.40405 |
+| uniform | 34 | query | 0.27080 | 0.44804 | 0.11837 | 0.12142 | 0.14822 | 0.40381 |
+| balanced | 201 | zero | 0.00000 | 0.61869 | 0.09147 | 0.48087 | 0.14880 | 0.48201 |
+| balanced | 201 | unit | 1.00000 | 0.49647 | 0.07995 | 0.24996 | 0.13399 | 0.36285 |
+| balanced | 201 | shared | 1.00000 | 0.49647 | 0.07995 | 0.24996 | 0.13399 | 0.36285 |
+| balanced | 201 | bias | 0.58708 | 0.57292 | 0.08387 | 0.42334 | 0.14405 | 0.42997 |
+| balanced | 201 | query | 0.66679 | 0.57209 | 0.08365 | 0.42101 | 0.14369 | 0.43028 |
+| balanced | 34 | zero | 0.00000 | 0.44869 | 0.11870 | 0.12365 | 0.14840 | 0.40420 |
+| balanced | 34 | unit | 1.00000 | 0.41761 | 0.10957 | 0.10761 | 0.13982 | 0.33794 |
+| balanced | 34 | shared | 1.00000 | 0.41761 | 0.10957 | 0.10761 | 0.13982 | 0.33794 |
+| balanced | 34 | bias | 0.42224 | 0.40982 | 0.11248 | 0.11084 | 0.14431 | 0.37670 |
+| balanced | 34 | query | 0.42767 | 0.41066 | 0.11252 | 0.11055 | 0.14441 | 0.37800 |
+
+| Enrollment | Route | Subtract from query | Change in D | Change in distance on missing classes |
+| --- | --- | --- | ---: | ---: |
+| uniform | 201 | zero | −0.00084 [−0.00199, 0.00026] | −0.00560 [−0.00789, −0.00094] |
+| uniform | 201 | unit | −0.00477 [−0.00623, −0.00315] | 0.00049 [0.00023, 0.00081] |
+| uniform | 201 | shared | −0.00084 [−0.00199, 0.00026] | −0.00560 [−0.00789, −0.00094] |
+| uniform | 201 | bias | 0.00033 [0.00012, 0.00059] | 0.00009 [0.00000, 0.00014] |
+| uniform | 34 | zero | −0.00065 [−0.00295, 0.00184] | −0.00224 [−0.00742, 0.00000] |
+| uniform | 34 | unit | 0.00243 [−0.00008, 0.00512] | 0.00079 [0.00027, 0.00242] |
+| uniform | 34 | shared | −0.00065 [−0.00295, 0.00184] | −0.00224 [−0.00742, 0.00000] |
+| uniform | 34 | bias | −0.00004 [−0.00036, 0.00023] | 0.00000 [−0.00000, 0.00002] |
+| balanced | 201 | zero | −0.04661 [−0.05744, −0.03481] | −0.05986 [−0.07134, −0.03601] |
+| balanced | 201 | unit | 0.07561 [0.04688, 0.10589] | 0.17105 [0.08168, 0.40068] |
+| balanced | 201 | shared | 0.07561 [0.04688, 0.10589] | 0.17105 [0.08168, 0.40068] |
+| balanced | 201 | bias | −0.00083 [−0.00172, −0.00015] | −0.00233 [−0.00470, −0.00088] |
+| balanced | 34 | zero | −0.03803 [−0.04586, −0.02993] | −0.01310 [−0.03515, −0.00262] |
+| balanced | 34 | unit | −0.00695 [−0.00948, −0.00472] | 0.00294 [0.00127, 0.00705] |
+| balanced | 34 | shared | −0.00695 [−0.00948, −0.00472] | 0.00294 [0.00127, 0.00705] |
+| balanced | 34 | bias | 0.00084 [0.00022, 0.00165] | −0.00029 [−0.00069, −0.00010] |
+
+**Discard the claimed conditional gain.** Against a fitted bias the by-class query reduces D on 201 but increases it on 34. Using the by-class additions at unit mass already reduces D on both routes. The query model covers the missing categories on 201 much less well than that simple control. Fixing the draw matters. The uniform sample gives no comparable gain. The fits and both panels took 53.01 s with one CPU worker, 2,471,696 KiB peak RSS.
+
+There is a loss of gradient at the boundary. The shared raw mass ends at −0.07178 under uniform sampling and 1.07018 under by-class sampling. In the latter arm 38 of 68 fitted biases are at or below zero and 16 at or above one. All four person biases are negative. The query fit gives zero effective mass to all four person entries on the person training observations. Clipping an output that already left the interval supplies no derivative there, even when a future query would have benefited. The result does not distinguish poor optimization at zero from a lack of conditional information.
