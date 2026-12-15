@@ -156,12 +156,13 @@ The previous frozen controls use `FrozenATG`. The trainable model uses `ATGForme
 python train.py initialize-energy
 python study.py inherit-energy
 python study.py energy-signal
+python study.py conditional
+python train.py energy-gradient
 ```
 
-Run the following after a supported normal link. The first fit updates the entire network and the second is a matched decoder-only control. Skip the downstream evaluation if both fits select step zero. A zero-step outcome reuses the already measured additive state.
+The observation archive for these diagnostics binds the code and initialized weights that produced it. The recorded change links failed. The gradient probe runs without an optimizer. The following original fit commands require a supported normal link, so neither was used for the failed outcomes. The first fit would update the entire network and the second only the decoder.
 
 ```bash
-python train.py energy-gradient
 python train.py energy
 python train.py energy --decoder-only
 python study.py energy-dev

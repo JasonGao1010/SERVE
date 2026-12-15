@@ -605,3 +605,68 @@ The gain on 1,120 known object returns in 201 was +0.00593 [0.00152, 0.01174] fo
 | 34 | 65,536 | 1.004636 | 0.969624 | 0.941895 | 1.093695 | 1.069361 | −0.127466 [−0.169164, −0.087967] |
 
 The first numerical fit at fb710b2 terminated at the limited-memory iteration limit with an ill-conditioned intercept and complete class indicators. Retain the same regularized objective. At 7ea58ff the exact Hessian solver recovered gradients of $3.83\times10^{-12}$ and $4.67\times10^{-12}$ by independent autograd on the two base fits. At zero log-temperature the implementation agreed with ordinary log loss on 93,268 measured inliers. The successful study took 601.5 seconds, peak RSS 3,937,928 KiB. The native path checked first-scan identities on all 488 files and selected exactly the registered pairs for the change experiment. No detector optimization was run on either failed target. The local record is `assets/runs/atg/energy/signal.json`.
+
+## Full validation of experiment 3
+
+Scoring from native points at `c9746c6` took 4,343 s for the four comparisons together (1.85 GB allocated GPU peak). The immutable evaluator and the independent AP and AUROC calculations agreed on 1,960 eligible scans, 193,792,470 known returns and 87,499 unknowns. There are 2,992 nonzero scan-instances across 19 drives. Each operating point uses its own scores. Strict means the 0.01% empirical inlier ceiling with no tie splitting. The final column uses each model's earlier normal cutoff, without fixing the validation false positives.
+
+| Model | AP | AUROC | FPR95 | 0.01% hits / objects | 0.1% | 1% | Normal cutoff TP / FP |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| paper | 50.5124 | 99.0940 | 3.5484 | 38,202 / 1,098 | 58,932 / 1,671 | 78,375 / 2,391 | 74,459 / 991,452 |
+| additive | 52.0774 | 99.0981 | 3.5534 | 38,796 / 1,154 | 59,400 / 1,748 | 78,511 / 2,401 | 74,801 / 1,007,399 |
+| context | 52.6764 | 99.0786 | 3.7674 | 39,070 / 1,143 | 60,245 / 1,743 | 78,378 / 2,360 | 74,497 / 963,319 |
+| shared | 52.2648 | 99.1279 | 3.4347 | 38,765 / 1,125 | 60,117 / 1,708 | 78,715 / 2,351 | 74,757 / 960,247 |
+| independent | 53.1376 | 99.1299 | 3.4648 | 39,163 / 1,104 | 60,781 / 1,718 | 78,705 / 2,356 | 74,909 / 967,967 |
+| shared-hard | 52.2101 | 99.1011 | 3.6404 | 38,780 / 1,169 | 59,934 / 1,759 | 78,590 / 2,369 | 74,686 / 972,760 |
+| uncoupled | 53.0957 | 99.1322 | 3.4391 | 39,288 / 1,114 | 60,664 / 1,715 | 78,736 / 2,356 | 74,893 / 966,736 |
+
+Only the shared and independent models were fitted. The hard neighborhood and withdrawn set update use the shared weights. Intervals are paired whole-drive 95% bootstrap intervals in percentage points on this exposed population. Exchanges count strict detections.
+
+| Contrast | AP change | Strict point recall change | Strict object recall change | Points gained / lost | Objects gained / lost |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| shared vs paper | 1.75 [0.29, 4.89] | 0.64 [−1.01, 2.72] | 0.90 [−0.70, 2.47] | 3411 / 2848 | 111 / 84 |
+| shared vs additive | 0.19 [−1.40, 3.27] | −0.04 [−3.03, 3.79] | −0.97 [−2.96, 0.88] | 2907 / 2938 | 72 / 101 |
+| shared vs context | −0.41 [−1.73, 1.43] | −0.35 [−2.66, 2.10] | −0.60 [−1.89, 0.49] | 2155 / 2460 | 61 / 79 |
+| shared vs paired | 0.86 [−1.09, 3.22] | 0.80 [−2.11, 3.85] | 0.13 [−1.73, 1.39] | 3051 / 2347 | 84 / 80 |
+| shared vs regions | 0.75 [−1.20, 3.10] | 0.77 [−2.06, 3.66] | 1.67 [0.31, 2.62] | 2540 / 1862 | 87 / 37 |
+| shared vs independent | −0.87 [−2.01, 0.50] | −0.45 [−1.83, 1.18] | 0.70 [−0.14, 1.49] | 1047 / 1445 | 43 / 22 |
+| shared vs shared-hard | 0.05 [−0.15, 0.26] | −0.02 [−0.19, 0.16] | −1.47 [−2.30, −0.78] | 937 / 952 | 24 / 68 |
+| shared-hard vs additive | 0.13 [−1.54, 3.23] | −0.02 [−2.97, 3.84] | 0.50 [−1.14, 2.01] | 2515 / 2531 | 71 / 56 |
+| shared-hard vs context | −0.47 [−1.88, 1.34] | −0.33 [−2.58, 2.03] | 0.87 [−0.17, 1.83] | 1752 / 2042 | 69 / 43 |
+| independent vs additive | 1.06 [0.09, 2.94] | 0.42 [−1.24, 2.73] | −1.67 [−3.18, −0.27] | 2748 / 2381 | 48 / 98 |
+| shared vs uncoupled | −0.83 [−1.82, 0.42] | −0.60 [−1.90, 0.79] | 0.37 [−0.27, 1.00] | 801 / 1324 | 32 / 21 |
+
+We decomposed the change in pooled AP relative to SERVE by the original positive identities. The first four columns group each positive by the least permissive **SERVE** budget that detects it. They sum to the AP improvement up to rounding. Dev and the remaining scans form a second partition of the same change. These are contributions to one pooled AP, not within-stratum AP. The last columns count strict alarms at original host confidence at least 0.95, among scan-instances with 1–19 returns and among returns at least 20 m away.
+
+| Model | AP from strict | 0.01–0.1% | 0.1–1% | Missed at 1% | Dev | Rest | Confident TP / FP | Small TP / objects | Far TP / objects |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| paper | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 461 / 1527 | 2474 / 397 | 18 / 10 |
+| additive | 0.709 | 0.623 | 0.223 | 0.010 | 0.206 | 1.359 | 493 / 1843 | 2576 / 431 | 42 / 20 |
+| context | 0.652 | 1.120 | 0.382 | 0.009 | 0.247 | 1.917 | 538 / 1875 | 2568 / 412 | 38 / 17 |
+| shared | 0.284 | 0.914 | 0.514 | 0.040 | 0.205 | 1.547 | 497 / 2270 | 2721 / 415 | 36 / 12 |
+| independent | 0.519 | 1.403 | 0.665 | 0.039 | 0.296 | 2.330 | 525 / 2200 | 2589 / 393 | 32 / 12 |
+| shared-hard | 0.420 | 0.878 | 0.379 | 0.021 | 0.202 | 1.495 | 495 / 2249 | 2728 / 438 | 38 / 13 |
+| uncoupled | 0.570 | 1.344 | 0.629 | 0.040 | 0.286 | 2.297 | 532 / 2119 | 2637 / 400 | 35 / 14 |
+
+The shared model gains 1.75 AP points against SERVE. Only 0.04 comes from returns SERVE missed at a 1% false-positive rate. Its 36 net additional confident hits cost 743 additional confident false alarms at strict matched overall budgets. At the separate normal cutoff it covers 47 fewer scan-instances than SERVE (2,159 vs 2,206). These are material constraints on a claim of preservation.
+
+Sharing weights and forcing agreement are separable. Withdrawing the set update at fixed weights adds 0.83 AP points and 523 strict hits but loses 11 net objects. The independent fit similarly gains 0.87 points and 398 hits while losing 21 net objects against the shared fit. Neither AP interval excludes zero. The effect of learned spatial masks is clearer on strict object coverage, with 44 net losses against deterministic masks. Evidence for useful shared features does not establish a benefit from a single compulsory assignment. Keep the forecasts as controls. Discard the strong coupling claim and do not promote an intervention using these rankings.
+
+## Controlling normal change within one scene
+
+**Discard both measures of change as direct loss targets for the scalar.** At `c903b37` the allocation test in [the protocol](../program.md#why-does-the-repeated-observation-link-fail-outside-206) removed offsets within scan, range band and actual known class. There were 190,051, 53,365 and 19,475 matched queries in groups large enough to compare. Units are $10^{-4}$ nats per included observation. The last column compares the joint model with confidence alone (four-file 95% intervals).
+
+| Outcome | Drive | Confidence | Energy | Both | Additional gain |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Row replacement | 206 | 0.643 | 1.705 | 1.710 | 1.067 [0.391, 1.702] |
+| | 201 | 2.079 | 1.656 | 1.475 | −0.604 [−1.762, 0.351] |
+| | 34 | 6.652 | 1.908 | 1.184 | −5.468 [−6.792, −4.305] |
+| Physical moment | 206 | 0.243 | 0.995 | 1.027 | 0.784 [0.561, 1.036] |
+| | 201 | −0.281 | −0.470 | −0.465 | −0.185 [−0.512, 0.161] |
+| | 34 | −1.011 | −0.589 | −0.429 | 0.581 [0.263, 0.916] |
+
+The energy-only derivative of gain at uniform for row replacement was positive on each route (0.00801, 0.00708 and 0.00579). The energy coefficients in the combined training fits were 0.0440 and 0.1617 respectively. The fitted confidence slopes switched sign when energy entered. The conditional link to row replacement survived alone but did not add to confidence on either held-out panel. The energy-only weighted physical score lost even to uniform. There is no basis here for identifying variation with nonmembership. No fit of detector weights used these outcomes. Runtime 10.07 s, one thread. See `energy/conditional.json`.
+
+## Native backward pass
+
+On the first training scan 206/000001 (123,237 actual returns), the gradient-enabled graph and inference gave identical scores. The mean over 925 matched rows had nonzero gradients at the stem (1.789), backbone (18.558), appearance, geometry and joint keys (0.201, 0.00185, 0.000385), both spatial attention layers (3.052, 1.652) and the final projection (1.013). These are Euclidean norms for one projection of the Jacobian. The local encoder, code vectors, scene positions, rows and emission had zero norm at this initialization. Discrete lookups and initially inactive value paths limit what can learn immediately. The probe took 53.20 s inside the interpreter, with 19.18 GB peak allocated, beyond the physical GPU capacity. It applied no optimizer. The first invocation started while the local lint executable failed to resolve. The unmodified probe source was checked with the installed linter and committed at `4b12a7d` during execution.
