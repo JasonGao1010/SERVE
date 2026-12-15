@@ -137,6 +137,43 @@ The comparison took 440.6 s including normal calibration, transfer and 12 readou
 
 Local records in `assets/runs/atg/paired/{calibration,transfer,dev}.json`. The summary intervals are 1,000 paired drive resamples, without multiplicity correction. Development AP did not choose the trained checkpoints or final thresholds.
 
+## Full validation of the first two experiments
+
+The [native implementation at 0a9622d](https://github.com/JasonGao1010/SERVE/blob/0a9622d/train.py) and the official evaluator used 1,960 eligible scans across 19 drives. The population includes 193,792,470 inliers, 87,499 unknown returns and 2,992 nonzero scan-instance identities. The columns labelled by a percentage use strict inlier ceilings. AP, AUROC and FPR95 are percentages. The last column uses separate thresholds determined on the same STU 201 normal scans. The context controls were specified after development analysis, before the full pass.
+
+| Model | AP | AUROC | FPR95 | 0.01% hits / objects | 0.1% | 1% | Normal cutoff TP / FP |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| paper | 50.5124 | 99.0940 | 3.5484 | 38,202 / 1,098 | 58,932 / 1,671 | 78,375 / 2,391 | 74,459 / 991,452 |
+| additive | 52.0774 | 99.0981 | 3.5534 | 38,796 / 1,154 | 59,400 / 1,748 | 78,511 / 2,401 | 74,801 / 1,007,399 |
+| context-max | 51.0433 | 99.0759 | 3.7492 | 37,906 / 1,074 | 59,657 / 1,675 | 78,311 / 2,351 | 74,226 / 952,174 |
+| context | 52.6764 | 99.0786 | 3.7674 | 39,070 / 1,143 | 60,245 / 1,743 | 78,378 / 2,360 | 74,497 / 963,319 |
+| paired | 51.4045 | 99.0630 | 3.9243 | 38,061 / 1,121 | 59,538 / 1,718 | 78,189 / 2,351 | 73,781 / 921,989 |
+| regions | 51.5150 | 99.0819 | 3.7701 | 38,087 / 1,075 | 59,650 / 1,667 | 78,243 / 2,312 | 73,821 / 909,723 |
+
+Differences are percentage points with 95% paired intervals from 1,000 whole-drive resamples. Each draw recomputes AP and the strict cutoff. The last two columns count identity exchanges in the original sample. Positive differences favor the first row of each comparison. Exposed validation and multiple contrasts limit inference.
+
+| Contrast | AP change | Strict point recall change | Strict object recall change | Points gained / lost | Objects gained / lost |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| additive vs paper | 1.57 [0.55, 2.32] | 0.68 [−2.53, 2.81] | 1.87 [−0.30, 4.43] | 2742 / 2148 | 105 / 49 |
+| context-max vs paper | 0.53 [−0.14, 1.87] | −0.34 [−1.22, 1.09] | −0.80 [−1.81, 0.16] | 1165 / 1461 | 27 / 51 |
+| context vs additive | 0.60 [−0.36, 2.31] | 0.31 [−0.99, 2.63] | −0.37 [−1.73, 1.04] | 2096 / 1822 | 52 / 63 |
+| context vs paper | 2.16 [0.85, 3.87] | 0.99 [−1.06, 2.63] | 1.50 [−0.47, 3.61] | 3225 / 2357 | 111 / 66 |
+| context vs context-max | 1.63 [0.64, 2.45] | 1.33 [−1.17, 3.43] | 2.31 [0.29, 4.37] | 2500 / 1336 | 94 / 25 |
+| paired vs context | −1.27 [−2.10, −0.48] | −1.15 [−1.99, −0.23] | −0.74 [−1.69, 0.48] | 674 / 1683 | 26 / 48 |
+| paired vs additive | −0.67 [−2.09, 1.11] | −0.84 [−2.62, 1.62] | −1.10 [−2.22, 0.20] | 1669 / 2404 | 40 / 73 |
+| paired vs paper | 0.89 [−0.98, 2.88] | −0.16 [−2.82, 2.18] | 0.77 [−1.19, 3.17] | 3128 / 3269 | 106 / 83 |
+| regions vs paired | 0.11 [−0.07, 0.31] | 0.03 [−0.15, 0.29] | −1.54 [−2.32, −0.81] | 1088 / 1062 | 19 / 65 |
+| regions vs additive | −0.56 [−2.02, 1.31] | −0.81 [−2.54, 1.62] | −2.64 [−3.88, −1.33] | 2129 / 2838 | 45 / 124 |
+| regions vs paper | 1.00 [−0.95, 2.99] | −0.13 [−2.79, 2.15] | −0.77 [−2.78, 1.40] | 3265 / 3380 | 92 / 115 |
+
+**Keep the fixed sum and learned context as controls.** The fixed sum alone accounts for 1.57 of the 2.16 AP points separating the learned context from the paper. The learned part has a 0.60 point estimate against the fixed sum, with an interval spanning zero. It also loses eleven net strict objects and increases FPR95 by 0.214 points relative to the sum. Under original competition, learning costs 24 net strict objects. Neither comparison establishes that the trained forecast dominates the original detector.
+
+**Discard the separate directional excess as a proposed improvement.** Adding U to exactly the same learned context loses 1.27 AP points, 1,009 net strict points and 22 net strict objects. Normal cross-prediction improves while detection worsens. Treating the two directional forecasts as additional independent evidence is unsupported.
+
+**Discard the direct region substitution as a proposed improvement.** The small AP gain over the paired model is inconclusive. Region attention exchanges 19 newly covered objects for 65 losses. Lower region error on normals does not guarantee protection of small unknowns. Both fitted checkpoints remain available as fixed comparisons. No training parameter or operating threshold is selected on these contrasts.
+
+The first scoring process ended after a synchronized save at 750 files. The checkpoint, program, environment and partial lengths were checked. The same command resumed there, with another 1,215 files and no changes to the scores or weights already written. The two measured loops took 1,695.2 and 2,683.8 seconds, with peak allocated GPU memory 1.84 GB. The five independent official evaluations took 78–93 seconds each. Inclusive ranks independently matched AP and AUROC to within $10^{-9}$ in each case. The 133.9 s joint comparison verified every cached eligible paired and region score plus the two context controls on the 192 scans. The paper threshold reproduced 74,459 true and 991,452 false positives. Local record in `assets/runs/atg/paired/full.json`.
+
 ## Can one normal reference explain several observations?
 
 The [categorical study at f71c637](https://github.com/JasonGao1010/SERVE/blob/f71c637/templates.py) fits A and G observation probabilities over 512 marginal indices and a distribution over 68 local codes for each range and template. Empirical Bayes concentrations were 39.59, 48.21 and 9.69 respectively on STU 206. The training centers included 22,738 cars and 374 people. Bicycle and motorcycle support was just nine and 65. No bicyclist or parking point occurred in the training sample. This matters to whether a class-specific effect is estimable.

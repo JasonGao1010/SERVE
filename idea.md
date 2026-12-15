@@ -44,6 +44,12 @@ On [Dev-192](docs/serve.md), the recovered model matches the original AP of 45.6
 
 A complete-success criterion must account for two questions. Can a learned model recognize familiar normal variation that produces several alarms together? Can it surface unfamiliar structure despite an individually confident host? A change in calibration alone can change the number of detections at a threshold. Use paired ranks and matched alert budgets in addition to the fixed normal cutoff. Inspect the return identities and the scan-instances exchanged.
 
+## What changed after learning?
+
+[Full validation](docs/experiments.md#full-validation-of-the-first-two-experiments) separated combination from prediction. A fixed unit sum of the three calibrated comparisons reaches 52.08% AP. Learning the scene forecast under this sum reaches 52.68%, compared with 50.51% for SERVE. The paired interval on the extra 0.60 points due to learning includes zero. FPR95 increases from 3.55% to 3.77%. Adding directional cross-prediction as an extra score reduces AP by 1.27 points. Replacing local masks by learned region probabilities loses 46 net strict scan-instances relative to that directional model.
+
+These results motivate a direct test of what a local measurement can tell us about *which reference to use*. The normal training losses show that prediction across streams is possible. The verification experiments must still establish why the resulting change in support is useful to anomaly detection.
+
 ## Retired discrete pilot
 
 [Revision 7f91f5b](https://github.com/JasonGao1010/SERVE/blob/7f91f5b/idea.md) preserves the full derivations, enrollment identities, figures, counterexamples and controls. The 63-frame pilot evaluated one middle file per validation drive (1,515 positives and 1,887,484 negatives). Continuous host ambiguity achieved 18.4215% AP. Reconstructing channels from bin means reduced it to 3.1412%. Separate-class scoring yielded 0.6467%, a shared class 0.3449%, an independent paired law 0.3951% and the full discrete model 0.2315%. There were no gradient updates. Quantization and the chosen readout lost substantial information. This comparison neither tests a full enrollment corpus nor establishes a general limit for templates. The pilot is retired. Its middle-file population differs from Dev-192 and full validation.
