@@ -1324,6 +1324,60 @@ def nearest_rows(x, keys, k):
     return ids
 
 
+def row_sum(x):
+    """Match NumPy's eight partial sums for 48-D and 64-D FP64 rows."""
+    y = sum(x.reshape(len(x), -1, 8).unbind(dim=1))
+    y = y[:, ::2] + y[:, 1::2]
+    return (y[:, 0] + y[:, 1]) + (y[:, 2] + y[:, 3])
+
+
+def unit_rows(x):
+    v = x.double()
+    return (v / row_sum(v.square()).clamp_min(1.0e-24).sqrt()[:, None]).cpu()
+
+
+class NativeMetric(torch.autograd.Function):
+    """BLAS product with its two exact matrix adjoints.
+
+    Use the original NumPy backend on CPU. Torch's 64-by-64 product changes
+    the FP64 accumulation order, including with identical normalized inputs.
+    """
+
+    @staticmethod
+    def forward(ctx, x, matrix):
+        ctx.save_for_backward(x, matrix)
+        return torch.from_numpy(x.detach().numpy() @ matrix.detach().numpy())
+
+    @staticmethod
+    def backward(ctx, gradient):
+        x, matrix = ctx.saved_tensors
+        return gradient @ matrix.T, x.T @ gradient
+
+
+def key_distance(query, bank, k):
+    idx = nearest_rows(query.to(bank.device), bank, k)[:, -1]
+    residual = query - bank[idx].cpu()
+    return residual.square().cumsum(1)[:, -1].to(bank.device).sqrt()
+
+
+def paired_radius(a, b, metric, bank):
+    """Preserve FP64 operation order, with autograd through every value.
+
+    The RMS radius uses the exact fourth joint-view neighbor. Its Euclidean
+    distance accumulates coordinates serially, while the view difference
+    uses the eight-lane reduction. Even the square root followed by a square
+    can matter when a later scan-normalized score is at an FP32 midpoint.
+    Use a CPU matrix product and correctly rounded GPU square roots.
+    """
+
+    u, v = unit_rows(a), unit_rows(b)
+    matrix = metric.cpu()
+    mid = NativeMetric.apply((u + v) * 0.5, matrix)
+    diff = NativeMetric.apply((u - v) * 0.5, matrix)
+    distance = key_distance(mid, bank, 4)
+    return (distance.square() + row_sum(diff.square()).to(bank.device)).sqrt()
+
+
 class ReferenceKeys(nn.Module):
     """Continuous keys for a normal measurement, its projections and local code."""
 
@@ -1347,22 +1401,16 @@ class ReferenceKeys(nn.Module):
         # Euclidean support in whitened coordinates. The two appearance
         # measurements must approach the same prototype, so their mean and
         # half-difference give the RMS radius without conflating the views.
-        a, b, g = (F.normalize(v.double(), dim=1) for v in (a, b, g))
-        mid = ((a + b) * 0.5) @ self.a_metric
-        diff = ((a - b) * 0.5) @ self.a_metric
-        query = g @ self.g_metric
-        x = ((joint.double() - self.mean) / self.scale) @ self.projection
-        ia = nearest_rows(mid, self.appearance, 4)[:, -1]
-        ig = nearest_rows(query, self.geometry, 1)[:, 0]
-        ids = nearest_rows(x, self.joint, 4)
+        radius = paired_radius(a, b, self.a_metric, self.appearance)
+        query = NativeMetric.apply(unit_rows(g), self.g_metric.cpu())
+        gd = key_distance(query, self.geometry, 1)
+        x = (
+            (joint.double().cpu() - self.mean.cpu()) / self.scale.cpu()
+        ) @ self.projection.cpu()
+        ids = nearest_rows(x.to(joint.device), self.joint, 4)
+        jd = (x - self.joint[ids[:, 0]].cpu()).norm(dim=1).to(joint.device)
         code = nearest_rows(local, self.codes, 1)[:, 0]
-        return (
-            torch.cat((mid - self.appearance[ia], diff), 1).norm(dim=1),
-            (query - self.geometry[ig]).norm(dim=1),
-            (x - self.joint[ids[:, 0]]).norm(dim=1),
-            ids,
-            code,
-        )
+        return radius, gd, jd, ids, code
 
 
 class PointContext(Scene):
@@ -1504,10 +1552,14 @@ class EnergyDecoder(nn.Module):
     def forward(self, tokens, ids, basis, distance, trace=None):
         x = self.value(tokens).reshape(-1, 3, 3).amax(-1)
         d = distance.clamp(self.knots[0], self.knots[-1])
-        hi = torch.searchsorted(self.knots, d).clamp(1, len(self.knots) - 1)
+        hi = torch.searchsorted(self.knots, d, right=True).clamp(1, len(self.knots) - 1)
         lo = hi - 1
-        fraction = (d - self.knots[lo]) / (self.knots[hi] - self.knots[lo])
-        scale = torch.lerp(self.radial[lo], self.radial[hi], fraction[:, None])
+        # Match the original piecewise linear evaluation order at conversion.
+        slope = (self.radial[hi] - self.radial[lo]) / (self.knots[hi] - self.knots[lo])[
+            :, None
+        ]
+        scale = self.radial[lo] + slope * (d - self.knots[lo])[:, None]
+        scale = torch.where((d >= self.knots[-1])[:, None], self.radial[-1], scale)
         x = x / scale.clamp_min(1e-12)
         content = F.layer_norm(tokens.float(), (tokens.shape[1],))
         for layer in self.attention:
