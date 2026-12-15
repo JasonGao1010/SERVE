@@ -254,14 +254,14 @@ def draws(drive):
     return slices, weights
 
 
-def bootstrap(scores, positive, slices, weights, instance=None):
+def bootstrap(scores, positive, slices, weights, instance=None, *, per_positive=None):
     """Exact pooled AP and strict recall in each whole-drive resample.
 
     Adapted from the fixed evaluator at 9a2ac34. Positive thresholds suffice for
     AP. Each represented drive can supply at most the entire false-alarm budget,
     so only its upper tail plus one pivot is needed to recover the strict cutoff.
     """
-    levels = np.unique(scores[positive])
+    levels, positions = np.unique(scores[positive], return_inverse=True)
     pos, neg, counts, total = [], [], [], []
     for g in slices:
         values = scores[g]
@@ -280,6 +280,10 @@ def bootstrap(scores, positive, slices, weights, instance=None):
         )
     counts = np.asarray(counts, dtype=float)
     total = np.asarray(total, dtype=float)
+    if per_positive is not None:
+        # Descending cumulative counts include the whole tie at each positive score.
+        precision = counts.sum(0).cumsum() / total.sum(0)
+        per_positive[:] = precision[::-1][positions]
     ap = []
     for start in range(0, len(weights), 64):
         block = weights[start : start + 64]
@@ -1138,6 +1142,60 @@ def transfer(study, cuts):
     p.write_json(study.output / "transfer.json", result)
 
 
+def attribution(result, precisions, scores, meta):
+    """Decompose exact pooled AP using the same positive identities in every model."""
+    y = meta["positive"]
+    objects = meta["instance"][y]
+    _, index, count = np.unique(objects, return_inverse=True, return_counts=True)
+    small = (objects > 0) & (count[index] < 20)
+    paper = scores["paper"][y]
+    ref = result["readouts"]["paper"]["ceilings"]
+    strict, middle, wide = (paper > ref[b]["threshold"] for b in BUDGETS)
+    groups = dict(
+        strict=strict,
+        middle=middle & ~strict,
+        wide=wide & ~middle,
+        missed=~wide,
+        confident=meta["confident"][y],
+        small=small,
+        far=meta["far"],
+        development=meta["development"],
+        remaining=~meta["development"],
+    )
+    rows = {}
+    for name, precision in precisions.items():
+        current = result["readouts"][name]
+        np.testing.assert_allclose(
+            100 * precision.mean(), current["metrics"]["AP"], atol=1e-9, rtol=0
+        )
+        delta = 100 * (precision - precisions["paper"]) / len(paper)
+        alarm = scores[name][y] > current["ceilings"][10000]["threshold"]
+        row = {}
+        for k, within in groups.items():
+            hit = within & alarm
+            row[k] = dict(
+                positive=int(within.sum()),
+                ap_gain=float(delta[within].sum()),
+                hit=int(hit.sum()),
+                gained=int((hit & ~strict).sum()),
+                lost=int((within & ~alarm & strict).sum()),
+                objects=int(len(np.unique(objects[within & (objects > 0)]))),
+                detected=int(len(np.unique(objects[hit & (objects > 0)]))),
+            )
+        for partition in (
+            ("strict", "middle", "wide", "missed"),
+            ("development", "remaining"),
+        ):
+            np.testing.assert_allclose(
+                sum(row[k]["ap_gain"] for k in partition),
+                delta.sum(),
+                atol=1e-12,
+                rtol=0,
+            )
+        rows[name] = row
+    return rows
+
+
 def compare(scores, meta, cuts, pairs, metrics=None):
     """Paired ranking, operating points and exchanges on exactly matched returns."""
     y, ids = meta["positive"], meta["instance"]
@@ -1152,6 +1210,7 @@ def compare(scores, meta, cuts, pairs, metrics=None):
         contrasts={},
     )
     distributions = {}
+    precisions = {}
     for name, values in scores.items():
         if values.dtype != np.float32 or not np.isfinite(values).all():
             raise ValueError(f"Invalid point scores: {name}")
@@ -1175,7 +1234,11 @@ def compare(scores, meta, cuts, pairs, metrics=None):
                 strict_tp=int((hit & subset & y).sum()),
                 strict_fp=int((hit & subset & ~y).sum()),
             )
-        distributions[name] = bootstrap(values, y, groups, w, ids)
+        if "far" in meta:
+            precisions[name] = np.empty(result["anomaly"], np.float64)
+        distributions[name] = bootstrap(
+            values, y, groups, w, ids, per_positive=precisions.get(name)
+        )
         expected = [perf["AP"], 100 * a["tp"] / y.sum(), 100 * a["instances"] / objects]
         np.testing.assert_allclose(distributions[name][0], expected, atol=1e-9, rtol=0)
         result["readouts"][name] = summary
@@ -1199,6 +1262,8 @@ def compare(scores, meta, cuts, pairs, metrics=None):
                 lost=int((in_subset & old & ~current).sum()),
             )
         result["contrasts"][f"{new} over {parent}"] = row
+    if precisions:
+        result["attribution"] = attribution(result, precisions, scores, meta)
     return result
 
 
@@ -1317,10 +1382,15 @@ def complete(directory, study):
             ("instance", np.int32),
         )
     }
+    packed = None
+    if study is SharedStudy:
+        packed = np.load(directory / "confidence.npy", mmap_mode="r")
+        meta["confident"] = np.empty(n, bool)
+        far, exposed = [], []
     scores = {k: np.empty(n, np.float32) for k in source}
     cursor = dev_offset = valid = 0
     for i, (key, sl) in enumerate(native_sections()):
-        _, label, keep = frame(key)
+        xyz, label, keep = frame(key)
         if not keep.any():
             continue
         valid += 1
@@ -1329,6 +1399,24 @@ def complete(directory, study):
         meta["positive"][s] = (truth & 65535) == 2
         meta["drive"][s] = key[0]
         meta["instance"][s] = identity(truth, i)
+        if packed is not None:
+            conf = np.unpackbits(packed[sl.start // 8 : sl.stop // 8]).astype(bool)
+            meta["confident"][s] = conf[keep]
+            anomaly = keep & ((label & 65535) == 2)
+            far.append(np.linalg.norm(xyz[anomaly, :3], axis=1) >= 20)
+            exposed.append(np.full(int(anomaly.sum()), key in DEV, bool))
+            if key in DEV:
+                old = torch.load(
+                    observation_path(key),
+                    map_location="cpu",
+                    mmap=True,
+                    weights_only=True,
+                )["data"]
+                check_output(
+                    "native confidence",
+                    conf[old["slots"].numpy()],
+                    old["confidence"].numpy() >= 0.95,
+                )
         for k, raw in source.items():
             scores[k][s] = raw[sl][keep]
         if key in DEV:
@@ -1346,6 +1434,9 @@ def complete(directory, study):
         len(cached[study.outputs[0]]),
     ):
         raise ValueError("Full population or subset changed")
+    if packed is not None:
+        meta["far"] = np.concatenate(far)
+        meta["development"] = np.concatenate(exposed)
     result = compare(scores, meta, cuts, study.primary, metrics)
     ref = result["readouts"]["paper"]["calibrated"]
     if (ref["tp"], ref["fp"]) != (74459, 991452):

@@ -2060,6 +2060,16 @@ def score_with_controls(model, directory, checkpoint):
     n = sum(p.STU_RECORDS[k][0] for k in p.VALIDATION)
     offset = sum(p.STU_RECORDS[k][0] for k in p.VALIDATION[:i])
     p.disk_check(4 * (1 + len(exports)) * (n - offset) + 150_000_000)
+    confidence = None
+    if use_shared:
+        if any(p.STU_RECORDS[k][0] % 8 for k in p.VALIDATION):
+            raise ValueError("Native scan does not end on a byte boundary")
+        confidence = np.lib.format.open_memmap(
+            directory / "confidence.partial.npy",
+            "r+" if i else "w+",
+            dtype=np.uint8,
+            shape=(n // 8,),
+        )
     companion = {}
     for name in exports:
         folder = directory.parent / name
@@ -2079,6 +2089,10 @@ def score_with_controls(model, directory, checkpoint):
         primary = model.predict(x, trace=trace)
         slots, space = trace["slots"], trace["space"]
         if use_shared:
+            # One bit per native slot for post-scoring analysis only.
+            high = np.zeros(len(x), bool)
+            high[slots] = trace["confidence"].cpu().numpy() >= 0.95
+            confidence[offset // 8 : (offset + len(x)) // 8] = np.packbits(high)
             # Before changing the network, retain its hard-mask counterfactual.
             raw = trace["scaled"].numpy()
             trace["A"] = torch.from_numpy(
@@ -2107,13 +2121,21 @@ def score_with_controls(model, directory, checkpoint):
         if i % 25 == 0 or i == len(p.VALIDATION):
             for output in companion.values():
                 output.flush()
+            if confidence is not None:
+                confidence.flush()
             if i % 250 == 0:
-                p.disk_check(4 * (1 + len(exports)) * (n - offset))
+                p.disk_check(
+                    4 * (1 + len(exports)) * (n - offset)
+                    + ((n - offset) // 8 if use_shared else 0)
+                )
         return primary
 
     p.score_validation(predict, directory, checkpoint)
     if offset != n:
         raise ValueError("Parent prediction length changed")
+    if confidence is not None:
+        confidence.flush()
+        (directory / "confidence.partial.npy").replace(directory / "confidence.npy")
     for name, output in companion.items():
         folder = directory.parent / name
         output.flush()
