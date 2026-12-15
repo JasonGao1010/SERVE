@@ -2868,7 +2868,7 @@ def energy_link(data, outcome, *, score):
 
 
 @torch.inference_mode()
-def energy_predictions(model, samples, *, verify=False):
+def energy_predictions(model, samples, *, verify=False, semantics=False):
     parts = []
     for key, batch in samples.items():
         points, idx = energy_scan(key, batch)
@@ -2900,6 +2900,8 @@ def energy_predictions(model, samples, *, verify=False):
                 ce=ce.cpu(),
             )
         )
+        if semantics:
+            parts[-1]["logits"] = -state["energy"][idx].cpu()
         del state
     return {k: torch.cat([chunk[k] for chunk in parts]) for k in parts[0]}
 

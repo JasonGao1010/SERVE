@@ -3353,15 +3353,111 @@ def energy_parity():
     print(result)
 
 
+def observed_normals(model, part):
+    """One native pass for both matched repeats and all sampled known labels."""
+    import train
+
+    names = ("slot", "reference_ids", "range", "frame", "label")
+    samples = {
+        k: {v: obs["data"][v].long() if v == "label" else obs["data"][v] for v in names}
+        for k, obs in train.normal_observations(part)
+    }
+    print(part, len(samples), "labeled normal files", flush=True)
+    data = train.energy_predictions(model, samples, verify=True, semantics=True)
+    idx = train.repeat_observations(part)["index"]
+    rows = train.energy_data(part)
+    pairs = {
+        k: torch.cat([b[k] for b in rows.values()]) for k in next(iter(rows.values()))
+    }
+    for k in names:
+        torch.testing.assert_close(data[k][idx], pairs[k], atol=0, rtol=0)
+    pairs.update({k: data[k][idx] for k in ("wrong", "ce", "score")})
+    return data, pairs
+
+
+def score_calibration(data, fits):
+    """Compare class likelihood at fixed logits under global and point temperatures."""
+    from scipy.optimize import minimize
+    from scipy.special import logsumexp
+
+    logits = data["logits"].double().numpy()
+    labels = data["label"].numpy()
+    n = len(labels)
+    logits -= logits[np.arange(n), labels, None]
+    margin = np.partition(logits, -2, axis=1)[:, -2:]
+    h = -np.log1p(margin[:, 1] - margin[:, 0])
+    design = np.column_stack((np.ones(n), h, data["score"].numpy()))
+    result = {}
+    values = {}
+    for name, cols in (
+        ("global", [0]),
+        ("confidence", [0, 1]),
+        ("energy", [0, 2]),
+        ("both", [0, 1, 2]),
+    ):
+        x = design[:, cols]
+
+        def evaluate(w, *, loss_only=False):
+            z = logits * np.exp(-(x @ w))[:, None]
+            loss = logsumexp(z, axis=1)
+            if loss_only:
+                return loss
+            expected = (z * np.exp(z - loss[:, None])).sum(1)
+            return loss.mean(), -x.T @ expected / n
+
+        if name not in fits:
+            # Every model includes the global temperature as a submodel.
+            fit = minimize(
+                evaluate,
+                np.zeros(len(cols)),
+                jac=True,
+                method="L-BFGS-B",
+                options=dict(maxiter=200, gtol=1e-8, ftol=1e-13),
+            )
+            if not fit.success or abs(fit.jac).max() > 1e-6:
+                raise ValueError(
+                    f"Log-temperature fit failed: {name} {fit.message}, {fit.jac}"
+                )
+            fits[name] = fit.x.tolist()
+        score = evaluate(np.asarray(fits[name]), loss_only=True)
+        values[name] = score
+        result[name] = dict(loss=float(score.mean()), weights=fits[name])
+    block = torch.unique_consecutive(data["frame"], return_inverse=True)[1].numpy() // 4
+    compare = block_interval(block)
+    tests = {}
+    for a, b in (
+        ("global", "energy"),
+        ("confidence", "energy"),
+        ("confidence", "both"),
+    ):
+        delta = values[a] - values[b]
+        tests[f"{b} vs {a}"] = {
+            group: dict(rows=int(keep.sum()), **compare(delta[keep], block[keep]))
+            for group, keep in (
+                ("all", labels >= 0),
+                ("things", labels < 8),
+                ("stuff", labels >= 8),
+                ("wrong", data["wrong"].numpy()),
+            )
+        }
+    return dict(
+        rows=n, semantic=float(data["ce"].double().mean()), fits=result, gains=tests
+    )
+
+
 def energy_signal():
     """Can a single normal observation forecast later loss of corroboration?"""
     import train
 
     start = time.monotonic()
     model = train.ATGFormer.load(train.ENERGY / "initial.pt")
-    result = {}
+    result = {"semantic": {}}
+    temperatures = {}
     for part in ("train", "selection", "transfer"):
-        d = train.energy_predictions(model, train.energy_data(part), verify=True)
+        labeled, d = observed_normals(model, part)
+        result["semantic"][part] = score_calibration(labeled, temperatures)
+        print(part, "normal calibration", result["semantic"][part]["fits"], flush=True)
+        del labeled
         if part == "train":
             fitted = {
                 outcome: [
