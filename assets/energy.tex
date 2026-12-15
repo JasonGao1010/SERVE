@@ -1,0 +1,88 @@
+\input{assets/figure-style.tex}
+\begin{document}
+\begin{tikzpicture}[x=1cm,y=-1cm,every node/.style={inner sep=0pt,text=ink,font=\fs{13}},
+edge/.style={draw=detail,line width=.95pt},go/.style={edge,-{Stealth[length=2.6mm,width=2.1mm]}},
+train/.style={draw=plum,dashed,line width=1pt,-{Stealth[length=2.6mm,width=2.1mm]}}]
+\fill[sheet] (0,0) rectangle (30,20.85);
+\fill[ink] (0,0) rectangle (30,1.56);
+\node[anchor=west,font=\fs{24}\bfseries,text=white] at (.62,.76) {ATGFormer};
+\node[anchor=west,font=\fs{17},text=white] at (6.35,.77) {One learned score per LiDAR return};
+\node[anchor=east,font=\fs{13},text=white] at (29.35,.77) {Experiment 5 \quad / \quad Candidate};
+
+\card{.60}{2.05}{29.40}{4.03}{blue}{sky}
+\titleline{.99}{2.70}{blue}{One scan}
+\atleft{.99}{3.41}{Native XYZI}
+\draw[go] (4.05,3.03)--(4.97,3.03);
+\atcenter{8.23}{2.70}{\textbf{Two voxel views}}
+\atcenter{8.23}{3.41}{Same original returns}
+\draw[go] (11.47,3.03)--(12.39,3.03);
+\atcenter{16.16}{2.70}{\textbf{Shared point Transformer}}
+\atcenter{16.16}{3.41}{Trainable LitePT and feature maps}
+\draw[go] (19.94,3.03)--(20.86,3.03);
+\atcenter{25.03}{2.70}{\textbf{Aligned representations}}
+\atcenter{25.03}{3.41}{Multiscale taps and semantic logits}
+
+\foreach \cx in {5.20,15,24.80}{\draw[go] (\cx,4.03)--(\cx,4.64);}
+\card{.60}{4.64}{9.80}{8.9}{rule}{white}
+\titleline{.97}{5.28}{blue}{Point observations}
+\atleft{.97}{6.05}{Appearance and geometry \hfill $(48+64)$}
+\atleft{.97}{6.72}{Shallow code residual \quad $(24)$}
+\atleft{.97}{7.39}{Semantic probabilities \quad $(19)$}
+\atleft{.97}{8.06}{Two scales of surrounding cells \quad $(40)$}
+
+\card{10.40}{4.64}{19.60}{8.9}{rule}{white}
+\titleline{10.77}{5.28}{blue}{Absolute support}
+\atleft{10.77}{6.05}{View ambiguity and paired radius}
+\atleft{10.77}{6.72}{Geometry and joint key distances}
+\atleft{10.77}{7.39}{Cross-scale prediction error}
+\atleft{10.77}{8.06}{Three learned banks of 512 keys}
+
+\card{20.20}{4.64}{29.40}{8.9}{rule}{white}
+\titleline{20.57}{5.28}{blue}{Contextual support}
+\atleft{20.57}{6.05}{A scene query over twelve faces}
+\atleft{20.57}{6.72}{Error in the expected center}
+\atleft{20.57}{7.39}{Relative support for four matches}
+\atleft{20.57}{8.06}{Local shape given those matches}
+
+\foreach \cx in {5.20,15,24.80}{\draw[go] (\cx,8.9)--(\cx,9.51);}
+\card{.60}{9.51}{29.40}{11.53}{sea}{foam}
+\titleline{.98}{10.12}{sea}{One point token $u_i$}
+\atleft{.98}{10.93}{195 observed coordinates and 18 responses to the eight support measurements}
+\draw[go] (18.32,10.53)--(19.52,10.53);
+\atcenter{24.27}{10.12}{\textbf{Dense value projection}}
+\atcenter{24.27}{10.93}{Three maxout channels and radial scaling}
+
+\draw[go] (9.93,11.53)--(9.93,12.15);
+\card{.60}{12.15}{19.23}{15.90}{sea}{foam}
+\titleline{.98}{12.78}{sea}{Two layers of local attention}
+\atleft{.98}{13.50}{A center and eight neighbors contribute. The learned bias $b_{ij}$ encodes relative rank.}
+\atcenter{9.91}{14.37}{$\displaystyle l_{ij}=\frac{Q(u_i)^\top K(u_j)}{4}+b_{ij},\qquad
+w_{ij}=l_{ij}+\frac{1-\sum_k l_{ik}}{9},\qquad x'_i=\sum_j w_{ij}x_j$}
+\atleft{.98}{15.28}{The initial rank weights recover the previous spatial operations.}
+
+\draw[go] (19.23,14.02)--(20.18,14.02);
+\card{20.18}{12.15}{29.40}{15.90}{blue}{sky}
+\titleline{20.57}{12.78}{blue}{One scalar $s_i$}
+\atleft{20.57}{13.52}{Learned scan normalization}
+\atleft{20.57}{14.19}{Linear projection of all three values}
+\atleft{20.57}{14.86}{Return to the original slot}
+\atleft{20.57}{15.46}{\textbf{Inference ends here.}}
+
+\draw[train,rounded corners=2pt] (24.80,15.90)--(24.80,16.22)--(15.21,16.22)--(15.21,16.56);
+\card{.60}{16.56}{29.40}{18.98}{plum}{lilac}
+\titleline{.98}{17.19}{plum}{Training only}
+\atleft{.98}{17.96}{Registered pair of real normal scans}
+\atleft{.98}{18.56}{Fixed measured outcome $y_i$}
+\draw[go] (9.24,17.82)--(10.18,17.82);
+\atcenter{15.21}{17.48}{\textbf{Proper loss on the deployed score}}
+\atcenter{15.21}{18.22}{$\mathrm{BCE}\big(\sigma(b_{\text{class, range}}+\alpha s_i),\,y_i\big)$}
+\draw[go] (20.20,17.82)--(21.14,17.82);
+\atcenter{25.18}{17.48}{\textbf{Joint gradients}}
+\atcenter{25.18}{18.22}{Encoder, keys, context and decoder}
+
+\node[anchor=west,font=\fs{12.6},text=detail] at (.68,19.66)
+{The network still uses discrete view and code selection, key addresses, cell widths, support relations and scan statistics.};
+\node[anchor=west,font=\fs{12.6},text=detail] at (.68,20.26)
+{The second scan, true classes and loss calibration are absent from inference. No historical detector scores are supplied to the network.};
+\end{tikzpicture}
+\end{document}

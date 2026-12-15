@@ -238,6 +238,10 @@ At zero updates the correction to each inherited term is exactly zero under the 
 
 ## Learning one scalar from points
 
+![Candidate point encoder, references, shared energy decoder and normal training signal](assets/energy.png)
+
+The [computation diagram](assets/energy.tex) follows the candidate in [train.py](train.py). The historical detector is used for evaluation comparisons only.
+
 ### What can be initialized exactly?
 
 Retain the semantic encoder weights and the two native views, then allow both backward passes to update one shared encoder. The point features, learned shape residual, semantic probabilities, neighboring cell observations and continuous support measurements enter one value projection. The measurements include absolute distances to learnable keys in three spaces, feature prediction error, the scene probability of the measured set, and its support for a local observation. The scalar inputs have learned offsets and widths. A dense maxout projection maps the entire token to three value channels. The channels need no assigned meaning after conversion. No old alarm, teacher score or sum of branch decisions is an input.

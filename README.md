@@ -58,13 +58,13 @@ python -c 'import prepare as p; p.configure_runtime(); print(p.evaluate(p.RUNS /
 
 ## ATGFormer
 
-The active models share a frozen sensor, learned attention over two scales of occupied scene cells and a memory of paired normal references. The first two experiments test separate directional queries. The third uses one scene distribution to predict multiple observations. See [the architecture](idea.md) and [the experiment design](program.md). The [old diagrams and discrete pilot](https://github.com/JasonGao1010/SERVE/tree/7f91f5b/assets) describe a superseded proposal.
+The first four experiments use a frozen sensor, learned attention over two scales of occupied scene cells and a memory of paired normal references. The [fifth experiment](#single-energy-on-native-returns) trains from points to a scalar in one graph. The first two experiments test separate directional queries. The third uses one scene distribution to predict multiple observations. See [the architecture](idea.md) and [the experiment design](program.md). The [old diagrams and discrete pilot](https://github.com/JasonGao1010/SERVE/tree/7f91f5b/assets) describe a superseded proposal.
 
-Regenerate the [directional](assets/architecture.png) and [shared](assets/posterior.png) diagrams from their TikZ sources with XeLaTeX, Times New Roman and Poppler.
+Regenerate the [directional](assets/architecture.png), [shared](assets/posterior.png) and [point energy](assets/energy.png) diagrams from their TikZ sources with XeLaTeX, Times New Roman and Poppler.
 
 ```bash
 mkdir -p assets/runs/render
-for name in architecture posterior
+for name in architecture posterior energy
 do
     xelatex -halt-on-error -output-directory=assets/runs/render "assets/$name.tex"
     pdftocairo -singlefile -png -scale-to 2600 "assets/runs/render/$name.pdf" "assets/$name"
