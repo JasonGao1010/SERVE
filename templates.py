@@ -1,6 +1,7 @@
 """Categorical and directional observations of real normal references in FP64."""
 
 import numpy as np
+import torch
 from scipy.optimize import brentq, minimize_scalar
 from scipy.sparse import csr_matrix
 from scipy.special import gammaln, ive
@@ -173,3 +174,27 @@ def support_distances(x, keys, labels, base=None):
     top = np.partition(joint, 3, axis=1)[:, :4]
     top.sort(axis=1)
     return a, g, top, first
+
+
+def extra_indices(labels, draw, *, balanced):
+    """Choose the same number of real 206 measurements per enrollment policy."""
+    rng = np.random.default_rng([206, draw, int(balanced)])
+    categories = np.unique(labels)
+    if not balanced:
+        return rng.choice(len(labels), 4 * len(categories), replace=False)
+    return np.concatenate(
+        [rng.choice(np.flatnonzero(labels == c), 4, replace=False) for c in categories]
+    )
+
+
+def ordered_attention(values, mass, start):
+    """Integrate a unit window of the empirical quantile along the final axis.
+
+    The caller sorts values and aligns nonnegative masses. The total must
+    reach start+1. The saturated upper endpoint uses the right derivative
+    so a new zero-mass observation can enter without crossing an entire rank.
+    """
+    offset = mass.cumsum(-1) - start
+    cdf = torch.where(offset < 1, offset.clamp_min(0), 1.0)
+    weights = torch.cat((cdf[..., :1], cdf.diff(dim=-1)), dim=-1)
+    return (values * weights).sum(-1)

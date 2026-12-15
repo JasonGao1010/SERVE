@@ -159,6 +159,7 @@ python study.py energy-signal
 python study.py conditional
 python study.py coverage
 python study.py enrollment
+python study.py allocation
 python train.py energy-gradient
 ```
 

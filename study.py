@@ -1,4 +1,4 @@
-"""Paired evaluation and fixed-weight interventions. No fitting or model selection."""
+"""Paired evaluation, fixed-weight interventions and normal-only mechanism studies."""
 
 import argparse
 import csv
@@ -3778,7 +3778,7 @@ def enrollment_panel(part, train_x, train_y, base, tags, draws):
 def enrollment_study():
     """Do real templates cover rare known observations under matched budgets?"""
     import train
-    from templates import extend_coverage
+    from templates import extend_coverage, extra_indices
 
     rows, idx = enrollment_rows()
     tags = rows[idx, 2]
@@ -3789,7 +3789,6 @@ def enrollment_study():
     if len(y) != 802816 or len(classes) != 17 or counts.min() < 4:
         raise ValueError("Training support changed")
     budget = 4 * len(classes)
-    by_class = [np.flatnonzero(y == c) for c in classes]
     draws = dict(
         original=[None],
         uniform=[],
@@ -3797,12 +3796,8 @@ def enrollment_study():
         greedy=[extend_coverage(x, base, budget)],
     )
     for j in range(8):
-        rng = np.random.default_rng([206, j, 0])
-        draws["uniform"].append(rng.choice(len(y), budget, replace=False))
-        rng = np.random.default_rng([206, j, 1])
-        draws["balanced"].append(
-            np.concatenate([rng.choice(group, 4, replace=False) for group in by_class])
-        )
+        for name in ("uniform", "balanced"):
+            draws[name].append(extra_indices(y, j, balanced=name == "balanced"))
     report = dict(
         enrollment=rows[idx].tolist(),
         pool=np.bincount(rows[:, 2], minlength=p.CLASSES).tolist(),
@@ -3820,6 +3815,162 @@ def enrollment_study():
             part, "missing", report[part]["missing"]["rows"], "observations", flush=True
         )
     p.write_json(train.ENERGY / "enrollment.json", report)
+
+
+def ordered_values(x, base, extra):
+    """Four original rows suffice even with all additional mass turned off."""
+    from templates import marginal_distances
+
+    a, g = marginal_distances(x, base)
+    top = np.partition((a + g) / 2, 3, axis=1)[:, :4]
+    top.sort(axis=1)
+    a, g = marginal_distances(x, extra)
+    d = torch.from_numpy((a + g) / 2)
+    original = torch.from_numpy(top)
+    values, index = torch.cat((original, d), 1).sort(dim=1, stable=True)
+    return values, index, original, d < original[:, 3:]
+
+
+def directional_readout(x, batch, w):
+    from templates import ordered_attention
+
+    values, index, original, _ = batch
+    n = values.shape[1] - 4
+    z = w[0] if len(w) == 1 else x @ w[1:] + w[0]
+    mass = z.clamp(0, 1).expand(len(values), n)
+    weights = torch.cat((torch.ones_like(original), mass), 1).gather(1, index)
+    return ordered_attention(values, weights, 3), mass
+
+
+def fit_allocation(x, y, frame, keys, base, extra):
+    """Mechanism test only. These parameters never initialize the detector."""
+    import train
+
+    n = len(extra)
+    parameters = {
+        k: torch.zeros(shape, requires_grad=True, dtype=torch.float64)
+        for k, shape in dict(shared=(1, 1), bias=(1, n), query=(113, n)).items()
+    }
+    optimizer = torch.optim.Adam(list(parameters.values()), lr=0.01)
+    for step, file in enumerate(np.random.default_rng(206).permutation(keys)):
+        indices = np.flatnonzero(frame == file)
+        if len(indices) != 2048:
+            raise ValueError("Incomplete scan in normal support study")
+        inputs = torch.from_numpy(x[indices])
+        label = torch.from_numpy(y[indices])
+        ordered = ordered_values(inputs.numpy(), base, extra)
+        with torch.no_grad():
+            zero = inputs.new_zeros((1, 1))
+            expected = ordered[2][:, -1]
+            torch.testing.assert_close(
+                directional_readout(inputs, ordered, zero)[0], expected, rtol=0, atol=0
+            )
+        optimizer.zero_grad(set_to_none=True)
+        for w in parameters.values():
+            score, _ = directional_readout(inputs, ordered, w)
+            if step == 0:
+                torch.testing.assert_close(score, expected, rtol=0, atol=0)
+            loss, _ = train.class_transport(score, label)
+            loss.backward()
+        optimizer.step()
+    if not all(w.isfinite().all() for w in parameters.values()):
+        raise ValueError("Nonfinite normal fit")
+    return {name: w.detach() for name, w in parameters.items()}
+
+
+@torch.no_grad()
+def allocation_panel(part, base, extra, missing, weights):
+    import train
+
+    x, y, host, frame = enrollment_data(part)
+    keys, idx = np.unique(frame, return_inverse=True)
+    block = np.arange(len(keys)) // 4
+    compare = block_interval(block)
+    states = {
+        "zero": torch.zeros(1, 1, dtype=torch.float64),
+        "unit": torch.ones(1, 1, dtype=torch.float64),
+        **weights,
+    }
+    scores = {k: np.empty(len(x)) for k in states}
+    metrics = {k: [] for k in states}
+    active = {k: np.zeros(2) for k in states}
+    for key in keys:
+        i = np.flatnonzero(frame == key)
+        inputs = torch.from_numpy(x[i])
+        labels = torch.from_numpy(y[i])
+        ordered = ordered_values(inputs.numpy(), base, extra)
+        for name, w in states.items():
+            s, m = directional_readout(inputs, ordered, w)
+            if name in ("zero", "unit"):
+                check = ordered[2][:, 3] if name == "zero" else ordered[0][:, 3]
+                torch.testing.assert_close(s, check, rtol=0, atol=0)
+            metrics[name].append(train.class_transport(s, labels)[0].item())
+            scores[name][i] = s.numpy()
+            active[name] += [m[ordered[3]].sum().item(), int(ordered[3].sum())]
+    group = dict(all=y >= 0, missing=np.isin(y, missing), wrong=host != y)
+    result = {}
+    for name, s in scores.items():
+        a, b = active[name]
+        result[name] = dict(
+            discrepancy=float(np.mean(metrics[name])),
+            mass=float(a / b),
+            eligible=int(b),
+            quantiles=np.quantile(s, [0, 0.25, 0.5, 0.75, 0.99, 1]).tolist(),
+            mean={k: float(s[is_group].mean()) for k, is_group in group.items()},
+        )
+    for name in ("zero", "unit", "shared", "bias"):
+        result["query-" + name] = dict(
+            discrepancy=compare(np.subtract(metrics["query"], metrics[name]), block),
+            **{
+                k: compare(
+                    (scores["query"] - scores[name])[is_group], block[idx[is_group]]
+                )
+                for k, is_group in group.items()
+            },
+        )
+    return result
+
+
+def allocation_study():
+    import train
+    from templates import extra_indices
+
+    x, y, _, frame = enrollment_data("train")
+    original, idx = enrollment_rows()
+    seed = torch.load(train.INITIAL, map_location="cpu", weights_only=True)
+    base = train.recovered_rows(seed["sensor"]).float().double().numpy()
+    missing = np.setdiff1d(y, original[idx, 2])
+    draws = {
+        name: extra_indices(y, 0, balanced=name == "balanced")
+        for name in ("uniform", "balanced")
+    }
+    excluded = frame[np.concatenate(list(draws.values()))]
+    keys = np.setdiff1d(frame, excluded)
+    if len(keys) != 271 or np.intersect1d(frame, train.ENROLLMENT).size:
+        raise ValueError("Training and enrollment files overlap or changed")
+    report = dict(files=keys.tolist(), missing=missing.tolist())
+    for arm, indices in draws.items():
+        extra = x[indices]
+        fitted = fit_allocation(x, y, frame, keys, base, extra)
+        record = dict(
+            indices=indices.tolist(),
+            parameters={k: w.tolist() for k, w in fitted.items()},
+        )
+        report[arm] = record
+        for part in ("selection", "transfer"):
+            values = allocation_panel(part, base, extra, missing, fitted)
+            record[part] = values
+            print(
+                arm,
+                part,
+                {
+                    k: round(v["discrepancy"], 6)
+                    for k, v in values.items()
+                    if "-" not in k
+                },
+                flush=True,
+            )
+    p.write_json(train.ENERGY / "allocation.json", report)
 
 
 def main():
@@ -3851,6 +4002,7 @@ def main():
             "conditional",
             "coverage",
             "enrollment",
+            "allocation",
             "energy-dev",
             "energy-full",
             "energy-transfer",
@@ -3864,6 +4016,9 @@ def main():
     )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+    if args.action == "allocation":
+        with threadpool_limits(limits=1):
+            return allocation_study()
     if args.action == "enrollment":
         with threadpool_limits(limits=1):
             return enrollment_study()
