@@ -14,7 +14,7 @@ Use the [revised manuscript](https://github.com/JasonGao1010/Anomaly/blob/c9efd0
 
 ## Data and decisions
 
-- Keep `prepare.py`, the host, point identities, vendor code, label mapping and official evaluator fixed. Use `train.py` for the model and training. Local artifacts belong under `assets/runs/`. Archive the failed discrete pilot at revision `7f91f5b`.
+- Keep `prepare.py`, the original host asset, point identities, vendor code, label mapping and official evaluator fixed. Use `train.py` for the model and training. Local artifacts belong under `assets/runs/`. Archive the failed discrete pilot at revision `7f91f5b`.
 - Reproduce the historical normal fitting subsets exactly. For new fits use normal STU 206 with disjoint enrollment and prediction identities where retrieval is being tested. Use normal 201 for selection and calibration, reporting prior decoder selection and calibration exposure. Keep any CUDAL training and transfer observations separate. Measure transfer before making generalization claims.
 - No anomaly teachers, generated unknowns, hidden test fitting, predicted winning class as ground truth, or validation anomaly labels for training, hyperparameter selection, threshold fitting or checkpoint selection. Historical model development already exposed STU validation. Report historical and current exposure explicitly.
 - Before a candidate measurement commit its mechanism, control, fixed sample and update schedule, normal-only selection rule, planned comparison and failure criterion. Distinguish normal predictive utility from OOD ranking. Report every prespecified comparison, including losses. Do not pick weights or variants by anomaly AP. Keep independent normal evidence for subsequent decisions.
