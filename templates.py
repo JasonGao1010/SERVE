@@ -1,8 +1,9 @@
-"""Categorical observations of real normal references, in double precision."""
+"""Categorical and directional observations of real normal references in FP64."""
 
 import numpy as np
-from scipy.optimize import minimize_scalar
-from scipy.special import gammaln
+from scipy.optimize import brentq, minimize_scalar
+from scipy.sparse import csr_matrix
+from scipy.special import gammaln, ive
 
 
 def normalize(x):
@@ -62,3 +63,69 @@ def estimate(observations, size, codes, *, transition=False):
         raise ValueError("Changed local observation count")
     table["local"], concentration["local"] = shrink(shape / 4)
     return table, concentration
+
+
+def directions(x):
+    lengths = np.linalg.norm(x, axis=1)
+    np.testing.assert_allclose(lengths, 1, atol=2e-6, rtol=0)
+    return x / lengths[:, None]
+
+
+def concentration(d, projection):
+    """Match the mean cosine. The boundary at zero gives the uniform sphere."""
+    if projection <= 0:
+        return 0.0
+    if not projection < 1:
+        raise ValueError("A point mass has no finite concentration")
+
+    def residual(x):
+        if not x:
+            return -projection
+        return ive(d / 2, x) / ive(d / 2 - 1, x) - projection
+
+    k = brentq(residual, 0, d / (1 - projection))
+    if not np.isfinite(k) or abs(residual(k)) > 1e-11:
+        raise ArithmeticError("Invalid mean resultant")
+    return k
+
+
+def log_peak(d, k):
+    """Log density at the pole, including the normalizer for every row."""
+    c = np.full_like(
+        k, gammaln(d / 2) - np.log(2) - d / 2 * np.log(np.pi), dtype=np.float64
+    )
+    v = k[k > 0]
+    c[k > 0] = (
+        (d / 2 - 1) * np.log(v) - d / 2 * np.log(2 * np.pi) - np.log(ive(d / 2 - 1, v))
+    )
+    if not np.isfinite(c).all():
+        raise ArithmeticError("Nonfinite density")
+    return c
+
+
+def fit_directions(feature, rows, ids):
+    """The assignment fixes physical row IDs. A unit of mass is split among four."""
+    n, m = len(feature), len(rows)
+    w = csr_matrix(
+        (np.full(ids.size, 1 / 4), (ids.ravel(), np.arange(n).repeat(4))), shape=(m, n)
+    )
+    count = np.asarray(w.sum(1)).ravel()
+    result = {}
+    for name, cols in (("A", slice(0, 48)), ("G", slice(48, 112))):
+        x = directions(feature[:, cols].astype(float))
+        a = directions(rows[:, cols].astype(float))
+        d = x.shape[1]
+        s = w @ x
+        r = (s * a).sum() / n
+        # Shrink by one observation whose mean cosine is that of the full sample.
+        mean = (s + r * a) / (count[:, None] + 1)
+        length = np.linalg.norm(mean, axis=1)
+        directions_and_projections = {
+            "pooled": (a, np.full(m, r)),
+            "spread": (a, (mean * a).sum(1)),
+            "learned": (mean / length[:, None], length),
+        }
+        for scheme, (mu, projection) in directions_and_projections.items():
+            k = np.array([concentration(d, u) for u in projection])
+            result.setdefault(scheme, {})[name] = (mu, k, log_peak(d, k))
+    return result

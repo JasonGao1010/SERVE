@@ -502,3 +502,30 @@ Adding center comparisons to RPN on 201 lowers the score for A by .0727 [.0386, 
 For example, at 201/000546 slot 72737, a probability near .891 in the seventh zero-based coordinate of the fine-scale neighboring class vector is more than 271 training standard deviations from its mean. The training standard deviation of that coordinate was about .0033. On its own this variable added 9.04 to the predicted log change for G in the full model. On the same file in the RN fit it added 53.58. Very rare low similarities can have similar leverage. The defect is already visible on 206 and occurs without changing the label mapping or the measured targets.
 
 The fit at `94f21ae` used one CPU thread, 53.5 seconds and 1,648,160 KiB peak RSS. Independent means and edge spreads were checked on real inputs. A central difference on the first 925 matched observations agreed with the score gradient to within $9\times10^{-11}$. All eight fits had maximum absolute mean penalized gradient below $1.2\times10^{-6}$. The problem remains after convergence. The local record is `assets/runs/atg/repeats/changes.json`.
+
+## Do reference histories explain changes beyond the local observations?
+
+The [bounded study](../program.md#can-reference-history-predict-normal-changes-safely) used the same 190,911 training pairs. Each 206 regression row was assigned a measured change history computed without its entire four-pair block. Both 201 and 34 used the complete 206 table. The direct predictors H, J, A and G use empirical mean changes for the predicted host class, the four joint references, the four appearance references and the four geometry references respectively. RPNE denotes empirical mid-ranks of the previous four groups. Suffixes indicate the three-dimensional histories appended before rank transformation and fitting. Each outcome has its own regression.
+
+| Predictor | 201 A | 201 G | 201 surface | 34 A | 34 G | 34 surface |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| unit | 1.6588 | 1.1216 | 1.0962 | 1.7381 | 1.3455 | 1.6724 |
+| original | 1.5652 | 0.9867 | 0.9423 | 1.5701 | 1.1781 | 1.5330 |
+| projected | 1.5591 | 0.9851 | 0.9422 | 1.5687 | 1.1780 | 1.5330 |
+| H | 1.6225 | 1.1471 | 1.0091 | 1.6984 | 1.3465 | 1.5367 |
+| J | 1.5712 | 1.0245 | 0.9912 | 1.5746 | 1.2379 | 1.5167 |
+| A | 1.5878 | 1.0478 | 0.9967 | 1.5736 | 1.3016 | 1.5244 |
+| G | 1.6808 | 0.9257 | 0.9452 | 1.6676 | 1.1005 | 1.5148 |
+| RPNE | 1.6336 | 0.9253 | 0.9043 | 1.5823 | 1.1479 | 1.5196 |
+| RPNEH | 1.6299 | 0.9288 | 0.9065 | 1.5772 | 1.1671 | 1.5169 |
+| RPNEHJ | 1.6260 | 0.9224 | 0.9044 | 1.5505 | 1.1421 | 1.5023 |
+| RPNEHAG | 1.6580 | 0.9023 | 0.8928 | 1.5735 | 1.1235 | 1.5250 |
+| RPNEHJA | 1.6279 | 0.9237 | 0.9038 | 1.5466 | 1.1468 | 1.5028 |
+| RPNEHJG | 1.6529 | 0.9008 | 0.8937 | 1.5745 | 1.1177 | 1.5221 |
+| RPNEHJAG | 1.6532 | 0.9008 | 0.8934 | 1.5676 | 1.1181 | 1.5242 |
+
+The original scores are the standardized log-linear fits above. The projected scores cap these predictions at the geometric limits in physical units. The rank fits never needed projection on either panel. Their numerical stability does not confer calibration. On 201 RPNE predicted mean normalized A change 1.1572 versus 1.6588 observed. For G the corresponding values were 1.0988 versus 1.1216. On 34 the mean estimates were 1.1050 and 1.0076 against 1.7381 and 1.3455. Even the more stable models can substantially underestimate the magnitude of a domain shift. For A the RPNE score on 201 is worse by .0745 [.0340, .1273] than projecting the original fit. For G the difference is −.0599 [−.0748, −.0438].
+
+**The histories have different uses.** Adding all three template histories to RPNEH improves the G score by .0280 [.0199, .0356] on 201 and .0490 [.0307, .0675] on 34. Adding G last accounts for .0229 and .0288 of improvement relative to the corresponding omission. The same last addition costs .0253 [.0152, .0372] and .0210 [.0136, .0306] in A prediction. J by itself contributes to G after host and local evidence, and to A when the other two histories are present. Adding A last gives little evidence for improving G. The physical change benefits from G on 201 and loses on 34. It is possible for a reference to predict the stability of one encoded measurement and contribute little or misleading information about another.
+
+The full seven fits and comparisons took 117.7 seconds on one CPU thread with peak RSS 1,877,920 KiB. Per-block exclusions were checked against direct enumeration for all four key types on real endpoints. Sorted mid-ranks matched direct signed comparisons including ties. The primary implementation is `9bec1aa` and the local record is `assets/runs/atg/repeats/history.json`.

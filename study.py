@@ -3090,6 +3090,137 @@ def history_study():
     p.write_json(train.REPEATS / "history.json", out)
 
 
+def direction_priors(d):
+    """Both assignments face the same later-row priors in held-out evaluation."""
+    import train
+    from templates import normalize
+
+    cls = d["band"] * p.CLASSES + d["label"]
+    cells = cls[:, None] * train.NREF + d["next_reference_ids"]
+    shape = (4, p.CLASSES, train.NREF)
+    counts = np.bincount(cells.ravel(), minlength=np.prod(shape)).reshape(shape) / 4
+    base = normalize(counts.sum(1) + 1)
+    return np.log(base), np.log(normalize(counts + base[:, None, :]))
+
+
+def directional_losses(d, model, priors):
+    from templates import directions
+    from scipy.special import logsumexp
+
+    out = []
+    for start in range(0, len(d["feature"]), 512):
+        sl = slice(start, start + 512)
+        b = d["band"][sl]
+        prior = priors[0][b]
+        oracle = priors[1][b, d["label"][sl]]
+        ids = d["next_reference_ids"][sl]
+        current = d["reference_ids"][sl]
+        obs = {}
+        losses = {}
+        for k, section in (("A", slice(0, 48)), ("G", slice(48, 112))):
+            x = directions(d["feature"][sl, section].astype(float))
+            mu, kappa, pole = model[k]
+            obs[k] = pole + (x @ mu.T - 1) * kappa
+            losses[k + "_given_row"] = -np.take_along_axis(obs[k], ids, axis=1).mean(1)
+        obs["AG"] = obs["A"] + obs["G"]
+        known = {}
+        for k, measured in obs.items():
+            joint = prior + measured
+            log_density = logsumexp(joint, axis=1)
+            post = joint - log_density[:, None]
+            matched = np.take_along_axis(post, ids, axis=1)
+            known[k] = logsumexp(oracle + measured, axis=1)
+            losses[k + "_density"] = -log_density
+            losses[k + "_later"] = -matched.mean(1)
+            losses[k + "_set"] = -logsumexp(matched, axis=1)
+            losses[k + "_mass"] = np.exp(np.take_along_axis(post, current, axis=1)).sum(
+                1
+            )
+        losses["gain"] = (
+            losses["A_density"] + losses["G_density"] - losses["AG_density"]
+        )
+        losses["known_gain"] = known["AG"] - known["A"] - known["G"]
+        losses["combined_over_A"] = losses["AG_later"] - losses["A_later"]
+        losses["combined_over_G"] = losses["AG_later"] - losses["G_later"]
+        out.append(losses)
+    return {k: np.concatenate([v[k] for v in out]) for k in out[0]}
+
+
+def directional_report(d, models, priors):
+    compare = block_interval(d["block"])
+    scores = {}
+    summary = {}
+    for name, model in models.items():
+        loss = directional_losses(d, model, priors)
+        if not all(np.isfinite(v).all() for v in loss.values()):
+            raise ArithmeticError(f"Invalid directional loss in {name}")
+        scores[name] = loss
+        item = dict(all={k: compare(v, d["block"]) for k, v in loss.items()})
+        for k, subset in (
+            ("thing", d["label"] < 8),
+            ("wrong", d["label"] != d["semantic"]),
+        ):
+            item[k] = {field: float(x[subset].mean()) for field, x in loss.items()}
+        summary[name] = item
+        print(
+            name,
+            [
+                round(loss[k].mean(), 4)
+                for k in (
+                    "A_given_row",
+                    "G_given_row",
+                    "gain",
+                    "known_gain",
+                    "A_later",
+                    "G_later",
+                    "AG_later",
+                )
+            ],
+            flush=True,
+        )
+    contrasts = {}
+    for a, b in (
+        ("same-spread", "same-pooled"),
+        ("same-learned", "same-spread"),
+        ("repeat-spread", "repeat-pooled"),
+        ("repeat-learned", "repeat-spread"),
+        ("repeat-pooled", "same-pooled"),
+        ("repeat-spread", "same-spread"),
+        ("repeat-learned", "same-learned"),
+    ):
+        contrasts[f"{a} vs {b}"] = {
+            k: compare(scores[a][k] - scores[b][k], d["block"]) for k in scores[b]
+        }
+    return dict(rows=len(d["feature"]), models=summary, contrasts=contrasts)
+
+
+def directional_study():
+    import train
+    from templates import fit_directions
+
+    start = time.monotonic()
+    initial = torch.load(train.INITIAL, map_location="cpu", weights_only=True)
+    rows = initial["network"]["rows"].double().numpy()
+    d = registered_observations("train")
+    priors = direction_priors(d)
+    models = {}
+    result = dict(train=len(d["feature"]), concentration={})
+    for key, idx in (("same", "reference_ids"), ("repeat", "next_reference_ids")):
+        fitted = fit_directions(d["feature"], rows, d[idx])
+        for name, model in fitted.items():
+            tag = key + "-" + name
+            models[tag] = model
+            result["concentration"][tag] = {
+                s: np.quantile(v[1], [0, 0.5, 1]).tolist() for s, v in model.items()
+            }
+    del d
+    for part in ("selection", "transfer"):
+        print(part, flush=True)
+        result[part] = directional_report(registered_observations(part), models, priors)
+    result["seconds"] = time.monotonic() - start
+    p.write_json(train.REPEATS / "directions.json", result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -3110,6 +3241,7 @@ def main():
             "transitions",
             "changes",
             "history",
+            "directions",
             "revisits",
             "surface",
             "inherit-retention",
@@ -3123,6 +3255,9 @@ def main():
     )
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+    if args.action == "directions":
+        with threadpool_limits(limits=1):
+            return directional_study()
     if args.action == "history":
         with threadpool_limits(limits=1):
             return history_study()

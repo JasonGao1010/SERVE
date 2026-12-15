@@ -127,7 +127,7 @@ Use `python study.py generalization` after `joint-dev` to evaluate the same fixe
 
 Run `python study.py revisits` and then `python study.py surface` after the normal observations are available. Both use raw point clouds and frame poses from STU 206, STU 201 and CUDAL 34. The latter compares adaptive smoothing, fixed smoothing and donor selection for a measured later neighborhood. No second frame enters the detector. See the [matched comparisons](docs/experiments.md#which-neighbors-improve-a-later-geometry-prediction).
 
-Use `python train.py repeats` to encode real later observations on the same registered pairs, followed by `python study.py transitions` for matched normal prediction. This measures whether a normal template remains plausible across scans. The input is the earlier observation. The targets are separate measured identities and local codes. Run `python study.py changes` and then `python study.py history` to compare the repeatability of descriptors and local geometry and the additional value of empirical template histories.
+Use `python train.py repeats` to encode real later observations on the same registered pairs, followed by `python study.py transitions` for matched normal prediction. This measures whether a normal template remains plausible across scans. The input is the earlier observation. The targets are separate measured identities and local codes. Run `python study.py changes` and then `python study.py history` to compare the repeatability of descriptors and local geometry and the additional value of empirical template histories. Use `python study.py directions` for the continuous directional likelihoods and later-row predictions.
 
 ## Predicting a repeated retrieval
 
