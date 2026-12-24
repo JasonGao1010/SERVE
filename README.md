@@ -1,52 +1,62 @@
 # SERVE
 
-### Semantic Evidence from Return Verification for LiDAR Segmentation
+**Semantic Evidence from Return Verification for LiDAR Segmentation**
 
-**Jinze Gao · Jie Ma**
+[Method](theory.md) · [Validation and ablations](results.md) · [Detector](src/model.py) · [Experiment record](config.json)
 
-SERVE asks whether a semantic class can explain both a LiDAR point's appearance and its measured range. Class-conditioned return prediction joins feature evidence to produce a semantic label and an unknown-object score from one scan.
+<p align="center"><img width="460" src="assets/query.png" alt="A road obstacle viewed from a camera and in a LiDAR scan. The same return is circled in both views."></p>
 
-Full source code is being prepared for release. **Coming soon.**
+*STU sequence 125, frame 16. A road obstacle produces a return that the semantic encoder calls a car. The camera provides visual context for the reader. The model uses LiDAR alone.*
 
-[Method](#method) · [Selected implementation](#selected-implementation) · [Citation](CITATION.cff)
+A close feature match tells us what a return resembles. **Would a normal return in these surroundings retrieve the same examples?** SERVE uses the identities of the four closest entries in a frozen memory as supervision. A second predictor estimates which entries to expect from the surrounding surfaces. A drop in probability relative to a range-matched prior provides evidence of an anomaly.
 
-![SERVE: full-scan feature evidence and target-excluded return prediction meet in a same-class decision.](figures/method.png)
+On STU validation, adding this reference check to the distance readout raises point AP from **46.57% to 50.81%**. Combining it with feature prediction and local shape gives **50.51% AP and 3.55% FPR95**. The [readout comparison](results.md) shows why the best ranking and lowest false-positive rate come from different combinations.
 
-*The feature branch reads the complete scan. The range branch predicts from neighboring angular cells; the measured target range enters after prediction. The point cloud is a recorded STU scan, and the density curves illustrate the computation. [Vector figure](figures/method.pdf) · [Figure attribution](figures/ATTRIBUTION.md).*
+## Setup
 
-## Method
+The [retained revision](https://github.com/JasonGao1010/SERVE/tree/6469daaf7464824283cb52978fb7dea0a1104fac) records the implementation used for the revised manuscript. The detector and fitting code now live in [src/model.py](src/model.py) and [train.py](train.py). [prepare.py](prepare.py) owns the data population, masks and evaluator.
 
-1. **Appearance evidence.** A point-cloud encoder represents each return using four appearance modes per semantic class.
-2. **Return verification.** A class-conditioned predictor estimates a three-component Student-t distribution over log range from neighboring angular cells. Every return in the target cell is excluded before interactions between cells.
-3. **Same-class agreement.** Feature support and normalized return density are multiplied within each class. The strongest joint support determines the semantic label; weak support raises the unknown-object score.
-
-The study uses 19 semantic classes, with 28,130 nuScenes scans for source training and 449 normal STU scans for adaptation.
-
-In energy form, adding appearance and return energies implements this product:
-
-$$E_{ic}=E^{\mathrm{appearance}}_{ic}+E^{\mathrm{return}}_{ic}, \qquad \hat{y}_i=\operatorname*{arg\,min}_{c} E_{ic}, \qquad s_i=\min_c E_{ic}.$$
-
-Here, $i$ indexes measured returns, $c$ indexes semantic classes, and $s_i$ is the raw unknown-object score. Return density is normalized by a common Student-t peak bound, preserving class competition and the density's scale penalty.
-
-## Selected implementation
-
-[`evidence.py`](evidence.py) contains the measured-return density calculation, normalized return energy, and same-class readout. The CPU example follows three measured ranges through fixed class densities and prints the resulting labels and raw unknown scores.
+Use Linux and Python 3.13. The recorded GPU environment uses CUDA 13.0.
 
 ```bash
-python -m pip install -r requirements.txt --index-url https://download.pytorch.org/whl/cpu
-python evidence.py
+python3.13 -m venv .venv
+source .venv/bin/activate
+python -m pip install torch==2.12.0 torchvision==0.27.0 --index-url https://download.pytorch.org/whl/cu130
+python -m pip install -r requirements.txt -f https://data.pyg.org/whl/torch-2.12.0+cu130.html
+python -m pip install pytest
+python -m pytest -q
 ```
 
-| Function | Computation |
-| --- | --- |
-| `return_density` | Evaluate a class-conditioned Student-t mixture at measured log range |
-| `geometry_energy` | Convert mixture density to normalized return energy |
-| `same_class_readout` | Combine evidence for the same class and read out labels and raw scores |
+## Check the data
 
-The example uses three illustrative classes. The computation accepts tensors with an arbitrary number of classes and mixture components. A return without neighboring context receives zero return energy, preserving its appearance evidence.
+Point `STU_ROOT` at the Spotting the Unexpected installation containing `train/` and `val/`. The [manifests](manifests) store relative paths and the original sample order. The following check runs without weights and verifies all validation scans, labels, masks and the pooled point count.
 
-## Acknowledgments and citation
+```bash
+export STU_ROOT="$HOME/Data/STU"
+python prepare.py verify-data
+```
 
-SERVE builds on [LitePT](https://github.com/prs-eth/LitePT) for point-cloud features and uses [STU](https://github.com/kumuji/stu_dataset) for unknown-object evaluation. The method figure includes a measured STU point cloud; its source and design references are documented in the [figure attribution](figures/ATTRIBUTION.md).
+## Inference and evaluation
 
-The selected implementation is available under the [MIT License](LICENSE). Citation metadata is provided in [CITATION.cff](CITATION.cff).
+The external checkpoints are identified by SHA-256 in [config.json](config.json). Place the LitePT initializer at `assets/initial.pt` and the fitted detector at `model.pt`. Prediction preserves the original XYZI slot order, including empty slots. The frame check compares the selected point indices and float32 score bytes with the archived record.
+
+```bash
+python train.py predict "$STU_ROOT/val/125/velodyne/000000.bin" frame.scores
+python prepare.py check-frame frame.scores
+python train.py validate validation-output
+```
+
+Use a fresh output path for each command. Full validation writes pooled labels, scores and a result record. Compare the result with [reference/result.json](reference/result.json).
+
+## Refit the final heads
+
+Place the retained intermediate state at `intermediate.pt`. The first command checks all three weights. The second refits conditional reference support and local shape using normal scenes, then compares each tensor with the final detector.
+
+```bash
+python prepare.py
+python train.py refit refitted.pt
+```
+
+## Credits
+
+See [CITATION.cff](CITATION.cff) for authorship and [LICENSE](LICENSE) for the software license. The [LitePT backbone](vendor/litept/LICENSE) and [STU evaluation code](vendor/stu/LICENSE) retain their upstream licenses. Figures 1, 4 and 5 come from the revised SERVE manuscript and use Spotting the Unexpected data.

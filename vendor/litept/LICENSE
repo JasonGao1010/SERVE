@@ -1,21 +1,6 @@
-# Figure design references
+MIT License
 
-The network diagram illustrates the SERVE architecture. Layer stacks, tensor
-grids and attention blocks follow the conventions illustrated by ML Visuals.
-The layout and network connections are specific to the current model.
-The input point cloud is the original STU training scan
-`train/206/velodyne/000224.bin`, the middle frame of the 449-scan sequence.
-The display retains all measured points within 2.5–35 m range and -3–8 m
-height, without label filtering, interpolation, or model inference. Colors
-represent height. Density curves remain schematic.
-
-Reference: https://github.com/dair-ai/ml-visuals
-Transformer example: https://github.com/dair-ai/ml-visuals/blob/master/2.png
-License: https://github.com/dair-ai/ml-visuals/blob/master/LICENSE
-
-## MIT License
-
-Copyright (c) 2020 dair.ai
+Copyright (c) 2025 Photogrammetry and Remote Sensing Lab
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

@@ -1,0 +1,49 @@
+{
+  "python": "3.13.12",
+  "torch_cuda": "13.0",
+  "cudnn": 92000,
+  "model_sha256": "64e0d3a97a625627c3d55308f35ef30676e21dfdf8f24becde8c663821d22b41",
+  "intermediate_sha256": "ed1c69e361638270dcdd460a27fbbe0fe97515b7f22874500dd9ecdcee535eb0",
+  "initializer_sha256": "ed51958b2d6bceda108c35c96e3e6d101cdb11310d4fb2fe92d8e13a9647626d",
+  "train_source_sha256": "f96acd9231a3478db8c550fea7295522ded74043ad4ed1b7d331624c2bc3f9bf",
+  "seed": 206,
+  "cpu_threads": 4,
+  "retrieval_threads": 16,
+  "fitting_sequence": 206,
+  "calibration_sequence": 201,
+  "normal_score_cutoff": {
+    "threshold": 3.386042833328247,
+    "quantile": 0.99,
+    "method": "higher",
+    "comparison": "strictly greater"
+  },
+  "normal_quantiles": [
+    0.25,
+    0.5,
+    0.75,
+    0.99
+  ],
+  "context_cell_widths_m": [
+    0.75,
+    2.25
+  ],
+  "memory_size": 512,
+  "reference_set_size": 4,
+  "full_population_sha256": "138cb7b95f7bcab2e19110b53a2cf8a12bbf4b47bec875967f5b26947f17592c",
+  "portable_population_sha256": "8aa4e8d9313f7931f01c31ee65984e0bfab5d5a62ee9aaa6d76cd2cd132ca654",
+  "verification_frame": {
+    "sequence": 125,
+    "frame": 0,
+    "scan": "val/125/velodyne/000000.bin",
+    "label": "val/125/labels/000000.label",
+    "scan_sha256": "304208eb3649ccdea18a7bba66d5663e0c174b067fc1e9ec9ff91f4fb4869b8c",
+    "label_sha256": "b3f3c5ebd2b08cb322b39953b72206586f145c0332ae4683ced605727d7b8743",
+    "points": 125446,
+    "slots": 131072,
+    "normal": 102306,
+    "anomaly": 25,
+    "eligible": true,
+    "eligible_slots_sha256": "4e46268915f6be44e7e18ee2007af762df81ea7797f88a1e709dc979e781a1ff",
+    "eligible_scores_sha256": "fcb25ab3cf6b906fde7fdc289927ad521af7782d93465ece8349acf49aa95ae4"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "scans": 1960,
+  "points": 193879969,
+  "metrics": {
+    "AP": 50.51238473269822,
+    "FPR95": 3.548394837013017,
+    "AUROC": 99.09401732344057,
+    "threshold": 1.9731273651123047
+  },
+  "checkpoint_sha256": "64e0d3a97a625627c3d55308f35ef30676e21dfdf8f24becde8c663821d22b41",
+  "manifest_sha256": "138cb7b95f7bcab2e19110b53a2cf8a12bbf4b47bec875967f5b26947f17592c",
+  "checkpoint": "model.pt"
+}
