@@ -50,4 +50,4 @@ The 6.52-point AP drop measures sensitivity to the paired descriptor at fixed we
 
 ## Hidden test
 
-The separately reported STU benchmark submission obtained **23.77% AP and 8.37% FPR95**. These are author-reported hidden-test scores. The published local evaluation record above covers validation only.
+The authors report **23.77% point AP and 8.37% FPR95** on the STU hidden test set. The [local evaluation record](reference/result.json) covers the validation split.

@@ -2,15 +2,17 @@
 
 **Semantic Evidence from Return Verification for LiDAR Segmentation**
 
+**Partial implementation of the revised ICLR 2027 submission.** This repository includes the LiDAR detector, normal reference fitting, data manifests and pointwise evaluation. The [checkpoints](config.json) are external.
+
 [Method](theory.md) · [Validation and ablations](results.md) · [Detector](src/model.py) · [Experiment record](config.json)
 
 <p align="center"><img width="460" src="assets/query.png" alt="A road obstacle viewed from a camera and in a LiDAR scan. The same return is circled in both views."></p>
 
 *STU sequence 125, frame 16. A road obstacle produces a return that the semantic encoder calls a car. The camera provides visual context for the reader. The model uses LiDAR alone.*
 
-A close feature match tells us what a return resembles. **Would a normal return in these surroundings retrieve the same examples?** SERVE uses the identities of the four closest entries in a frozen memory as supervision. A second predictor estimates which entries to expect from the surrounding surfaces. A drop in probability relative to a range-matched prior provides evidence of an anomaly.
+**Does this return belong in its surroundings?** SERVE retrieves its four nearest matches from a memory of normal LiDAR returns. A second predictor uses the surrounding surfaces to estimate which matches to expect. If the retrieved matches are less likely in this neighborhood than at this range in general, the point gains evidence of an anomaly.
 
-On STU validation, adding this reference check to the distance readout raises point AP from **46.57% to 50.81%**. Combining it with feature prediction and local shape gives **50.51% AP and 3.55% FPR95**. The [readout comparison](results.md) shows why the best ranking and lowest false-positive rate come from different combinations.
+On Spotting the Unexpected (STU), the full model achieves **50.51% point AP and 3.55% FPR95** on validation. The [ablation study](results.md#readout-comparison) isolates the contribution of each signal. The [hidden test submission](results.md#hidden-test) scored **23.77% AP and 8.37% FPR95**.
 
 ## Setup
 
