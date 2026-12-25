@@ -4,6 +4,14 @@
 
 The memory stores 512 prototypes built from normal scenes. For point $i$, the frozen encoder and memory return four distinct prototype indices $J_i$. A distance score measures fit. The reference score asks how probable this particular set of indices is in the observed scene.
 
+## The query return
+
+<p align="center"><img width="460" src="assets/query.png" alt="A road obstacle viewed from a camera and in a LiDAR scan. The same return is circled in both views."></p>
+
+*STU sequence 125, frame 16. A road obstacle produces a return that the semantic encoder calls a car. The camera provides visual context for the reader. The model uses LiDAR alone.*
+
+The [method figure](assets/method.png) traces this point through the memory and the context predictor. The four retrieved prototype IDs are 309, 459, 291 and 29.
+
 ## Predicting identities from the neighborhood
 
 For each of two grids (0.75 m and 2.25 m), `surrounding_context` excludes the center cell and visits the six face neighbors. It averages the 19 class probabilities within each occupied neighbor, then gives each occupied cell one vote. A dense patch of road therefore cannot outweigh a sparse adjacent cell purely through point count.

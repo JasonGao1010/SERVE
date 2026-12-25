@@ -2,17 +2,17 @@
 
 **Semantic Evidence from Return Verification for LiDAR Segmentation**
 
-**Partial implementation of the revised ICLR 2027 submission.** This repository includes the LiDAR detector, normal reference fitting, data manifests and pointwise evaluation. The [checkpoints](config.json) are external.
+[Method](theory.md) · [Results and ablations](results.md) · [Detector](src/model.py) · [Experiment record](config.json)
 
-[Method](theory.md) · [Validation and ablations](results.md) · [Detector](src/model.py) · [Experiment record](config.json)
+**Does this LiDAR return belong in its surroundings?** SERVE retrieves the four closest matches from a bank of normal returns. It then asks whether the surrounding surfaces predict those same matches.
 
-<p align="center"><img width="460" src="assets/query.png" alt="A road obstacle viewed from a camera and in a LiDAR scan. The same return is circled in both views."></p>
+![SERVE training and reference verification. A frozen LitePT encoder retrieves four prototypes. A second head estimates their probability from the surrounding points and range.](assets/method.png)
 
-*STU sequence 125, frame 16. A road obstacle produces a return that the semantic encoder calls a car. The camera provides visual context for the reader. The model uses LiDAR alone.*
+*Figure 2 from the revised manuscript. For [this road obstacle](theory.md#the-query-return), the four matches carry 1.28% probability given range alone. With the neighborhood in view, their probability falls to 0.0316%. That drop helps flag the obstacle.*
 
-**Does this return belong in its surroundings?** SERVE retrieves its four nearest matches from a memory of normal LiDAR returns. A second predictor uses the surrounding surfaces to estimate which matches to expect. If the retrieved matches are less likely in this neighborhood than at this range in general, the point gains evidence of an anomaly.
+On Spotting the Unexpected (STU), SERVE achieves **50.51% point AP and 3.55% FPR95** on [validation](results.md#readout-comparison) and **23.77% AP and 8.37% FPR95** on the [hidden test set](results.md#hidden-test).
 
-On Spotting the Unexpected (STU), the full model achieves **50.51% point AP and 3.55% FPR95** on validation. The [ablation study](results.md#readout-comparison) isolates the contribution of each signal. The [hidden test submission](results.md#hidden-test) scored **23.77% AP and 8.37% FPR95**.
+**Partial implementation of the revised ICLR 2027 submission.** The release includes the detector, normal reference fitting, data manifests and pointwise evaluation. [Checkpoints](config.json) are external.
 
 ## Setup
 
@@ -61,4 +61,4 @@ python train.py refit refitted.pt
 
 ## Credits
 
-See [CITATION.cff](CITATION.cff) for authorship and [LICENSE](LICENSE) for the software license. The [LitePT backbone](vendor/litept/LICENSE) and [STU evaluation code](vendor/stu/LICENSE) retain their upstream licenses. Figures 1, 4 and 5 come from the revised SERVE manuscript and use Spotting the Unexpected data.
+See [CITATION.cff](CITATION.cff) for authorship and [LICENSE](LICENSE) for the software license. The [LitePT backbone](vendor/litept/LICENSE) and [STU evaluation code](vendor/stu/LICENSE) retain their upstream licenses. Figures 1, 2, 4 and 5 come from the revised SERVE manuscript and use Spotting the Unexpected data. Figure 2 adapts tensor and vector symbols from [ML Visuals](https://github.com/dair-ai/ml-visuals) (Saravia, 2021).
